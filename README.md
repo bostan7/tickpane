@@ -8,9 +8,9 @@ shows the tasks you keep in Todoist.
 
 ## Status
 
-Milestone 2 of 6. The widget is pinned to the desktop, connects to your Todoist
-account and shows your open tasks in five views. Completing, adding and editing
-tasks arrive in milestone 3.
+Milestone 3 of 6. The widget is pinned to the desktop, shows your open Todoist
+tasks in five views, and lets you tick tasks off, add them and edit them. A
+global hotkey for adding tasks arrives in milestone 4.
 
 ## Connecting your account
 
@@ -47,6 +47,31 @@ Project views list top-level tasks and show how many open subtasks each has.
 When Todoist cannot be reached the widget keeps showing the last tasks it
 received, with "offline · last updated HH:MM" at the bottom.
 
+## Working with tasks
+
+Every change is sent to Todoist, which stays the only place your tasks live.
+The widget shows the change at once and then corrects itself from Todoist's
+answer.
+
+- **Complete**: click the circle in front of a task. The task leaves the list
+  straight away and an **Undo** bar shows for five seconds. Todoist is told
+  only when that time is up, or when you quit. A repeating task moves to its
+  next date instead of disappearing. If Todoist cannot be reached, the task
+  comes back with a short message.
+- **Add**: press **+** at the top and type the task as you would in Todoist's
+  Quick Add, for example `Call dentist tomorrow 9am #Personal p1 @phone`.
+  Todoist reads the date, project, priority and labels out of the text, and
+  the widget says what it made of it. Enter adds the task, Esc closes the box.
+- **Reschedule**: point at a task and press the calendar button, then
+  **Today**, **Tomorrow**, **Next week** (the coming Monday), **Pick date** or
+  **No date**. The time of day and any repeat rule are kept.
+- **Edit**: point at a task and press the pencil, or double-click the task.
+  You can change the name, date, time, priority and project. Nothing is sent
+  until you press **Save** or Enter; Esc cancels. A time can be typed as
+  `14:30`, `930` or `2pm`.
+
+The buttons that appear when you point at a task can also be reached with Tab.
+
 ## Run from source
 
 Requirements: Windows 11, Node 20 or newer, Rust (stable, MSVC toolchain), the
@@ -65,8 +90,14 @@ npm run tauri build -- --no-bundle
 
 The result is `src-tauri/target/release/tickpane.exe`.
 
-Tests: `npm test` (view and date rules), `npm run check` (types) and
-`cargo test` in `src-tauri` (parsing, snapshot and settings).
+Tests: `npm test` (view, date and edit rules), `npm run check` (types) and
+`cargo test` in `src-tauri` (parsing, commands, snapshot and settings).
+
+The `tools` folder holds what is needed to try the widget without a Todoist
+account: `mock-todoist.mjs` is a stand-in for the Todoist API that a debug build
+can be pointed at (see `TICKPANE_API_BASE` below), `widget-tests.ps1` drives the
+widget through UI Automation, and `cdp.mjs` drives its page through the
+DevTools port. Each file explains its use at the top.
 
 ## How the desktop pinning works
 
@@ -88,6 +119,9 @@ Environment variables, read at start:
 - `TICKPANE_API_BASE=http://127.0.0.1:8787` points a **debug build** at a local
   stand-in for the Todoist API. Release builds ignore it and always talk to
   Todoist.
+
+Running `tickpane.exe --quit` closes the widget that is already running, the
+same as **Quit Tickpane** in the tray menu.
 
 ## License
 

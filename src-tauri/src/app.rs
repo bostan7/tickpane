@@ -15,7 +15,7 @@ use crate::geometry;
 use crate::settings::{self, Settings, View};
 use crate::sync::SyncEngine;
 use crate::tray::TrayHandles;
-use crate::win::RawHwnd;
+use crate::win::{self, RawHwnd};
 
 pub const WIDGET_LABEL: &str = "widget";
 const UI_STATE_EVENT: &str = "ui-state";
@@ -72,6 +72,8 @@ pub struct UiState {
     pub backdrop: Backdrop,
     pub view: View,
     pub collapsed_groups: Vec<String>,
+    /// The day weeks start on in Windows' regional settings, 0 (Sunday) to 6.
+    pub first_weekday: u8,
     pub version: &'static str,
 }
 
@@ -93,6 +95,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         backdrop: state.backdrop.get().copied().unwrap_or(Backdrop::None),
         view: settings.view,
         collapsed_groups: settings.collapsed_groups,
+        first_weekday: win::first_weekday(),
         version: env!("CARGO_PKG_VERSION"),
     }
 }
@@ -176,6 +179,9 @@ pub fn reveal_after(app: &AppHandle, delay: Duration) {
 }
 
 pub fn quit(app: &AppHandle) {
+    // Closing can take a moment while the last ticked tasks are sent to
+    // Todoist; the widget should not sit on screen meanwhile.
+    desktop_pin::set_visible(false);
     app.exit(0);
 }
 

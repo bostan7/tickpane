@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
-import { addDays, dayOf, daysBetween, formatDay, parseDue } from "./dates";
-import { plainText, priorityLevel, type Project, type Section, type Task, type TaskData } from "./todoist";
-import { buildView, projectTree, viewTitle } from "./views";
+import { addDays, dayOf, daysBetween, formatDay, formatTime, parseDue } from "./dates";
+import { isCompletable, plainText, priorityLevel, storedPriority, type Project, type Section, type Task, type TaskData } from "./todoist";
+import { addedSummary, buildView, closeFailure, hiddenIds, projectTree, undoSummary, viewTitle } from "./views";
 
 // Monday 9 November 2026, noon, in whatever zone the tests run in.
 const NOW = new Date(2026, 10, 9, 12, 0, 0);
@@ -33,7 +33,13 @@ function project(id: string, fields: Partial<Project> = {}): Project {
 }
 
 function dataset(tasks: Task[], projects: Project[] = [project("inbox", { inbox_project: true })], sections: Section[] = []): TaskData {
-  return { tasks, projects, sections, labels: [], filters: [] };
+  return { tasks, projects, sections, labels: [], filters: [], closing: [] };
+}
+
+/** The same data with some tasks ticked off; `sent` ones are past their Undo window. */
+function ticking(data: TaskData, waiting: Task[], sent: Task[] = []): TaskData {
+  const closing = [...waiting.map((each) => ({ id: each.id, undoable: true })), ...sent.map((each) => ({ id: each.id, undoable: false }))];
+  return { ...data, closing };
 }
 
 const titles = (groups: { title: string | null }[]) => groups.map((each) => each.title);
@@ -219,10 +225,116 @@ describe("filter view", () => {
   });
 });
 
+describe("tasks being completed", () => {
+  it("leave every view at once, whether or not Todoist has been told", () => {
+    const waiting = task({ content: "ticked", on: TODAY });
+    const sent = task({ content: "sent", on: TODAY });
+    const data = dataset([waiting, sent, task({ content: "kept", on: TODAY })]);
+    const ticked = ticking(data, [waiting], [sent]);
+    for (const view of [{ kind: "today" }, { kind: "upcoming" }, { kind: "projects" }, { kind: "project", projectId: "inbox" }] as const) {
+      expect(names(buildView(view, ticked, null, NONE, NOW).groups.flatMap((each) => each.rows)), view.kind).toEqual(["kept"]);
+    }
+    // Undo puts the task back in the list.
+    expect(buildView({ kind: "today" }, data, null, NONE, NOW).total).toBe(3);
+  });
+
+  it("take their subtasks along, at any depth", () => {
+    const parent = task({ content: "parent", on: TODAY });
+    const child = task({ content: "child", on: TODAY, parent_id: parent.id });
+    const grandchild = task({ content: "grandchild", on: TODAY, parent_id: child.id });
+    const data = ticking(dataset([grandchild, child, parent, task({ content: "other", on: TODAY })]), [parent]);
+    expect([...hiddenIds(data)].sort()).toEqual([parent.id, child.id, grandchild.id].sort());
+    expect(names(buildView({ kind: "today" }, data, null, NONE, NOW).groups[0].rows)).toEqual(["other"]);
+  });
+
+  it("leave the subtasks of a repeating task, which only moves to its next date", () => {
+    const parent = task({ content: "weekly review", due: { date: TODAY, string: "every week", is_recurring: true } });
+    const child = task({ content: "step", on: TODAY, parent_id: parent.id });
+    const data = ticking(dataset([parent, child]), [parent]);
+    expect(names(buildView({ kind: "today" }, data, null, NONE, NOW).groups[0].rows)).toEqual(["step"]);
+  });
+
+  it("stop counting as open subtasks", () => {
+    const parent = task({ content: "parent" });
+    const done = task({ content: "done", parent_id: parent.id });
+    const data = dataset([parent, done, task({ content: "open", parent_id: parent.id })]);
+    expect(buildView({ kind: "projects" }, data, null, NONE, NOW).groups[0].rows[0].subtasks).toBe(2);
+    expect(buildView({ kind: "projects" }, ticking(data, [done]), null, NONE, NOW).groups[0].rows[0].subtasks).toBe(1);
+  });
+
+  it("leave a filter's results too", () => {
+    const a = task({ content: "a" });
+    const b = task({ content: "b" });
+    const view = buildView({ kind: "filter", query: "p1" }, ticking(dataset([a, b]), [a]), [a, b], NONE, NOW);
+    expect(names(view.groups[0].rows)).toEqual(["b"]);
+  });
+
+  it("word the Undo bar", () => {
+    const one = task({ content: "Call **Maria**" });
+    const two = task({ content: "Buy milk" });
+    const data = dataset([one, two]);
+    expect(undoSummary(data)).toBeNull();
+    expect(undoSummary(ticking(data, [one]))).toBe("Completed “Call Maria”");
+    expect(undoSummary(ticking(data, [one, two]))).toBe("2 tasks completed");
+    // Nothing to undo once Todoist has been told.
+    expect(undoSummary(ticking(data, [], [one]))).toBeNull();
+    expect(undoSummary(ticking(data, [two], [one]))).toBe("Completed “Buy milk”");
+  });
+
+  it("say why a task came back", () => {
+    expect(closeFailure(["Call **Maria**"], "Todoist could not be reached.")).toBe("Could not complete “Call Maria”. Todoist could not be reached.");
+    expect(closeFailure(["a", "b"], "Item not found.")).toBe("Could not complete 2 tasks. Item not found.");
+    expect(closeFailure([""], "Item not found.")).toBe("Could not complete the task. Item not found.");
+  });
+});
+
+describe("filter view after a change made here", () => {
+  it("shows each task as the snapshot has it, in the filter's order", () => {
+    const stale = task({ content: "old name", priority: 1 });
+    const renamed = { ...stale, content: "new name", priority: 4 };
+    const other = task({ content: "other" });
+    const view = buildView({ kind: "filter", query: "p1" }, dataset([other, renamed]), [stale, other], NONE, NOW);
+    expect(names(view.groups[0].rows)).toEqual(["new name", "other"]);
+    expect(view.groups[0].rows[0].task.priority).toBe(4);
+  });
+
+  it("still shows a task the filter knows and the snapshot does not yet", () => {
+    const fresh = task({ content: "just added elsewhere" });
+    const view = buildView({ kind: "filter", query: "p1" }, dataset([]), [fresh], NONE, NOW);
+    expect(names(view.groups[0].rows)).toEqual(["just added elsewhere"]);
+  });
+});
+
+describe("quick add confirmation", () => {
+  const projects = [project("inbox", { inbox_project: true, name: "Inbox" }), project("personal", { name: "Personal" })];
+
+  it("says what Todoist made of the text", () => {
+    const tomorrow = addDays(TODAY, 1);
+    const added = task({ content: "Call dentist", project_id: "personal", priority: 4, labels: ["phone"], on: `${tomorrow}T09:00:00` });
+    const time = formatTime(new Date(2026, 10, 10, 9, 0).getTime());
+    expect(addedSummary(added, dataset([added], projects), NOW)).toBe(`Added to Personal · Tomorrow ${time} · P1 · @phone`);
+  });
+
+  it("stays short for a plain task, and when Todoist does not describe it", () => {
+    expect(addedSummary(task({ content: "Buy milk" }), dataset([], projects), NOW)).toBe("Added to Inbox");
+    expect(addedSummary(task({ project_id: "unknown" }), dataset([], projects), NOW)).toBe("Added");
+    expect(addedSummary(null, dataset([], projects), NOW)).toBe("Added");
+  });
+});
+
 describe("task text and priority", () => {
   it("numbers priorities the way the Todoist apps do", () => {
     expect(priorityLevel({ priority: 4 })).toBe(1);
     expect(priorityLevel({ priority: 1 })).toBe(4);
+    expect(storedPriority(1)).toBe(4);
+    expect(storedPriority(4)).toBe(1);
+  });
+
+  it("knows the tasks Todoist does not let you complete", () => {
+    expect(isCompletable({ content: "Buy milk" })).toBe(true);
+    expect(isCompletable({ content: "* Groceries" })).toBe(false);
+    // An asterisk that is Markdown, not the marker.
+    expect(isCompletable({ content: "*urgent* call" })).toBe(true);
   });
 
   it("shows Markdown as plain text without mangling ordinary names", () => {

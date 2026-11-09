@@ -53,6 +53,11 @@ export function addDays(day: Day, count: number): Day {
   return dayOf(date);
 }
 
+/** 0 (Sunday) to 6 (Saturday). */
+export function weekdayOf(day: Day): number {
+  return dateOfDay(day).getDay();
+}
+
 /** Whole days from `from` to `to`; negative when `to` is earlier. */
 export function daysBetween(from: Day, to: Day): number {
   const utc = (day: Day) => {

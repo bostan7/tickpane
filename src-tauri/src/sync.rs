@@ -1,5 +1,8 @@
 //! Keeps the snapshot in step with Todoist: one incremental sync on a timer,
 //! one more whenever the user asks, and back-off while Todoist is unreachable.
+//! What the user changes from the widget is in `actions`.
+
+mod actions;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -9,6 +12,8 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
+pub use self::actions::TaskEdit;
+use self::actions::{ClosingTask, Closings};
 use crate::credentials;
 use crate::store::{self, DataView, Snapshot};
 use crate::todoist::{ApiError, Client, SyncDelta, Task, FULL_SYNC_TOKEN};
@@ -72,11 +77,21 @@ pub struct FilterResult {
     pub error: Option<String>,
 }
 
+/// What the page shows: the snapshot, and what the user has just done to it.
+#[derive(Clone, Serialize)]
+pub struct TaskData {
+    #[serde(flatten)]
+    pub snapshot: DataView,
+    /// Tasks the user ticked off that Todoist has not confirmed as done yet.
+    /// They are still in the snapshot; the page leaves them out.
+    pub closing: Vec<ClosingTask>,
+}
+
 /// Everything the page needs when it starts.
 #[derive(Clone, Serialize)]
 pub struct DataBundle {
     pub status: SyncStatus,
-    pub data: DataView,
+    pub data: TaskData,
     pub filter: Option<FilterResult>,
 }
 
@@ -85,6 +100,20 @@ pub struct SyncEngine {
     wake: Notify,
     client: Client,
     cache_path: PathBuf,
+    /// Held for the length of each request to the sync endpoint, so that sync
+    /// tokens are used in the order Todoist hands them out.
+    sync_gate: tokio::sync::Mutex<()>,
+}
+
+/// What a step taken together with a sync response changed.
+#[derive(Default)]
+struct Touched {
+    /// Something the page shows, besides what the response itself changed.
+    data: bool,
+    /// The filter result on hand.
+    filter: bool,
+    /// The snapshot is known to be behind Todoist; sync again soon.
+    stale: bool,
 }
 
 struct Inner {
@@ -101,6 +130,26 @@ struct Inner {
     filter_forced: bool,
     failures: u32,
     cache_saved_ms: u64,
+    closing: Closings,
+}
+
+impl Inner {
+    fn new(token: Option<String>, snapshot: Snapshot, filter_query: Option<String>) -> Inner {
+        Inner {
+            auth: if token.is_some() { Auth::Ok } else { Auth::Missing },
+            token,
+            phase: Phase::Idle,
+            error: None,
+            snapshot,
+            filter_query,
+            filter: None,
+            filter_fetched: None,
+            filter_forced: false,
+            failures: 0,
+            cache_saved_ms: now_ms(),
+            closing: Closings::default(),
+        }
+    }
 }
 
 impl SyncEngine {
@@ -112,28 +161,17 @@ impl SyncEngine {
         // A cache without a token belongs to no account we can sync as; do not show it.
         let snapshot = if token.is_some() { store::load(&cache_path) } else { Snapshot::default() };
         Ok(SyncEngine {
-            inner: Mutex::new(Inner {
-                auth: if token.is_some() { Auth::Ok } else { Auth::Missing },
-                token,
-                phase: Phase::Idle,
-                error: None,
-                snapshot,
-                filter_query,
-                filter: None,
-                filter_fetched: None,
-                filter_forced: false,
-                failures: 0,
-                cache_saved_ms: now_ms(),
-            }),
+            inner: Mutex::new(Inner::new(token, snapshot, filter_query)),
             wake: Notify::new(),
             client: Client::new()?,
             cache_path,
+            sync_gate: tokio::sync::Mutex::new(()),
         })
     }
 
     pub fn bundle(&self) -> DataBundle {
         let inner = self.lock();
-        DataBundle { status: status_of(&inner), data: inner.snapshot.view(), filter: inner.filter.clone() }
+        DataBundle { status: status_of(&inner), data: task_data(&inner), filter: inner.filter.clone() }
     }
 
     /// Asks for a sync now (subject to `MIN_GAP`).
@@ -177,7 +215,7 @@ impl SyncEngine {
         credentials::save(&token)?;
 
         let now = now_ms();
-        let snapshot = {
+        let (snapshot, data) = {
             let mut inner = self.lock();
             inner.token = Some(token);
             inner.snapshot = Snapshot::default();
@@ -189,10 +227,12 @@ impl SyncEngine {
             inner.filter = None;
             inner.filter_fetched = None;
             inner.cache_saved_ms = now;
-            inner.snapshot.clone()
+            // Tasks ticked off under the previous account are not this account's to complete.
+            inner.closing.clear();
+            (inner.snapshot.clone(), task_data(&inner))
         };
         self.save_cache(&snapshot);
-        emit(app, DATA_EVENT, snapshot.view());
+        emit(app, DATA_EVENT, data);
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         self.emit_status(app);
         // The loop may be parked waiting for a token; get it going again.
@@ -214,6 +254,7 @@ impl SyncEngine {
 
     /// One sync attempt. Returns how long to wait before the next automatic one.
     async fn cycle(&self, app: &AppHandle) -> Duration {
+        let gate = self.sync_gate.lock().await;
         let (token, sync_token) = {
             let mut inner = self.lock();
             let Some(token) = inner.token.clone().filter(|_| inner.auth != Auth::Invalid) else {
@@ -224,21 +265,48 @@ impl SyncEngine {
         };
         self.emit_status(app);
 
-        match self.client.sync(&token, &sync_token).await {
-            Ok(delta) => self.finish_ok(app, &token, delta).await,
-            Err(error) => self.finish_err(app, &token, &sync_token, error),
+        let run_filter = match self.client.sync(&token, &sync_token).await {
+            Ok(delta) => self.absorb(app, &token, delta, |_| Touched::default()),
+            Err(error) => return self.finish_err(app, &token, &sync_token, error),
+        };
+        // The filter has its own endpoint and needs no place in the queue.
+        drop(gate);
+        match run_filter {
+            // Another account was connected while this request was in flight.
+            None => MIN_GAP,
+            Some(run_filter) => {
+                if run_filter {
+                    self.fetch_filter(app).await;
+                }
+                self.emit_status(app);
+                POLL_INTERVAL
+            }
         }
     }
 
-    async fn finish_ok(&self, app: &AppHandle, token: &str, delta: SyncDelta) -> Duration {
+    /// Folds a sync response into the snapshot, saves it and tells the page.
+    /// `also` runs once the response is in, with the lock still held, for
+    /// changes that have to show together with it. Returns whether the filter
+    /// should be run again, or `None` if the response is for an account that is
+    /// no longer the connected one.
+    fn absorb(
+        &self,
+        app: &AppHandle,
+        token: &str,
+        delta: SyncDelta,
+        also: impl FnOnce(&mut Inner) -> Touched,
+    ) -> Option<bool> {
         let now = now_ms();
-        let (changed, to_save, run_filter) = {
+        let (data, filter, to_save, run_filter) = {
             let mut inner = self.lock();
             if inner.token.as_deref() != Some(token) {
-                // Another account was connected while this request was in flight.
-                return MIN_GAP;
+                return None;
             }
-            let changed = inner.snapshot.apply(delta, now);
+            let mut changed = inner.snapshot.apply(delta, now);
+            // A completed repeating task that was only waiting to hear its next date now has it.
+            changed |= inner.closing.release_confirmed();
+            let touched = also(&mut inner);
+            changed |= touched.data;
             inner.auth = Auth::Ok;
             inner.phase = Phase::Idle;
             inner.error = None;
@@ -253,20 +321,36 @@ impl SyncEngine {
             let filter_stale = inner.filter_fetched.is_none_or(|at| at.elapsed() >= FILTER_MAX_AGE);
             let run_filter = inner.filter_query.is_some() && (changed || filter_stale || inner.filter_forced);
             inner.filter_forced = false;
-            (changed, to_save, run_filter)
+            (changed.then(|| task_data(&inner)), touched.filter.then(|| inner.filter.clone()), to_save, run_filter)
         };
 
         if let Some(snapshot) = to_save {
             self.save_cache(&snapshot);
-            if changed {
-                emit(app, DATA_EVENT, snapshot.view());
-            }
         }
-        if run_filter {
-            self.fetch_filter(app).await;
+        // The filter result goes first: a task taken out of both lists must not
+        // show for a moment from the filter's copy of it.
+        if let Some(filter) = filter {
+            emit(app, FILTER_EVENT, filter);
+        }
+        if let Some(data) = data {
+            emit(app, DATA_EVENT, data);
+        }
+        Some(run_filter)
+    }
+
+    /// Todoist turned the token down outside the regular sync: the page shows
+    /// the reconnect screen, and the loop stops until a new token arrives.
+    fn token_rejected(&self, app: &AppHandle, token: &str) {
+        {
+            let mut inner = self.lock();
+            if inner.token.as_deref() != Some(token) {
+                return;
+            }
+            inner.auth = Auth::Invalid;
+            inner.phase = Phase::Error;
+            inner.error = Some(sentence(&ApiError::Unauthorized.to_string()));
         }
         self.emit_status(app);
-        POLL_INTERVAL
     }
 
     fn finish_err(&self, app: &AppHandle, token: &str, sync_token: &str, error: ApiError) -> Duration {
@@ -407,6 +491,10 @@ pub fn start(app: &AppHandle) {
             }
         }
     });
+}
+
+fn task_data(inner: &Inner) -> TaskData {
+    TaskData { snapshot: inner.snapshot.view(), closing: inner.closing.view() }
 }
 
 fn status_of(inner: &Inner) -> SyncStatus {

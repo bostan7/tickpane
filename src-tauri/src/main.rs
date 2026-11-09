@@ -24,6 +24,9 @@ use crate::sync::SyncEngine;
 
 /// How long to wait for the page before showing the widget regardless.
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(3);
+/// `tickpane.exe --quit` closes the copy that is already running, the same as
+/// Quit in the tray menu. For scripts and, later, the installer.
+const QUIT_SWITCH: &str = "--quit";
 
 #[tauri::command]
 fn get_ui_state(app: AppHandle) -> app::UiState {
@@ -57,6 +60,33 @@ fn refresh(app: AppHandle) {
     app.state::<SyncEngine>().refresh();
 }
 
+/// Hides the task as done; Todoist is told a few seconds later unless `undo_complete` comes first.
+#[tauri::command]
+fn complete_task(app: AppHandle, id: String) -> Result<(), String> {
+    app.state::<SyncEngine>().complete(&app, id)
+}
+
+/// Brings back the ticked tasks Todoist has not been told about yet.
+#[tauri::command]
+fn undo_complete(app: AppHandle) {
+    app.state::<SyncEngine>().undo_complete(&app);
+}
+
+/// Renames, reschedules, reprioritises or moves a task. The error is a message for the user.
+#[tauri::command]
+async fn update_task(app: AppHandle, edit: sync::TaskEdit) -> Result<(), String> {
+    let engine = app.state::<SyncEngine>();
+    engine.update(&app, edit).await
+}
+
+/// Adds a task from one line of text, which Todoist's Quick Add reads for the
+/// date, project, priority and labels. Returns the task it made, when it says.
+#[tauri::command]
+async fn add_task(app: AppHandle, text: String) -> Result<Option<todoist::Task>, String> {
+    let engine = app.state::<SyncEngine>();
+    engine.add(&app, text).await
+}
+
 #[tauri::command]
 fn set_view(app: AppHandle, view: settings::View) {
     app::set_view(&app, view);
@@ -69,10 +99,12 @@ fn set_group_collapsed(app: AppHandle, group: String, collapsed: bool) {
 
 fn main() {
     tauri::Builder::default()
-        // Launching a second copy brings the existing widget back instead.
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+        // Launching a second copy brings the existing widget back instead, or
+        // closes it when asked to.
+        .plugin(tauri_plugin_single_instance::init(|app, args, _cwd| {
             let handle = app.clone();
-            let _ = app.run_on_main_thread(move || app::set_visible(&handle, true));
+            let quit = args.iter().any(|arg| arg == QUIT_SWITCH);
+            let _ = app.run_on_main_thread(move || if quit { app::quit(&handle) } else { app::set_visible(&handle, true) });
         }))
         .invoke_handler(tauri::generate_handler![
             get_ui_state,
@@ -81,6 +113,10 @@ fn main() {
             get_data,
             connect_todoist,
             refresh,
+            complete_task,
+            undo_complete,
+            update_task,
+            add_task,
             set_view,
             set_group_collapsed
         ])
@@ -105,6 +141,8 @@ fn main() {
             }
             RunEvent::Exit => {
                 if let Some(engine) = app.try_state::<SyncEngine>() {
+                    // Tasks ticked in the last few seconds are still waiting out their Undo window.
+                    engine.finish_closes();
                     engine.flush();
                 }
             }
@@ -113,6 +151,11 @@ fn main() {
 }
 
 fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
+    // Getting this far means no other copy is running, so there is nothing to close.
+    if std::env::args().any(|arg| arg == QUIT_SWITCH) {
+        std::process::exit(0);
+    }
+
     let settings_path = app.path().app_config_dir()?.join("settings.json");
     let settings = settings::load(&settings_path);
     let locked = settings.locked;

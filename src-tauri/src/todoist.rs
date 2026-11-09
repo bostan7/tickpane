@@ -1,8 +1,9 @@
-//! Todoist API v1: the objects this app reads, and a small HTTP client.
+//! Todoist API v1: the objects this app reads, the changes it sends, and a small HTTP client.
 //!
 //! Field names follow the API (snake_case), so the same structs serve the
 //! wire, the on-disk cache and the page.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::time::Duration;
 
@@ -10,7 +11,8 @@ use reqwest::header::RETRY_AFTER;
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Deserializer, Serialize};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
+use uuid::Uuid;
 
 const API_BASE: &str = "https://api.todoist.com";
 const RESOURCE_TYPES: [&str; 5] = ["items", "projects", "sections", "labels", "filters"];
@@ -64,9 +66,106 @@ pub struct Due {
     /// The text the date was entered as, such as "every monday".
     #[serde(default, deserialize_with = "null_as_default")]
     pub string: String,
+    /// The language `string` is in. Todoist needs it to work out a repeating task's next date.
+    #[serde(default)]
+    pub lang: Option<String>,
     #[serde(default, deserialize_with = "null_as_default")]
     pub is_recurring: bool,
 }
+
+/// A due date to give a task, in the shape the sync endpoint takes. Todoist
+/// fills in whatever is left out.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct DueInput {
+    /// `YYYY-MM-DD` for a whole day, `YYYY-MM-DDTHH:MM:SS` for a wall-clock
+    /// time, or the same ending in `Z` for a fixed instant in UTC.
+    pub date: String,
+    /// Kept when the time is fixed to a time zone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timezone: Option<String>,
+    /// For a repeating task: the rule as it was typed. Sent back with `lang` and
+    /// `is_recurring`, so that moving one occurrence does not stop the repeating.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub string: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lang: Option<String>,
+    #[serde(default, deserialize_with = "null_as_default", skip_serializing_if = "is_false")]
+    pub is_recurring: bool,
+}
+
+impl DueInput {
+    /// The due date as it will read once Todoist has accepted it; close enough to show until then.
+    pub fn preview(&self) -> Due {
+        Due {
+            date: self.date.clone(),
+            datetime: None,
+            timezone: self.timezone.clone(),
+            string: self.string.clone().unwrap_or_else(|| self.date.clone()),
+            lang: self.lang.clone(),
+            is_recurring: self.is_recurring,
+        }
+    }
+}
+
+/// One change for the sync endpoint to carry out.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Command {
+    #[serde(rename = "type")]
+    kind: &'static str,
+    /// Todoist carries out a command with a given id only once, so sending it again is safe.
+    uuid: String,
+    args: Value,
+}
+
+impl Command {
+    fn new(kind: &'static str, args: Value) -> Command {
+        Command { kind, uuid: Uuid::new_v4().to_string(), args }
+    }
+
+    pub fn id(&self) -> &str {
+        &self.uuid
+    }
+
+    /// Completes a task the way the Todoist apps do: a repeating task moves to
+    /// its next date instead.
+    pub fn close(task_id: &str) -> Command {
+        Command::new("item_close", json!({ "id": task_id }))
+    }
+
+    /// Changes the given fields of a task and leaves the rest alone. For `due`,
+    /// `Some(None)` removes the date. Returns `None` when there is nothing to change.
+    pub fn update(
+        task_id: &str,
+        content: Option<&str>,
+        priority: Option<u8>,
+        due: Option<Option<&DueInput>>,
+    ) -> Option<Command> {
+        let mut args = Map::new();
+        if let Some(content) = content {
+            args.insert("content".into(), json!(content));
+        }
+        if let Some(priority) = priority {
+            args.insert("priority".into(), json!(priority.clamp(1, 4)));
+        }
+        if let Some(due) = due {
+            args.insert("due".into(), json!(due));
+        }
+        if args.is_empty() {
+            return None;
+        }
+        args.insert("id".into(), json!(task_id));
+        Some(Command::new("item_update", Value::Object(args)))
+    }
+
+    /// Makes the task the last top-level task of another project.
+    pub fn move_to_project(task_id: &str, project_id: &str) -> Command {
+        Command::new("item_move", json!({ "id": task_id, "project_id": project_id }))
+    }
+}
+
+/// The commands Todoist refused, by command id, each with the reason it gave.
+/// A command that is not in here took effect.
+pub type Refusals = HashMap<String, String>;
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -143,7 +242,12 @@ pub struct SyncDelta {
 
 #[derive(Deserialize)]
 struct RawSync {
+    /// Empty when Todoist sends none, which makes the next sync a full one.
+    #[serde(default, deserialize_with = "null_as_default")]
     sync_token: String,
+    /// How each command sent along fared, by command id: `"ok"` or an error object.
+    #[serde(default, deserialize_with = "null_as_default")]
+    sync_status: HashMap<String, Value>,
     #[serde(default, deserialize_with = "null_as_default")]
     full_sync: bool,
     #[serde(default, deserialize_with = "null_as_default")]
@@ -224,10 +328,46 @@ impl Client {
 
     /// One sync request. `sync_token` is `FULL_SYNC_TOKEN` or the token from the previous response.
     pub async fn sync(&self, token: &str, sync_token: &str) -> Result<SyncDelta, ApiError> {
-        let body = serde_json::json!({ "sync_token": sync_token, "resource_types": RESOURCE_TYPES });
+        self.sync_with(token, sync_token, &[]).await.map(|(delta, _)| delta)
+    }
+
+    /// Carries out `commands` and syncs in the same request, so the answer
+    /// already includes what they changed.
+    pub async fn sync_with(
+        &self,
+        token: &str,
+        sync_token: &str,
+        commands: &[Command],
+    ) -> Result<(SyncDelta, Refusals), ApiError> {
+        let mut body = json!({ "sync_token": sync_token, "resource_types": RESOURCE_TYPES });
+        if !commands.is_empty() {
+            body["commands"] = json!(commands);
+        }
         let response = self.http.post(self.url("sync")).bearer_auth(token).json(&body).send().await.map_err(network)?;
         let raw: RawSync = read(response, true).await?;
-        Ok(raw.into())
+        let refused = refusals(commands, &raw.sync_status);
+        Ok((raw.into(), refused))
+    }
+
+    /// Carries out `commands` and reads nothing back. For when the app is closing
+    /// and only the sending matters.
+    pub async fn send(&self, token: &str, commands: &[Command]) -> Result<Refusals, ApiError> {
+        let body = json!({ "commands": commands });
+        let response = self.http.post(self.url("sync")).bearer_auth(token).json(&body).send().await.map_err(network)?;
+        let raw: RawSync = read(response, true).await?;
+        Ok(refusals(commands, &raw.sync_status))
+    }
+
+    /// Adds a task from one line of text, read the way Todoist's own Quick Add
+    /// reads it ("Call dentist tomorrow 9am #Personal p1 @phone"). `None` means
+    /// the task was added but Todoist's description of it could not be read.
+    pub async fn quick_add(&self, token: &str, text: &str) -> Result<Option<Task>, ApiError> {
+        let body = json!({ "text": text });
+        let response = self.http.post(self.url("tasks/quick")).bearer_auth(token).json(&body).send().await.map_err(network)?;
+        // A 403 here can be a plan limit rather than a bad token.
+        let response = check(response, false).await?;
+        let added = response.text().await.unwrap_or_default();
+        Ok(serde_json::from_str(&added).ok())
     }
 
     /// Open tasks matching a Todoist filter query, in the order Todoist returns them.
@@ -273,6 +413,12 @@ fn mock_base() -> Option<String> {
 }
 
 async fn read<T: DeserializeOwned>(response: reqwest::Response, forbidden_means_bad_token: bool) -> Result<T, ApiError> {
+    let response = check(response, forbidden_means_bad_token).await?;
+    response.json::<T>().await.map_err(|error| ApiError::Server(format!("its answer could not be read ({error})")))
+}
+
+/// Turns every answer that is not a success into the matching error.
+async fn check(response: reqwest::Response, forbidden_means_bad_token: bool) -> Result<reqwest::Response, ApiError> {
     let status = response.status();
     if status == StatusCode::UNAUTHORIZED || (forbidden_means_bad_token && status == StatusCode::FORBIDDEN) {
         return Err(ApiError::Unauthorized);
@@ -292,7 +438,22 @@ async fn read<T: DeserializeOwned>(response: reqwest::Response, forbidden_means_
         let body = response.text().await.unwrap_or_default();
         return Err(ApiError::Rejected { status: status.as_u16(), message: error_message(&body) });
     }
-    response.json::<T>().await.map_err(|error| ApiError::Server(format!("its answer could not be read ({error})")))
+    Ok(response)
+}
+
+/// Picks out the commands that did not take effect. A command Todoist says
+/// nothing about is not assumed to have worked.
+fn refusals(commands: &[Command], statuses: &HashMap<String, Value>) -> Refusals {
+    let mut refused = Refusals::new();
+    for command in commands {
+        let reason = match statuses.get(&command.uuid) {
+            Some(Value::String(status)) if status == "ok" => continue,
+            Some(status) => status.get("error").and_then(Value::as_str).unwrap_or("no reason given").to_string(),
+            None => "Todoist did not confirm it".to_string(),
+        };
+        refused.insert(command.uuid.clone(), reason);
+    }
+    refused
 }
 
 /// Todoist reports errors as JSON with an `error` text; fall back to the raw body.
@@ -342,6 +503,10 @@ fn normal_priority() -> u8 {
     1
 }
 
+fn is_false(value: &bool) -> bool {
+    !*value
+}
+
 fn priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
     Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or(1).clamp(1, 4) as u8)
 }
@@ -371,6 +536,7 @@ mod tests {
         assert_eq!(task.content, "Call dentist");
         assert_eq!(task.priority, 4);
         assert_eq!(task.due.as_ref().unwrap().date, "2026-11-10T09:00:00");
+        assert_eq!(task.due.as_ref().unwrap().lang.as_deref(), Some("en"));
         assert_eq!(task.labels, ["phone"]);
     }
 
@@ -399,6 +565,82 @@ mod tests {
         assert_eq!(delta.tasks.len(), 1);
         assert!(delta.projects.is_empty());
         assert!(delta.full_sync);
+    }
+
+    fn args(command: &Command) -> Value {
+        serde_json::to_value(command).unwrap()["args"].clone()
+    }
+
+    #[test]
+    fn commands_have_the_shape_the_sync_endpoint_documents() {
+        let close = serde_json::to_value(Command::close("t1")).unwrap();
+        assert_eq!(close["type"], "item_close");
+        assert_eq!(close["args"], json!({ "id": "t1" }));
+        assert_eq!(close["uuid"].as_str().unwrap().len(), 36);
+        assert_ne!(Command::close("t1").id(), Command::close("t1").id());
+
+        let moved = Command::move_to_project("t1", "p2");
+        assert_eq!(serde_json::to_value(&moved).unwrap()["type"], "item_move");
+        assert_eq!(args(&moved), json!({ "id": "t1", "project_id": "p2" }));
+    }
+
+    #[test]
+    fn an_update_sends_only_what_changes() {
+        assert!(Command::update("t1", None, None, None).is_none());
+
+        let rename = Command::update("t1", Some("New name"), None, None).unwrap();
+        assert_eq!(serde_json::to_value(&rename).unwrap()["type"], "item_update");
+        assert_eq!(args(&rename), json!({ "id": "t1", "content": "New name" }));
+
+        // Todoist stores 4 for what the apps call P1, and takes nothing above it.
+        assert_eq!(args(&Command::update("t1", None, Some(9), None).unwrap()), json!({ "id": "t1", "priority": 4 }));
+
+        let cleared = Command::update("t1", None, None, Some(None)).unwrap();
+        assert_eq!(args(&cleared), json!({ "id": "t1", "due": null }));
+    }
+
+    #[test]
+    fn due_dates_are_sent_with_only_the_fields_that_are_set() {
+        let day: DueInput = serde_json::from_value(json!({ "date": "2026-11-12" })).unwrap();
+        assert_eq!(args(&Command::update("t1", None, None, Some(Some(&day))).unwrap())["due"], json!({ "date": "2026-11-12" }));
+
+        // What the page sends for one occurrence of a repeating task with a fixed time zone.
+        let repeating: DueInput = serde_json::from_value(json!({
+            "date": "2026-11-12T08:00:00Z", "timezone": "Europe/Madrid", "string": "every day at 9", "lang": "en", "is_recurring": true
+        }))
+        .unwrap();
+        assert_eq!(
+            args(&Command::update("t1", None, None, Some(Some(&repeating))).unwrap())["due"],
+            json!({ "date": "2026-11-12T08:00:00Z", "timezone": "Europe/Madrid", "string": "every day at 9", "lang": "en", "is_recurring": true })
+        );
+        let shown = repeating.preview();
+        assert!(shown.is_recurring);
+        assert_eq!(shown.string, "every day at 9");
+        assert_eq!(day.preview().string, "2026-11-12");
+    }
+
+    #[test]
+    fn tells_refused_commands_from_accepted_ones() {
+        let (accepted, refused, unmentioned) = (Command::close("1"), Command::close("2"), Command::close("3"));
+        let raw: RawSync = serde_json::from_value(json!({
+            "sync_token": "t2",
+            "sync_status": {
+                accepted.id(): "ok",
+                refused.id(): { "error_tag": "ITEM_NOT_FOUND", "error_code": 22, "error": "Item not found", "http_code": 404, "error_extra": {} }
+            }
+        }))
+        .unwrap();
+        let result = refusals(&[accepted.clone(), refused.clone(), unmentioned.clone()], &raw.sync_status);
+        assert!(!result.contains_key(accepted.id()));
+        assert_eq!(result[refused.id()], "Item not found");
+        assert_eq!(result[unmentioned.id()], "Todoist did not confirm it");
+    }
+
+    #[test]
+    fn an_answer_to_commands_alone_needs_no_sync_token() {
+        let raw: RawSync = serde_json::from_value(json!({ "sync_status": { "abc": "ok" } })).unwrap();
+        assert_eq!(raw.sync_token, "");
+        assert_eq!(raw.sync_status.len(), 1);
     }
 
     #[test]

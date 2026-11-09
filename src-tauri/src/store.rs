@@ -12,7 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::todoist::{Label, Project, SavedFilter, Section, SyncDelta, Task, FULL_SYNC_TOKEN};
 
-const CACHE_VERSION: u32 = 1;
+/// 2: due dates carry their language.
+const CACHE_VERSION: u32 = 2;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -89,6 +90,31 @@ impl Snapshot {
         self.sync_token = delta.sync_token;
         self.synced_at = Some(now_ms);
         changed
+    }
+
+    /// Ids of the subtasks under a task, at any depth.
+    pub fn descendants(&self, id: &str) -> Vec<String> {
+        let mut found: Vec<String> = Vec::new();
+        let mut parents = vec![id.to_string()];
+        while let Some(parent) = parents.pop() {
+            for task in self.tasks.values() {
+                if task.parent_id.as_deref() == Some(parent.as_str()) && !found.contains(&task.id) {
+                    found.push(task.id.clone());
+                    parents.push(task.id.clone());
+                }
+            }
+        }
+        found
+    }
+
+    /// Takes out a task and its subtasks, which is what completing a task does
+    /// in Todoist. Returns whether anything was removed.
+    pub fn remove_tree(&mut self, id: &str) -> bool {
+        let mut removed = false;
+        for subtask in self.descendants(id) {
+            removed |= self.tasks.remove(&subtask).is_some();
+        }
+        removed | self.tasks.remove(id).is_some()
     }
 
     pub fn view(&self) -> DataView {
@@ -206,6 +232,21 @@ mod tests {
         deleted.is_deleted = true;
         assert!(snapshot.apply(incremental(vec![done, deleted]), 200));
         assert!(snapshot.tasks.is_empty());
+    }
+
+    #[test]
+    fn removing_a_task_takes_its_subtasks_along() {
+        let child = |id: &str, parent: &str| -> Task {
+            serde_json::from_value(serde_json::json!({ "id": id, "content": id, "project_id": "p1", "parent_id": parent })).unwrap()
+        };
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(full(vec![task("1", "parent"), child("2", "1"), child("3", "2"), task("4", "other")]), 100);
+        let mut below = snapshot.descendants("1");
+        below.sort();
+        assert_eq!(below, ["2", "3"]);
+        assert!(snapshot.remove_tree("1"));
+        assert_eq!(snapshot.tasks.keys().collect::<Vec<_>>(), ["4"]);
+        assert!(!snapshot.remove_tree("1"));
     }
 
     #[test]

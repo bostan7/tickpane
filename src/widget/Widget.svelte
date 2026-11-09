@@ -2,9 +2,12 @@
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
+    addTask,
+    completeTask,
     getData,
     getUiState,
     onFilterResult,
+    onNotice,
     onSyncStatus,
     onTaskData,
     onUiState,
@@ -12,13 +15,18 @@
     setGroupCollapsed,
     setLocked,
     setView,
+    undoComplete,
+    updateTask,
     widgetReady,
     type FilterResult,
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
-  import { EMPTY_DATA, type TaskData } from "../lib/todoist";
-  import { buildView, viewTitle, type View } from "../lib/views";
+  import { dayOf, type Day } from "../lib/dates";
+  import { rescheduleEdit } from "../lib/edits";
+  import { EMPTY_DATA, type Task, type TaskData } from "../lib/todoist";
+  import { addedSummary, buildView, closeFailure, undoSummary, viewTitle, type View } from "../lib/views";
+  import AddBox from "./AddBox.svelte";
   import ConnectPanel from "./ConnectPanel.svelte";
   import TaskRow from "./TaskRow.svelte";
   import ViewSwitcher from "./ViewSwitcher.svelte";
@@ -30,6 +38,15 @@
   let filter = $state.raw<FilterResult | null>(null);
   let now = $state(new Date());
 
+  /** The add-task box is showing. */
+  let adding = $state(false);
+  /** The one row that has something open under it: the reschedule buttons or the editor. */
+  let open = $state<{ id: string; what: "schedule" | "edit" } | null>(null);
+  /** Something that went wrong with a change, said once and then cleared. */
+  let notice = $state<string | null>(null);
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  const NOTICE_MS = 10_000;
+
   const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 
   // Until the backend answers, behave as locked so nothing can be dragged by accident.
@@ -38,6 +55,11 @@
   const connected = $derived(status?.auth === "ok");
   const collapsed = $derived(new Set(ui?.collapsedGroups ?? []));
   const title = $derived(viewTitle(view, data));
+  const today = $derived(dayOf(now));
+  /** Set while a ticked task can still be brought back. */
+  const undoText = $derived(undoSummary(data));
+  /** Changes with each newly ticked task, which restarts the countdown line. */
+  const undoKey = $derived(data.closing.filter((each) => each.undoable).at(-1)?.id ?? "");
 
   /** The filter answer on hand belongs to the filter being shown. */
   const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
@@ -88,6 +110,8 @@
     keep(onSyncStatus((next) => (status = next)));
     keep(onTaskData((next) => (data = next)));
     keep(onFilterResult((next) => (filter = next)));
+    // A ticked task that could not be completed is back in the list; say why.
+    keep(onNotice((next) => say(closeFailure(next.tasks, next.reason))));
 
     Promise.all([getUiState(), getData()])
       .then(([initialUi, bundle]) => {
@@ -106,8 +130,49 @@
       disposed = true;
       stops.forEach((stop) => stop());
       clearInterval(clock);
+      clearTimeout(noticeTimer);
     };
   });
+
+  function say(text: string) {
+    notice = text;
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => (notice = null), NOTICE_MS);
+  }
+
+  const messageOf = (reason: unknown) => (typeof reason === "string" ? reason : "Something went wrong. Try again.");
+
+  function chooseView(next: View) {
+    open = null;
+    void setView(next);
+  }
+
+  // The backend hides the task at once and tells Todoist a few seconds later,
+  // which is what makes Undo possible.
+  function complete(task: Task) {
+    if (open?.id === task.id) open = null;
+    completeTask(task.id).catch((reason) => say(messageOf(reason)));
+  }
+
+  function reschedule(task: Task, day: Day | null) {
+    open = null;
+    const edit = rescheduleEdit(task, day);
+    if (edit) updateTask(edit).catch((reason) => say(messageOf(reason)));
+  }
+
+  async function add(text: string): Promise<string> {
+    const added = await addTask(text);
+    return addedSummary(added, data, new Date());
+  }
+
+  function expand(task: Task, what: "none" | "schedule" | "edit") {
+    open = what === "none" ? null : { id: task.id, what };
+  }
+
+  // The editor handles Esc itself, since it may be in the middle of saving.
+  function closeOnEscape(event: KeyboardEvent) {
+    if (event.key === "Escape" && open?.what === "schedule") open = null;
+  }
 
   function beginDrag(event: MouseEvent) {
     if (locked || event.button !== 0) return;
@@ -129,7 +194,7 @@
   }
 </script>
 
-<svelte:window oncontextmenu={(event) => event.preventDefault()} />
+<svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={closeOnEscape} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <main class="card" class:unlocked={!locked} class:no-backdrop={ui?.backdrop === "none"} onpointerdown={refreshOnPress}>
@@ -137,7 +202,7 @@
   <header class="header" onmousedown={beginDrag}>
     <div class="titles">
       {#if connected}
-        <ViewSwitcher {view} {title} projects={data.projects} filters={data.filters} onselect={(next) => void setView(next)} />
+        <ViewSwitcher {view} {title} projects={data.projects} filters={data.filters} onselect={chooseView} />
       {:else}
         <h1>Tickpane</h1>
       {/if}
@@ -146,6 +211,11 @@
 
     <div class="actions">
       {#if connected}
+        <button class="icon-button" class:active={adding} type="button" title="Add a task" aria-label="Add a task" aria-expanded={adding} onclick={() => (adding = !adding)}>
+          <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+            <path d="M8 3.2v9.6M3.2 8h9.6" />
+          </svg>
+        </button>
         <button class="icon-button" type="button" title="Refresh" aria-label="Refresh" onclick={refreshNow}>
           <svg class:spinning={status?.phase === "syncing"} width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.75" />
@@ -173,6 +243,10 @@
       </button>
     </div>
   </header>
+
+  {#if connected && adding}
+    <AddBox onadd={add} onclose={() => (adding = false)} />
+  {/if}
 
   <section class="body" aria-live="polite">
     {#if body === "connect"}
@@ -206,7 +280,17 @@
           {#if !group.collapsed}
             <ul class="rows">
               {#each group.rows as row (row.task.id)}
-                <TaskRow {row} />
+                <TaskRow
+                  {row}
+                  {today}
+                  weekStart={ui?.firstWeekday ?? 1}
+                  projects={data.projects}
+                  expanded={open?.id === row.task.id ? open.what : "none"}
+                  oncomplete={() => complete(row.task)}
+                  onexpand={(what) => expand(row.task, what)}
+                  onreschedule={(day) => reschedule(row.task, day)}
+                  onsave={updateTask}
+                />
               {/each}
             </ul>
           {/if}
@@ -235,6 +319,26 @@
       </div>
     {/if}
   </section>
+
+  {#if undoText}
+    <div class="toast" role="status">
+      <span class="toast-text" title={undoText}>{undoText}</span>
+      <button class="toast-button" type="button" onclick={() => void undoComplete()}>Undo</button>
+      {#key undoKey}
+        <span class="countdown"></span>
+      {/key}
+    </div>
+  {/if}
+  {#if notice}
+    <div class="toast problem" role="alert">
+      <span class="toast-text">{notice}</span>
+      <button class="toast-button quiet" type="button" aria-label="Dismiss" title="Dismiss" onclick={() => (notice = null)}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 3l6 6M9 3l-6 6" />
+        </svg>
+      </button>
+    </div>
+  {/if}
 
   <footer class="footer">
     <span class="status-dot {statusLine.tone}"></span>
@@ -296,9 +400,13 @@
   }
 
   .subtitle {
+    max-width: 100%;
     margin: 2px 0 0;
+    overflow: hidden;
     font-size: 12px;
     color: var(--text-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .actions {
@@ -483,6 +591,89 @@
     background: var(--fill-active);
   }
 
+  /* The Undo bar and the error notice sit between the list and the footer. */
+  .toast {
+    position: relative;
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    margin: 4px 12px 0;
+    padding: 5px 6px 6px 12px;
+    overflow: hidden;
+    border-radius: var(--radius-control);
+    background: rgba(40, 40, 46, 0.9);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+    font-size: 12px;
+  }
+
+  .toast-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .toast.problem {
+    align-items: flex-start;
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--overdue) 45%, transparent);
+  }
+
+  .problem .toast-text {
+    padding: 2px 0;
+    color: var(--overdue);
+    white-space: normal;
+  }
+
+  .toast-button {
+    flex: none;
+    padding: 2px 9px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    font-weight: 600;
+    color: var(--accent);
+    cursor: default;
+  }
+
+  .toast-button:hover {
+    background: var(--fill-hover);
+  }
+
+  .toast-button.quiet {
+    display: grid;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    color: var(--text-2);
+  }
+
+  .toast-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
+  /* Runs out as the time to undo does. Kept in step with UNDO_WINDOW in src-tauri/src/sync/actions.rs. */
+  .countdown {
+    position: absolute;
+    bottom: 0;
+    left: 0;
+    width: 100%;
+    height: 2px;
+    background: var(--accent);
+    opacity: 0.75;
+    transform-origin: left;
+    animation: countdown 5s linear forwards;
+  }
+
+  @keyframes countdown {
+    to {
+      transform: scaleX(0);
+    }
+  }
+
   .footer {
     display: flex;
     align-items: center;
@@ -524,6 +715,10 @@
     .spinning,
     .pulse .notice-title {
       animation: none;
+    }
+
+    .countdown {
+      display: none;
     }
   }
 </style>

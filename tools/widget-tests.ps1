@@ -1,0 +1,245 @@
+# Drives the running Tickpane widget for testing, without touching the mouse.
+#   lock    - presses the lock button twice through UI Automation
+#   move    - moves and resizes the window, then reports "the user finished dragging"
+#   display - shoves the window aside, then reports "displays changed"; it should return
+#   blur    - puts a striped pattern behind the widget and screenshots it (needs TICKPANE_PIN=off)
+param(
+    [Parameter(Mandatory = $true)][ValidateSet('lock', 'move', 'display', 'blur', 'ui')][string]$Mode,
+    [string]$Shot = '',
+    # For -Mode ui: steps separated by ';' -
+    #   invoke:<name>  press the button or menu item with that accessible name
+    #   set:<name>=<value>  type into the text field with that name
+    #   wait:<ms>  dump  shot:<png path>
+    [string]$Steps = ''
+)
+
+Add-Type -AssemblyName System.Drawing
+Add-Type -AssemblyName System.Windows.Forms
+Add-Type -TypeDefinition @'
+using System;
+using System.Text;
+using System.Collections.Generic;
+using System.Runtime.InteropServices;
+
+public static class U {
+    [DllImport("user32.dll")] public static extern IntPtr GetTopWindow(IntPtr h);
+    [DllImport("user32.dll")] public static extern IntPtr GetWindow(IntPtr h, uint cmd);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetClassName(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll", CharSet = CharSet.Unicode)] public static extern int GetWindowText(IntPtr h, StringBuilder s, int n);
+    [DllImport("user32.dll")] public static extern bool GetWindowRect(IntPtr h, out RECT r);
+    [DllImport("user32.dll", EntryPoint = "GetWindowLongPtrW")] public static extern IntPtr GetWindowLongPtr(IntPtr h, int i);
+    [DllImport("user32.dll")] public static extern uint GetWindowThreadProcessId(IntPtr h, out uint pid);
+    [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
+    [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
+    [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
+    [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
+
+    public static string Cls(IntPtr h) { var sb = new StringBuilder(256); GetClassName(h, sb, 256); return sb.ToString(); }
+    public static string Txt(IntPtr h) { var sb = new StringBuilder(256); GetWindowText(h, sb, 256); return sb.ToString(); }
+    public static uint Pid(IntPtr h) { uint p; GetWindowThreadProcessId(h, out p); return p; }
+    public static List<IntPtr> Order() {
+        var l = new List<IntPtr>(); var h = GetTopWindow(IntPtr.Zero); int guard = 0;
+        while (h != IntPtr.Zero && guard++ < 20000) { l.Add(h); h = GetWindow(h, 2); }
+        return l;
+    }
+}
+'@
+
+[void][U]::SetThreadDpiAwarenessContext([IntPtr](-4))
+
+$proc = Get-Process -Name tickpane -ErrorAction SilentlyContinue | Select-Object -First 1
+if (-not $proc) { 'tickpane is not running'; return }
+
+$widget = [IntPtr]::Zero
+$sentinel = [IntPtr]::Zero
+foreach ($h in [U]::Order()) {
+    if ([U]::Pid($h) -ne $proc.Id) { continue }
+    if ([U]::Cls($h) -eq 'TickpaneDesktopSentinel') { $sentinel = $h }
+    elseif ([U]::Txt($h) -eq 'Tickpane') { $widget = $h }
+}
+if ($widget -eq [IntPtr]::Zero) { 'widget window not found'; return }
+
+$settingsPath = "$env:APPDATA\com.bostan7.tickpane\settings.json"
+$noZ = 0x0004 -bor 0x0010          # SWP_NOZORDER | SWP_NOACTIVATE
+
+function Get-Rect {
+    $r = New-Object U+RECT
+    [void][U]::GetWindowRect($widget, [ref]$r)
+    return $r
+}
+
+function State([string]$label) {
+    $r = Get-Rect
+    $style = [long][U]::GetWindowLongPtr($widget, -16)
+    $saved = if (Test-Path $settingsPath) { (Get-Content $settingsPath -Raw | ConvertFrom-Json | ConvertTo-Json -Compress -Depth 5) } else { '(no settings file)' }
+    "$label rect=$($r.L),$($r.T) $($r.R - $r.L)x$($r.B - $r.T) sizebox=$(($style -band 0x40000) -ne 0)"
+    "   settings: $saved"
+}
+
+switch ($Mode) {
+    'lock' {
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($widget)
+        $isButton = New-Object System.Windows.Automation.PropertyCondition -ArgumentList ([System.Windows.Automation.AutomationElement]::ControlTypeProperty), ([System.Windows.Automation.ControlType]::Button)
+
+        function Find-LockButton {
+            # Chromium builds its accessibility tree on first request, so allow a few tries.
+            for ($try = 0; $try -lt 12; $try++) {
+                $found = $root.FindAll([System.Windows.Automation.TreeScope]::Descendants, $isButton)
+                foreach ($b in $found) { if ($b.Current.Name -match 'Lock position|Unlock to move') { return $b } }
+                Start-Sleep -Milliseconds 300
+            }
+            return $null
+        }
+
+        State 'before:'
+        foreach ($round in 1, 2) {
+            $button = Find-LockButton
+            if (-not $button) { 'lock button not found through UI Automation'; return }
+            "pressing button named '$($button.Current.Name)'"
+            # A button with a pressed state is exposed as a toggle rather than a plain click.
+            $pattern = $null
+            if ($button.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$pattern)) { $pattern.Toggle() }
+            elseif ($button.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$pattern)) { $pattern.Invoke() }
+            else { 'the button supports neither toggle nor invoke'; return }
+            Start-Sleep -Milliseconds 700
+            State "after press ${round}:"
+        }
+    }
+    'move' {
+        State 'before:'
+        $r = Get-Rect
+        [void][U]::SetWindowPos($widget, [IntPtr]::Zero, ($r.L - 300), ($r.T + 150), (($r.R - $r.L) + 60), (($r.B - $r.T) + 45), $noZ)
+        [void][U]::PostMessage($widget, 0x0232, [IntPtr]::Zero, [IntPtr]::Zero)     # WM_EXITSIZEMOVE
+        Start-Sleep -Milliseconds 700
+        State 'after move:'
+    }
+    'display' {
+        State 'before:'
+        $r = Get-Rect
+        [void][U]::SetWindowPos($widget, [IntPtr]::Zero, ($r.L - 400), ($r.T + 300), 0, 0, ($noZ -bor 0x0001))   # + SWP_NOSIZE
+        State 'shoved aside (app not told):'
+        [void][U]::PostMessage($sentinel, 0x007E, [IntPtr]::Zero, [IntPtr]::Zero)   # WM_DISPLAYCHANGE
+        Start-Sleep -Milliseconds 1600
+        State 'after display change:'
+        $n = Get-Rect
+        "returned to the saved placement: $($n.L -eq $r.L -and $n.T -eq $r.T)"
+    }
+    'ui' {
+        Add-Type -AssemblyName UIAutomationClient
+        Add-Type -AssemblyName UIAutomationTypes
+        $root = [System.Windows.Automation.AutomationElement]::FromHandle($widget)
+        $everything = [System.Windows.Automation.Condition]::TrueCondition
+        $below = [System.Windows.Automation.TreeScope]::Descendants
+
+        function Find-Named([string]$name) {
+            # The page's accessibility tree is built on first request and changes as the page does.
+            for ($try = 0; $try -lt 12; $try++) {
+                foreach ($el in $root.FindAll($below, $everything)) { if ($el.Current.Name -eq $name) { return $el } }
+                Start-Sleep -Milliseconds 250
+            }
+            return $null
+        }
+
+        foreach ($step in ($Steps -split ';')) {
+            $step = $step.Trim()
+            if ($step -eq '') { continue }
+            $verb, $arg = $step -split ':', 2
+            switch ($verb) {
+                'wait' { Start-Sleep -Milliseconds ([int]$arg) }
+                'invoke' {
+                    $el = Find-Named $arg
+                    if (-not $el) { "invoke: '$arg' NOT FOUND"; continue }
+                    $p = $null
+                    if ($el.TryGetCurrentPattern([System.Windows.Automation.InvokePattern]::Pattern, [ref]$p)) { $p.Invoke() }
+                    elseif ($el.TryGetCurrentPattern([System.Windows.Automation.TogglePattern]::Pattern, [ref]$p)) { $p.Toggle() }
+                    elseif ($el.TryGetCurrentPattern([System.Windows.Automation.SelectionItemPattern]::Pattern, [ref]$p)) { $p.Select() }
+                    elseif ($el.TryGetCurrentPattern([System.Windows.Automation.ExpandCollapsePattern]::Pattern, [ref]$p)) {
+                        # Menu buttons and foldable headings expose expand/collapse instead of a plain press.
+                        if ($p.Current.ExpandCollapseState -eq [System.Windows.Automation.ExpandCollapseState]::Collapsed) { $p.Expand() } else { $p.Collapse() }
+                    }
+                    else { "invoke: '$arg' has no usable action"; continue }
+                    "invoked '$arg'"
+                }
+                'set' {
+                    $name, $value = $arg -split '=', 2
+                    $el = Find-Named $name
+                    if (-not $el) { "set: '$name' NOT FOUND"; continue }
+                    $p = $null
+                    if ($el.TryGetCurrentPattern([System.Windows.Automation.ValuePattern]::Pattern, [ref]$p)) { $p.SetValue($value); "set '$name'" }
+                    else { "set: '$name' is not a text field" }
+                }
+                'dump' {
+                    $kinds = 'Text', 'Button', 'Edit', 'MenuItem', 'RadioButton', 'Image'
+                    $last = ''
+                    foreach ($el in $root.FindAll($below, $everything)) {
+                        $name = $el.Current.Name
+                        $kind = $el.Current.ControlType.ProgrammaticName -replace 'ControlType\.', ''
+                        if (-not $name -or $kinds -notcontains $kind) { continue }
+                        $line = if ($kind -eq 'Text') { "  $name" } else { "  [$kind] $name" }
+                        if ($line -ne $last) { $line }
+                        $last = $line
+                    }
+                }
+                'shot' {
+                    # Draws the window's own pixels, so it works even while other windows cover the widget.
+                    # The blurred backdrop is drawn by Windows and is not part of this picture.
+                    $r = Get-Rect
+                    $bmp = New-Object System.Drawing.Bitmap ($r.R - $r.L), ($r.B - $r.T)
+                    $g = [System.Drawing.Graphics]::FromImage($bmp)
+                    $hdc = $g.GetHdc()
+                    [void][U]::PrintWindow($widget, $hdc, 2)
+                    $g.ReleaseHdc($hdc)
+                    $g.Dispose()
+                    $bmp.Save($arg, [System.Drawing.Imaging.ImageFormat]::Png)
+                    $bmp.Dispose()
+                    "screenshot saved: $arg"
+                }
+                default { "unknown step '$step'" }
+            }
+        }
+    }
+    'blur' {
+        $r = Get-Rect
+        $pad = 28
+        $form = New-Object System.Windows.Forms.Form
+        $form.FormBorderStyle = 'None'
+        $form.StartPosition = 'Manual'
+        $form.ShowInTaskbar = $false
+        $form.AutoScaleMode = 'None'
+        $form.BackColor = [System.Drawing.Color]::Magenta      # makes any unpainted area obvious
+        $form.Add_Paint({
+            param($sender, $e)
+            $colors = @([System.Drawing.Color]::White, [System.Drawing.Color]::Black, [System.Drawing.Color]::Red,
+                [System.Drawing.Color]::Lime, [System.Drawing.Color]::Blue, [System.Drawing.Color]::Yellow)
+            $x = 0; $i = 0
+            while ($x -lt $sender.ClientSize.Width) {
+                $brush = New-Object System.Drawing.SolidBrush $colors[$i % $colors.Count]
+                $e.Graphics.FillRectangle($brush, $x, 0, 30, $sender.ClientSize.Height)
+                $brush.Dispose()
+                $x += 30; $i++
+            }
+        })
+        $form.Show()
+        # Size the pattern and slide it directly underneath the widget. Lowering our own
+        # window is always allowed; raising another process's window is not.
+        [void][U]::SetWindowPos($form.Handle, $widget, ($r.L - $pad), ($r.T - $pad), (($r.R - $r.L) + 2 * $pad), (($r.B - $r.T) + 2 * $pad), 0x0010)
+        $w = ($r.R - $r.L) + 2 * $pad
+        $h = ($r.B - $r.T) + 2 * $pad
+        # Two captures: shortly after the pattern appears, and a few seconds later.
+        foreach ($step in @(@{ wait = 70; suffix = '' }, @{ wait = 300; suffix = '-late' })) {
+            for ($i = 0; $i -lt $step.wait; $i++) { [System.Windows.Forms.Application]::DoEvents(); Start-Sleep -Milliseconds 10 }
+            $path = $Shot -replace '\.png$', "$($step.suffix).png"
+            $bmp = New-Object System.Drawing.Bitmap $w, $h
+            $g = [System.Drawing.Graphics]::FromImage($bmp)
+            $g.CopyFromScreen(($r.L - $pad), ($r.T - $pad), 0, 0, (New-Object System.Drawing.Size $w, $h))
+            $g.Dispose()
+            $bmp.Save($path, [System.Drawing.Imaging.ImageFormat]::Png)
+            $bmp.Dispose()
+            "screenshot saved: $path ($w x $h)"
+        }
+        $form.Close()
+    }
+}

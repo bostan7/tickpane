@@ -2,7 +2,7 @@
 // filtered, ordered and worded. Pure functions, so the rules can be tested.
 
 import { addDays, dayOf, formatDay, formatDayHeading, formatTime, parseDue, type Day, type DueMoment } from "./dates";
-import { colorOf, type Project, type Task, type TaskData } from "./todoist";
+import { colorOf, plainText, priorityLevel, type Project, type Task, type TaskData } from "./todoist";
 
 export type View =
   | { kind: "today" }
@@ -56,20 +56,52 @@ interface Context {
   today: Day;
   now: number;
   projects: Map<string, Project>;
-  /** Tasks in a project we know about; tasks of archived projects are left out. */
+  /** Every task in the snapshot, shown or not. */
+  byId: Map<string, Task>;
+  /** Tasks being completed, which no list shows. */
+  hidden: Set<string>;
+  /**
+   * Tasks in a project we know about that are not being completed; tasks of
+   * archived projects are left out.
+   */
   visible: Task[];
   visibleIds: Set<string>;
   subtasks: Map<string, number>;
   due: Map<string, DueMoment | null>;
 }
 
+/**
+ * The tasks no list shows because they are being completed: the ticked tasks
+ * themselves and, under a one-off task, its subtasks, which Todoist completes
+ * along with it. A repeating task only moves to its next date, so its subtasks stay.
+ */
+export function hiddenIds(data: TaskData): Set<string> {
+  const hidden = new Set(data.closing.map((each) => each.id));
+  if (hidden.size === 0) return hidden;
+
+  const byId = new Map(data.tasks.map((task) => [task.id, task]));
+  const takesSubtasks = new Set([...hidden].filter((id) => !(byId.get(id)?.due?.is_recurring ?? false)));
+  for (const task of data.tasks) {
+    // Walk up; the depth limit only guards against a loop in bad data.
+    let parent = task.parent_id;
+    for (let depth = 0; parent && depth < 20; depth++) {
+      if (takesSubtasks.has(parent)) {
+        hidden.add(task.id);
+        break;
+      }
+      parent = byId.get(parent)?.parent_id ?? null;
+    }
+  }
+  return hidden;
+}
+
 function createContext(data: TaskData, now: Date): Context {
   const projects = new Map(data.projects.map((project) => [project.id, project]));
+  const hidden = hiddenIds(data);
   // With no project list at all, hiding by project would hide everything.
-  const visible =
-    projects.size === 0
-      ? data.tasks
-      : data.tasks.filter((task) => task.project_id !== null && projects.has(task.project_id));
+  const visible = data.tasks.filter(
+    (task) => !hidden.has(task.id) && (projects.size === 0 || (task.project_id !== null && projects.has(task.project_id))),
+  );
 
   const subtasks = new Map<string, number>();
   for (const task of visible) {
@@ -79,6 +111,8 @@ function createContext(data: TaskData, now: Date): Context {
     today: dayOf(now),
     now: now.getTime(),
     projects,
+    byId: new Map(data.tasks.map((task) => [task.id, task])),
+    hidden,
     visible,
     visibleIds: new Set(visible.map((task) => task.id)),
     subtasks,
@@ -267,8 +301,10 @@ function oneProjectView(context: Context, data: TaskData, projectId: string, col
 }
 
 function filterView(context: Context, tasks: Task[], collapsed: ReadonlySet<string>): ViewModel {
-  // Keep Todoist's own order for filter results.
-  return model(tasks.length > 0 ? [group("results", null, tasks.map((task) => row(context, task, "full", true)), collapsed)] : [], "No tasks match this filter");
+  // Todoist says which tasks match and in what order. Each is shown as the
+  // snapshot has it, because that is where a change made here shows first.
+  const shown = tasks.filter((task) => !context.hidden.has(task.id)).map((task) => context.byId.get(task.id) ?? task);
+  return model(shown.length > 0 ? [group("results", null, shown.map((task) => row(context, task, "full", true)), collapsed)] : [], "No tasks match this filter");
 }
 
 /**
@@ -289,6 +325,41 @@ export function buildView(view: View, data: TaskData, filterTasks: Task[] | null
     case "filter":
       return filterView(context, filterTasks ?? [], collapsed);
   }
+}
+
+/** What the Undo bar says, or null when no ticked task can still be brought back. */
+export function undoSummary(data: TaskData): string | null {
+  const waiting = data.closing.filter((each) => each.undoable);
+  if (waiting.length === 0) return null;
+  if (waiting.length > 1) return `${waiting.length} tasks completed`;
+  const task = data.tasks.find((each) => each.id === waiting[0].id);
+  return task ? `Completed “${plainText(task.content)}”` : "1 task completed";
+}
+
+/** What to say when tasks that were ticked off come back because Todoist was not told. */
+export function closeFailure(names: string[], reason: string): string {
+  const what = names.length === 1 && names[0] !== "" ? `“${plainText(names[0])}”` : names.length === 1 ? "the task" : `${names.length} tasks`;
+  return `Could not complete ${what}. ${reason}`.trim();
+}
+
+/**
+ * One line saying what Quick Add made of the text, such as
+ * "Added to Personal · Tomorrow 9:00 · P1 · @phone". `task` is null when
+ * Todoist added it without describing it.
+ */
+export function addedSummary(task: Task | null, data: TaskData, now: Date): string {
+  if (!task) return "Added";
+  const project = data.projects.find((each) => each.id === task.project_id);
+  const parts = [project ? `Added to ${project.name}` : "Added"];
+  const due = parseDue(task.due);
+  if (due) {
+    const day = formatDay(due.day, dayOf(now));
+    parts.push(due.at !== null ? `${day} ${formatTime(due.at)}` : day);
+  }
+  const level = priorityLevel(task);
+  if (level < 4) parts.push(`P${level}`);
+  for (const label of task.labels) parts.push(`@${label}`);
+  return parts.join(" · ");
 }
 
 export function viewTitle(view: View, data: TaskData): string {

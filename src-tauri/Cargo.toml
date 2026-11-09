@@ -19,10 +19,13 @@ serde_json = "1"
 # native-tls uses Windows' own TLS stack and certificate store.
 reqwest = { version = "0.12", default-features = false, features = ["native-tls", "json", "gzip"] }
 tokio = { version = "1", features = ["macros", "sync", "time"] }
+# Ids for the changes sent to Todoist, which runs each id only once.
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
+    "Win32_Globalization",
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security_Credentials",

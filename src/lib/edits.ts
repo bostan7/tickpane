@@ -1,0 +1,186 @@
+// Turning what the user picks in the widget into changes for Todoist: the day a
+// quick button means, the due date to send, and what an edit actually changes.
+// Pure functions, so the rules can be tested.
+
+import type { TaskEdit } from "./backend";
+import { addDays, parseDue, weekdayOf, type Day } from "./dates";
+import { priorityLevel, storedPriority, type Due, type DueInput, type Task } from "./todoist";
+
+const pad = (value: number) => String(value).padStart(2, "0");
+
+export type QuickDay = "today" | "tomorrow" | "nextWeek";
+
+/** The day a quick button means. "Next week" is the coming Monday, as in the Todoist apps. */
+export function quickDay(choice: QuickDay, today: Day): Day {
+  if (choice === "today") return today;
+  if (choice === "tomorrow") return addDays(today, 1);
+  return addDays(today, (8 - weekdayOf(today)) % 7 || 7);
+}
+
+/** A time of day on a 24-hour clock. */
+export interface ClockTime {
+  hour: number;
+  minute: number;
+}
+
+/**
+ * Reads a time the way people type one: "9", "9:30", "930", "14.30", "9am",
+ * "2:30 pm". Null for an empty field; undefined for text that is not a time.
+ */
+export function parseTime(text: string): ClockTime | null | undefined {
+  const typed = text.trim().toLowerCase();
+  if (typed === "") return null;
+  const match = /^(\d{1,2})(?:\s*[:.h]?\s*(\d{2}))?\s*(a|p)?\.?\s*(?:m\.?)?$/.exec(typed);
+  if (!match) return undefined;
+
+  let hour = Number(match[1]);
+  const minute = Number(match[2] ?? 0);
+  const half = match[3];
+  if (half) {
+    if (hour < 1 || hour > 12) return undefined;
+    hour = (hour % 12) + (half === "p" ? 12 : 0);
+  }
+  return hour <= 23 && minute <= 59 ? { hour, minute } : undefined;
+}
+
+/** As the time field shows it: "09:30". */
+export function clockText(time: ClockTime): string {
+  return `${pad(time.hour)}:${pad(time.minute)}`;
+}
+
+/** The time of day a due date has, in the PC's time zone; null for a whole-day date. */
+export function clockOf(due: Due | null | undefined): ClockTime | null {
+  const moment = parseDue(due);
+  if (!moment || moment.at === null) return null;
+  const date = new Date(moment.at);
+  return { hour: date.getHours(), minute: date.getMinutes() };
+}
+
+/**
+ * The due date to send for `day`, at `time` if there is one. It keeps what the
+ * task's present due date has that a new date must not lose: the repeat rule,
+ * and the time zone a time is fixed to.
+ */
+export function dueInput(day: Day, time: ClockTime | null, current: Due | null | undefined): DueInput {
+  let input: DueInput;
+  if (time === null) {
+    input = { date: day };
+  } else if (current?.timezone) {
+    // Fixed to a zone: Todoist takes the instant in UTC.
+    const [year, month, date] = day.split("-").map(Number);
+    const instant = new Date(year, month - 1, date, time.hour, time.minute);
+    input = { date: `${instant.toISOString().slice(0, 19)}Z`, timezone: current.timezone };
+  } else {
+    // "Floating": the same wall-clock time wherever the user is.
+    input = { date: `${day}T${clockText(time)}:00` };
+  }
+  if (current?.is_recurring && current.string) {
+    input.string = current.string;
+    input.is_recurring = true;
+    if (current.lang) input.lang = current.lang;
+  }
+  return input;
+}
+
+/** The due date to send when only the day changes: the time of day stays. */
+export function rescheduled(task: Pick<Task, "due">, day: Day): DueInput {
+  return dueInput(day, clockOf(task.due), task.due);
+}
+
+/**
+ * The change a quick reschedule makes: a new day, or no date for null. Null
+ * when the task is already due then, so nothing needs sending.
+ */
+export function rescheduleEdit(task: Pick<Task, "id" | "due">, day: Day | null): TaskEdit | null {
+  if (day === null) return task.due === null ? null : { id: task.id, due: null };
+  return parseDue(task.due)?.day === day ? null : { id: task.id, due: rescheduled(task, day) };
+}
+
+/** What the editor holds while the user is changing a task. */
+export interface Draft {
+  content: string;
+  /** Null for no date. */
+  day: Day | null;
+  /** The time field as typed; empty for a whole-day date. */
+  time: string;
+  /** 1 (P1, urgent) to 4, numbered the way the Todoist apps do. */
+  level: 1 | 2 | 3 | 4;
+  projectId: string | null;
+}
+
+export function draftOf(task: Task): Draft {
+  const clock = clockOf(task.due);
+  return {
+    content: task.content,
+    day: parseDue(task.due)?.day ?? null,
+    time: clock ? clockText(clock) : "",
+    level: priorityLevel(task),
+    projectId: task.project_id,
+  };
+}
+
+/** Why the draft cannot be saved as it stands, or null if it can. */
+export function draftProblem(draft: Draft): string | null {
+  if (draft.content.trim() === "") return "A task needs a name.";
+  if (parseTime(draft.time) === undefined) return "That time is not clear. Try 14:30 or 2pm.";
+  return null;
+}
+
+/**
+ * What saving the draft has to change about the task: only the fields that
+ * differ from it. Null when nothing does, or when the draft has a problem.
+ */
+export function editFor(task: Task, draft: Draft, today: Day): TaskEdit | null {
+  if (draftProblem(draft) !== null) return null;
+
+  const edit: TaskEdit = { id: task.id };
+  const content = draft.content.trim();
+  if (content !== task.content) edit.content = content;
+  if (draft.level !== priorityLevel(task)) edit.priority = storedPriority(draft.level);
+  if (draft.projectId !== null && draft.projectId !== task.project_id) edit.projectId = draft.projectId;
+
+  const time = parseTime(draft.time) ?? null;
+  // A time with no day means today, as it does in Todoist.
+  const day = draft.day ?? (time ? today : null);
+  const before = parseDue(task.due);
+  const clock = clockOf(task.due);
+  const sameTime = time === null ? clock === null : clock !== null && clock.hour === time.hour && clock.minute === time.minute;
+  if ((before?.day ?? null) !== day || !sameTime) {
+    edit.due = day === null ? null : dueInput(day, time, task.due);
+  }
+
+  return Object.keys(edit).length > 1 ? edit : null;
+}
+
+/** A month of a year, for the calendar. */
+export interface Month {
+  year: number;
+  /** 1 to 12. */
+  month: number;
+}
+
+export function monthOf(day: Day): Month {
+  return { year: Number(day.slice(0, 4)), month: Number(day.slice(5, 7)) };
+}
+
+export function addMonths({ year, month }: Month, count: number): Month {
+  const index = year * 12 + (month - 1) + count;
+  return { year: Math.floor(index / 12), month: (index % 12) + 1 };
+}
+
+/**
+ * The weeks of a month as a calendar shows them: seven slots each, null where
+ * the slot belongs to the month before or after. `firstWeekday` is the day
+ * weeks start on, 0 (Sunday) to 6.
+ */
+export function monthWeeks({ year, month }: Month, firstWeekday: number): (Day | null)[][] {
+  const lead = (new Date(year, month - 1, 1).getDay() - firstWeekday + 7) % 7;
+  const length = new Date(year, month, 0).getDate();
+  const slots: (Day | null)[] = Array.from({ length: lead }, () => null);
+  for (let date = 1; date <= length; date++) slots.push(`${year}-${pad(month)}-${pad(date)}`);
+  while (slots.length % 7 !== 0) slots.push(null);
+
+  const weeks: (Day | null)[][] = [];
+  for (let start = 0; start < slots.length; start += 7) weeks.push(slots.slice(start, start + 7));
+  return weeks;
+}

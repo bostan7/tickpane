@@ -9,7 +9,27 @@ export interface Due {
   timezone?: string | null;
   /** The text the date was entered as, such as "every monday". */
   string: string;
+  /** The language `string` is in. */
+  lang?: string | null;
   is_recurring: boolean;
+}
+
+/** A due date to give a task. Todoist fills in whatever is left out. */
+export interface DueInput {
+  /**
+   * `YYYY-MM-DD` for a whole day, `YYYY-MM-DDTHH:MM:SS` for a wall-clock time,
+   * or the same ending in `Z` for a fixed instant in UTC.
+   */
+  date: string;
+  /** Kept when the time is fixed to a time zone. */
+  timezone?: string | null;
+  /**
+   * For a repeating task: the rule as it was typed. Sent back with `lang` and
+   * `is_recurring`, so that moving one occurrence does not stop the repeating.
+   */
+  string?: string;
+  lang?: string;
+  is_recurring?: boolean;
 }
 
 export interface Task {
@@ -57,6 +77,13 @@ export interface SavedFilter {
   item_order: number;
 }
 
+/** A task the user ticked off that Todoist has not confirmed as done yet. */
+export interface ClosingTask {
+  id: string;
+  /** Todoist has not been told yet, so Undo still works. */
+  undoable: boolean;
+}
+
 /** The open tasks and everything needed to show them. */
 export interface TaskData {
   tasks: Task[];
@@ -64,9 +91,11 @@ export interface TaskData {
   sections: Section[];
   labels: Label[];
   filters: SavedFilter[];
+  /** Still in `tasks`, but on their way out: the lists leave them out. */
+  closing: ClosingTask[];
 }
 
-export const EMPTY_DATA: TaskData = { tasks: [], projects: [], sections: [], labels: [], filters: [] };
+export const EMPTY_DATA: TaskData = { tasks: [], projects: [], sections: [], labels: [], filters: [], closing: [] };
 
 // Todoist's fixed colour palette, by the names the API uses.
 const COLORS: Record<string, string> = {
@@ -100,6 +129,16 @@ export function colorOf(name: string | null | undefined): string {
 export function priorityLevel(task: Pick<Task, "priority">): 1 | 2 | 3 | 4 {
   const stored = Math.min(4, Math.max(1, Math.round(task.priority)));
   return (5 - stored) as 1 | 2 | 3 | 4;
+}
+
+/** The other way round: what Todoist stores for the apps' P1 to P4. */
+export function storedPriority(level: 1 | 2 | 3 | 4): number {
+  return 5 - level;
+}
+
+/** A leading "* " marks a task that cannot be completed, which Todoist uses as a heading. */
+export function isCompletable(task: Pick<Task, "content">): boolean {
+  return !task.content.startsWith("* ");
 }
 
 /** Task names may contain Markdown; show them as plain text. */
