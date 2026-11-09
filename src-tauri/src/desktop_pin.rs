@@ -1,0 +1,519 @@
+//! Keeps the widget on the desktop layer: behind every application window, yet
+//! still visible when "Show desktop" (Win+D) raises the desktop.
+//!
+//! How it works
+//! ------------
+//! The widget stays an ordinary top-level window. One rule is enforced: it sits
+//! *immediately above the desktop icon host* in the z-order. The icon host is the
+//! top-level window that owns `SHELLDLL_DefView`: Progman on Windows 11 24H2 and
+//! later, a WorkerW on older builds.
+//!
+//! * Normally the host is the bottom-most window, so "just above the host" is
+//!   below every application window.
+//! * "Show desktop" raises the host above the application windows. Following it
+//!   keeps the widget visible.
+//!
+//! The same rule is right in both states, so a wrong guess about whether "Show
+//! desktop" is active can never leave the widget covering other windows.
+//!
+//! If there is no icon host (Explorer is not running, or another shell is in
+//! use) the widget falls back to a plain always-on-bottom window.
+//!
+//! Everything here runs on the UI thread that owns the widget window.
+
+use std::ptr::{null, null_mut};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering::Relaxed};
+use std::sync::OnceLock;
+
+use serde::Serialize;
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
+use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    CreateWindowExW, DefWindowProcW, FindWindowExW, GetForegroundWindow, GetShellWindow, GetWindow,
+    GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetTimer,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
+    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
+    HWND_TOP, SC_MAXIMIZE, SC_MINIMIZE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SPI_SETWORKAREA, STYLESTRUCT,
+    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
+    SW_SHOWNOACTIVATE, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE,
+    WM_EXITSIZEMOVE, WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_DISABLED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE,
+};
+
+use crate::win::{self, RawHwnd};
+
+const SUBCLASS_ID: usize = 0x7469_636B; // "tick"
+
+const TIMER_POLL: usize = 1;
+const TIMER_BURST: usize = 2;
+const TIMER_DISPLAY: usize = 3;
+
+/// How often the rule is re-checked while nothing is happening.
+const POLL_IDLE_MS: u32 = 250;
+/// Faster while the desktop is raised, so the widget drops back quickly afterwards.
+const POLL_RAISED_MS: u32 = 100;
+/// After a foreground change the z-order can settle a few frames later; check in a short burst.
+const BURST_INTERVAL_MS: u32 = 15;
+const BURST_TICKS: u32 = 10;
+/// Monitor changes arrive in a flurry; wait for it to end before reacting.
+const DISPLAY_SETTLE_MS: u32 = 700;
+/// Upper bound when walking the z-order, in case windows vanish underneath us.
+const WALK_LIMIT: usize = 8192;
+
+const MODE_DESKTOP: u8 = 0;
+const MODE_FALLBACK: u8 = 1;
+const MODE_DISABLED: u8 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PinMode {
+    /// Following the desktop icon host.
+    Desktop,
+    /// No icon host found; plain always-on-bottom.
+    Fallback,
+    /// Pinning switched off (`TICKPANE_PIN=off`).
+    Disabled,
+}
+
+#[derive(Clone, Copy, Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PinStatus {
+    pub mode: PinMode,
+    /// "Show desktop" is currently active.
+    pub show_desktop: bool,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum PinEvent {
+    /// `status()` changed.
+    StatusChanged,
+    /// The user finished dragging or resizing the widget.
+    MovedByUser,
+    /// Monitors or the work area changed and things have settled.
+    DisplayChanged,
+}
+
+type Listener = Box<dyn Fn(PinEvent) + Send + Sync>;
+
+static WIDGET: AtomicIsize = AtomicIsize::new(0);
+/// Hidden helper window parked at the bottom of the z-order. It owns the timers
+/// and, by staying put, shows whether the desktop has been raised above it.
+static SENTINEL: AtomicIsize = AtomicIsize::new(0);
+static ENABLED: AtomicBool = AtomicBool::new(false);
+/// The user hid the widget; also true until it is first shown.
+static HIDDEN: AtomicBool = AtomicBool::new(true);
+/// Set while we change the z-order ourselves, so the guard lets it through.
+static SELF_Z: AtomicBool = AtomicBool::new(false);
+static RAISED: AtomicBool = AtomicBool::new(false);
+static MODE: AtomicU8 = AtomicU8::new(MODE_DISABLED);
+static BURST_LEFT: AtomicU32 = AtomicU32::new(0);
+static RESTORE_MESSAGE: AtomicU32 = AtomicU32::new(0);
+static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+/// Takes over the widget window: tool-window styles, z-order rule, and the
+/// timers and hooks that maintain it. With `enabled` false only the style and
+/// move/display notifications are set up, and the window behaves normally.
+pub fn install(
+    widget: RawHwnd,
+    enabled: bool,
+    listener: impl Fn(PinEvent) + Send + Sync + 'static,
+) -> Result<(), String> {
+    let hwnd = win::hwnd(widget);
+    if hwnd.is_null() || unsafe { IsWindow(hwnd) } == 0 {
+        return Err("the widget window handle is not valid".into());
+    }
+    if WIDGET.swap(widget, Relaxed) != 0 {
+        return Err("desktop pinning is already installed".into());
+    }
+    ENABLED.store(enabled, Relaxed);
+    MODE.store(if enabled { MODE_FALLBACK } else { MODE_DISABLED }, Relaxed);
+    let _ = LISTENER.set(Box::new(listener));
+
+    unsafe {
+        let restore_name = win::wide("Tickpane.RestoreWidget");
+        RESTORE_MESSAGE.store(RegisterWindowMessageW(restore_name.as_ptr()), Relaxed);
+
+        if SetWindowSubclass(hwnd, Some(widget_proc), SUBCLASS_ID, 0) == 0 {
+            return Err("could not hook the widget window".into());
+        }
+
+        // Tool window: no taskbar button, not in Alt+Tab, present on every virtual
+        // desktop. No minimize or maximize box, so "Show desktop" leaves it alone.
+        // The subclass re-applies these whenever the windowing layer rewrites styles.
+        let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, ((ex_style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW) as isize);
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        SetWindowLongPtrW(hwnd, GWL_STYLE, (style & !(WS_MINIMIZEBOX | WS_MAXIMIZEBOX)) as isize);
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED,
+        );
+
+        let sentinel = create_sentinel();
+        if sentinel.is_null() {
+            return Err("could not create the helper window".into());
+        }
+        SENTINEL.store(sentinel as isize, Relaxed);
+
+        if enabled {
+            // Start at the bottom so the widget is never shown above other windows,
+            // even if finding the desktop host fails.
+            set_z(sentinel, HWND_BOTTOM);
+            set_z(hwnd, HWND_BOTTOM);
+
+            // Foreground and minimize/restore events are when "Show desktop" starts
+            // and ends. Without the hook the timer still keeps the rule, less promptly.
+            SetWinEventHook(
+                EVENT_SYSTEM_FOREGROUND,
+                EVENT_SYSTEM_MINIMIZEEND,
+                null_mut(),
+                Some(win_event_proc),
+                0,
+                0,
+                WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+            );
+        }
+        SetTimer(sentinel, TIMER_POLL, POLL_IDLE_MS, None);
+    }
+
+    sync();
+    Ok(())
+}
+
+pub fn status() -> PinStatus {
+    let mode = match MODE.load(Relaxed) {
+        MODE_DESKTOP => PinMode::Desktop,
+        MODE_FALLBACK => PinMode::Fallback,
+        _ => PinMode::Disabled,
+    };
+    PinStatus { mode, show_desktop: RAISED.load(Relaxed) }
+}
+
+/// Shows or hides the widget without giving it focus.
+pub fn set_visible(visible: bool) {
+    let hwnd = win::hwnd(WIDGET.load(Relaxed));
+    if hwnd.is_null() {
+        return;
+    }
+    HIDDEN.store(!visible, Relaxed);
+    unsafe {
+        ShowWindow(hwnd, if visible { SW_SHOWNA } else { SW_HIDE });
+    }
+    if visible {
+        sync();
+    }
+}
+
+/// Re-evaluates the desktop state and restores the z-order rule. Cheap enough to
+/// run on every timer tick and foreground change.
+fn sync() {
+    if !ENABLED.load(Relaxed) {
+        return;
+    }
+    let widget = win::hwnd(WIDGET.load(Relaxed));
+    if widget.is_null() || unsafe { IsWindow(widget) } == 0 {
+        return;
+    }
+    let sentinel = win::hwnd(SENTINEL.load(Relaxed));
+
+    let host = find_icon_host();
+    let (mode, raised) = if host.is_null() {
+        // No Explorer desktop: stay below everything except our own helper window.
+        let below = unsafe { GetWindow(widget, GW_HWNDNEXT) };
+        if !below.is_null() && below != sentinel {
+            set_z(widget, HWND_BOTTOM);
+        }
+        (MODE_FALLBACK, false)
+    } else {
+        // The sentinel never moves, so a host that is no longer below it has been raised.
+        let raised = !sentinel.is_null() && !is_below(sentinel, host);
+        follow_host(widget, host, raised);
+        (MODE_DESKTOP, raised)
+    };
+
+    let mode_changed = MODE.swap(mode, Relaxed) != mode;
+    let raised_changed = RAISED.swap(raised, Relaxed) != raised;
+    if raised_changed && !sentinel.is_null() {
+        let interval = if raised { POLL_RAISED_MS } else { POLL_IDLE_MS };
+        unsafe {
+            SetTimer(sentinel, TIMER_POLL, interval, None);
+        }
+    }
+    if mode_changed || raised_changed {
+        notify(PinEvent::StatusChanged);
+    }
+}
+
+/// Finds the top-level window that hosts the desktop icons, or null.
+fn find_icon_host() -> HWND {
+    let def_view = win::wide("SHELLDLL_DefView");
+    let worker_class = win::wide("WorkerW");
+    unsafe {
+        let shell = GetShellWindow();
+        if !shell.is_null() && !FindWindowExW(shell, null_mut(), def_view.as_ptr(), null()).is_null() {
+            return shell;
+        }
+        // Before 24H2 the icon view can live in a WorkerW next to Progman.
+        let mut worker = null_mut();
+        for _ in 0..WALK_LIMIT {
+            worker = FindWindowExW(null_mut(), worker, worker_class.as_ptr(), null());
+            if worker.is_null() {
+                break;
+            }
+            if !FindWindowExW(worker, null_mut(), def_view.as_ptr(), null()).is_null() {
+                return worker;
+            }
+        }
+        null_mut()
+    }
+}
+
+/// Puts the widget directly above the host unless it is already there.
+fn follow_host(widget: HWND, host: HWND, raised: bool) {
+    unsafe {
+        if GetWindow(widget, GW_HWNDNEXT) == host {
+            return;
+        }
+        insert_above(widget, host);
+        if GetWindow(widget, GW_HWNDNEXT) == host || is_below(widget, host) {
+            // Directly above, or above with something wedged in between; the next
+            // tick tightens it up.
+            return;
+        }
+
+        // The insert did not put us above the host at all.
+        if !raised {
+            set_z(widget, HWND_BOTTOM);
+        } else if desktop_has_focus(widget, host) {
+            // Last resort, and only while the user is looking at the desktop.
+            set_z(widget, HWND_TOP);
+        }
+    }
+}
+
+unsafe fn insert_above(widget: HWND, host: HWND) {
+    let above_host = GetWindow(host, GW_HWNDPREV);
+    if above_host.is_null() || (is_topmost(above_host) && !is_topmost(host)) {
+        // The host is the highest non-topmost window, so no application window is
+        // above it; the top of the non-topmost band is right next to it.
+        set_z(widget, HWND_TOP);
+    } else {
+        set_z(widget, above_host);
+    }
+    // Never stay topmost: that would put the widget over the user's windows.
+    if is_topmost(widget) && !is_topmost(host) {
+        set_z(widget, HWND_NOTOPMOST);
+    }
+}
+
+fn is_topmost(hwnd: HWND) -> bool {
+    unsafe { GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32 & WS_EX_TOPMOST != 0 }
+}
+
+/// True if `target` comes somewhere after `from` in the z-order.
+fn is_below(from: HWND, target: HWND) -> bool {
+    let mut current = from;
+    for _ in 0..WALK_LIMIT {
+        current = unsafe { GetWindow(current, GW_HWNDNEXT) };
+        if current.is_null() {
+            return false;
+        }
+        if current == target {
+            return true;
+        }
+    }
+    false
+}
+
+fn desktop_has_focus(widget: HWND, host: HWND) -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    foreground.is_null() || foreground == host || foreground == widget
+}
+
+fn set_z(hwnd: HWND, insert_after: HWND) {
+    SELF_Z.store(true, Relaxed);
+    unsafe {
+        SetWindowPos(
+            hwnd,
+            insert_after,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+        );
+    }
+    SELF_Z.store(false, Relaxed);
+}
+
+fn start_burst() {
+    let sentinel = win::hwnd(SENTINEL.load(Relaxed));
+    if sentinel.is_null() {
+        return;
+    }
+    BURST_LEFT.store(BURST_TICKS, Relaxed);
+    unsafe {
+        SetTimer(sentinel, TIMER_BURST, BURST_INTERVAL_MS, None);
+    }
+}
+
+fn notify(event: PinEvent) {
+    if let Some(listener) = LISTENER.get() {
+        listener(event);
+    }
+}
+
+unsafe fn create_sentinel() -> HWND {
+    let class_name = win::wide("TickpaneDesktopSentinel");
+    let title = win::wide("Tickpane helper");
+    let instance = GetModuleHandleW(null());
+    let class = WNDCLASSW {
+        style: 0,
+        lpfnWndProc: Some(sentinel_proc),
+        cbClsExtra: 0,
+        cbWndExtra: 0,
+        hInstance: instance,
+        hIcon: null_mut(),
+        hCursor: null_mut(),
+        hbrBackground: null_mut(),
+        lpszMenuName: null(),
+        lpszClassName: class_name.as_ptr(),
+    };
+    RegisterClassW(&class);
+    // Never shown, never activated; it only needs a place in the z-order.
+    CreateWindowExW(
+        WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+        class_name.as_ptr(),
+        title.as_ptr(),
+        WS_POPUP | WS_DISABLED,
+        0,
+        0,
+        0,
+        0,
+        null_mut(),
+        null_mut(),
+        instance,
+        null(),
+    )
+}
+
+unsafe extern "system" fn win_event_proc(
+    _hook: HWINEVENTHOOK,
+    event: u32,
+    _hwnd: HWND,
+    _object: i32,
+    _child: i32,
+    _thread: u32,
+    _time: u32,
+) {
+    if event == EVENT_SYSTEM_FOREGROUND || event == EVENT_SYSTEM_MINIMIZESTART || event == EVENT_SYSTEM_MINIMIZEEND {
+        sync();
+        start_burst();
+    }
+}
+
+unsafe extern "system" fn sentinel_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match message {
+        WM_TIMER => {
+            match wparam {
+                TIMER_POLL => sync(),
+                TIMER_BURST => {
+                    sync();
+                    if BURST_LEFT.fetch_sub(1, Relaxed) <= 1 {
+                        BURST_LEFT.store(0, Relaxed);
+                        KillTimer(hwnd, TIMER_BURST);
+                    }
+                }
+                TIMER_DISPLAY => {
+                    KillTimer(hwnd, TIMER_DISPLAY);
+                    notify(PinEvent::DisplayChanged);
+                    sync();
+                }
+                _ => {}
+            }
+            return 0;
+        }
+        WM_DISPLAYCHANGE => {
+            SetTimer(hwnd, TIMER_DISPLAY, DISPLAY_SETTLE_MS, None);
+        }
+        WM_SETTINGCHANGE if wparam as u32 == SPI_SETWORKAREA => {
+            SetTimer(hwnd, TIMER_DISPLAY, DISPLAY_SETTLE_MS, None);
+        }
+        WM_WINDOWPOSCHANGING => {
+            // The sentinel is only useful if nothing but us moves it.
+            if !SELF_Z.load(Relaxed) {
+                (*(lparam as *mut WINDOWPOS)).flags |= SWP_NOZORDER;
+            }
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, message, wparam, lparam)
+}
+
+unsafe extern "system" fn widget_proc(
+    hwnd: HWND,
+    message: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    _id: usize,
+    _data: usize,
+) -> LRESULT {
+    match message {
+        WM_WINDOWPOSCHANGING => {
+            // Clicking the widget activates it, and activation normally raises a
+            // window. Strip every z-order change that did not come from `set_z`.
+            if ENABLED.load(Relaxed) && !SELF_Z.load(Relaxed) {
+                (*(lparam as *mut WINDOWPOS)).flags |= SWP_NOZORDER;
+            }
+        }
+        WM_STYLECHANGING => {
+            // The windowing layer rewrites both style words whenever a flag such as
+            // "resizable" changes. Put our requirements back before they apply.
+            let styles = &mut *(lparam as *mut STYLESTRUCT);
+            if wparam as i32 == GWL_EXSTYLE {
+                styles.styleNew = (styles.styleNew | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+            } else if wparam as i32 == GWL_STYLE {
+                styles.styleNew &= !(WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
+                // Visibility is ours alone (see `set_visible`).
+                if HIDDEN.load(Relaxed) {
+                    styles.styleNew &= !WS_VISIBLE;
+                } else {
+                    styles.styleNew |= WS_VISIBLE;
+                }
+            }
+        }
+        WM_SYSCOMMAND => {
+            let command = (wparam & 0xFFF0) as u32;
+            if command == SC_MINIMIZE || command == SC_MAXIMIZE {
+                return 0;
+            }
+        }
+        WM_SIZE => {
+            // If something minimized or maximized the widget anyway, undo it once
+            // this message has been handled.
+            if wparam as u32 == SIZE_MINIMIZED || wparam as u32 == SIZE_MAXIMIZED {
+                PostMessageW(hwnd, RESTORE_MESSAGE.load(Relaxed), 0, 0);
+            }
+        }
+        WM_EXITSIZEMOVE => notify(PinEvent::MovedByUser),
+        WM_NCDESTROY => {
+            RemoveWindowSubclass(hwnd, Some(widget_proc), SUBCLASS_ID);
+        }
+        other if other != 0 && other == RESTORE_MESSAGE.load(Relaxed) => {
+            if !HIDDEN.load(Relaxed) {
+                ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            return 0;
+        }
+        _ => {}
+    }
+    DefSubclassProc(hwnd, message, wparam, lparam)
+}

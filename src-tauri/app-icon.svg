@@ -1,0 +1,18 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024">
+  <!-- Tickpane app icon: a glass pane with a single tick. Source for `npx tauri icon`. -->
+  <defs>
+    <linearGradient id="pane" x1="0" y1="0" x2="1" y2="1">
+      <stop offset="0" stop-color="#4353e0"/>
+      <stop offset="1" stop-color="#16a9c4"/>
+    </linearGradient>
+    <clipPath id="shape">
+      <rect x="88" y="88" width="848" height="848" rx="212"/>
+    </clipPath>
+  </defs>
+  <g clip-path="url(#shape)">
+    <rect x="88" y="88" width="848" height="848" fill="url(#pane)"/>
+    <!-- title strip of the pane -->
+    <rect x="88" y="88" width="848" height="196" fill="#ffffff" fill-opacity="0.16"/>
+  </g>
+  <path d="M318 588 L462 728 L716 430" fill="none" stroke="#ffffff" stroke-width="92" stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

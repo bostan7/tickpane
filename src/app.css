@@ -1,0 +1,54 @@
+:root {
+  color-scheme: dark;
+
+  --font-text: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", Inter, system-ui, sans-serif;
+  --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", Inter, system-ui, sans-serif;
+
+  --text: rgba(255, 255, 255, 0.92);
+  --text-2: rgba(255, 255, 255, 0.64);
+  --text-3: rgba(255, 255, 255, 0.42);
+  --hairline: rgba(255, 255, 255, 0.08);
+  --fill-hover: rgba(255, 255, 255, 0.08);
+  --fill-active: rgba(255, 255, 255, 0.13);
+  --accent: #7db7ff;
+  --ok: #6fd6a0;
+  --warn: #f2c063;
+
+  /* Matches the corner radius Windows 11 gives rounded windows. */
+  --radius-window: 8px;
+  --radius-control: 6px;
+}
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  height: 100%;
+  margin: 0;
+  /* The window itself is transparent; the acrylic backdrop shows through. */
+  background: transparent;
+  overflow: hidden;
+}
+
+body {
+  font-family: var(--font-text);
+  font-size: 13px;
+  line-height: 1.4;
+  color: var(--text);
+  cursor: default;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+#app {
+  height: 100%;
+}
+
+button {
+  font: inherit;
+  color: inherit;
+}
