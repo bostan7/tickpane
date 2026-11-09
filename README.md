@@ -8,8 +8,44 @@ shows the tasks you keep in Todoist.
 
 ## Status
 
-Milestone 1 of 6. The widget window, desktop pinning and the tray menu work.
-Task syncing arrives in milestone 2, so the widget shows a placeholder for now.
+Milestone 2 of 6. The widget is pinned to the desktop, connects to your Todoist
+account and shows your open tasks in five views. Completing, adding and editing
+tasks arrive in milestone 3.
+
+## Connecting your account
+
+1. In Todoist, open **Settings → Integrations → Developer** and copy your API token.
+2. Paste it into the widget and press **Connect**.
+
+Todoist is the only source of truth. The widget asks it for changes about every
+45 seconds, when you click the widget, and when you press Refresh, so a task
+added from another app or an AI chat appears within a minute.
+
+Where things are kept on your PC:
+
+| What | Where |
+| --- | --- |
+| API token | Windows Credential Manager, entry "Tickpane: Todoist API token" |
+| Last known tasks (plain text, for offline use) | `%LOCALAPPDATA%\com.bostan7.tickpane\cache.json` |
+| Position, lock state, last view | `%APPDATA%\com.bostan7.tickpane\settings.json` |
+
+To disconnect for now, quit the widget and delete that entry in Credential
+Manager (Control Panel → Credential Manager → Windows Credentials).
+
+## Views
+
+Click the title at the top of the widget to switch. The last view is remembered.
+
+- **Today**: tasks due today, with overdue tasks listed first in red.
+- **Upcoming**: overdue, then today and the next six days by day, then tasks with no date.
+- **All projects**: every open task grouped by project; click a project to fold it.
+- **A project**: one project, split by its sections.
+- **A filter**: any saved filter, or a Todoist filter query you type (for example `p1 & today`).
+
+Project views list top-level tasks and show how many open subtasks each has.
+
+When Todoist cannot be reached the widget keeps showing the last tasks it
+received, with "offline · last updated HH:MM" at the bottom.
 
 ## Run from source
 
@@ -29,6 +65,9 @@ npm run tauri build -- --no-bundle
 
 The result is `src-tauri/target/release/tickpane.exe`.
 
+Tests: `npm test` (view and date rules), `npm run check` (types) and
+`cargo test` in `src-tauri` (parsing, snapshot and settings).
+
 ## How the desktop pinning works
 
 The widget is an ordinary top-level window that is kept immediately above the
@@ -40,10 +79,15 @@ so it stays visible.
 If no Explorer desktop is found, the widget falls back to a plain
 always-on-bottom window and the tray menu says so.
 
-Two environment variables exist for troubleshooting:
+## Troubleshooting switches
+
+Environment variables, read at start:
 
 - `TICKPANE_PIN=off` runs the widget as a normal window with no pinning.
 - `TICKPANE_BACKDROP=acrylic|blur|system|none` picks the blur technique.
+- `TICKPANE_API_BASE=http://127.0.0.1:8787` points a **debug build** at a local
+  stand-in for the Todoist API. Release builds ignore it and always talk to
+  Todoist.
 
 ## License
 

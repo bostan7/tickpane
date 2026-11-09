@@ -1,0 +1,237 @@
+<script lang="ts">
+  import { colorOf, type Project, type SavedFilter } from "../lib/todoist";
+  import { projectTree, type View } from "../lib/views";
+
+  let {
+    view,
+    title,
+    projects,
+    filters,
+    onselect,
+  }: {
+    view: View;
+    title: string;
+    projects: Project[];
+    filters: SavedFilter[];
+    onselect: (view: View) => void;
+  } = $props();
+
+  let open = $state(false);
+  let query = $state("");
+  let root = $state<HTMLDivElement>();
+
+  const tree = $derived(projectTree(projects));
+
+  function choose(next: View) {
+    open = false;
+    onselect(next);
+  }
+
+  function submitQuery(event: SubmitEvent) {
+    event.preventDefault();
+    const typed = query.trim();
+    if (typed === "") return;
+    query = "";
+    choose({ kind: "filter", query: typed, name: null });
+  }
+
+  function closeOnOutsidePress(event: PointerEvent) {
+    if (open && root && !root.contains(event.target as Node)) open = false;
+  }
+
+  function closeOnEscape(event: KeyboardEvent) {
+    if (event.key === "Escape") open = false;
+  }
+</script>
+
+<svelte:window onpointerdown={closeOnOutsidePress} onkeydown={closeOnEscape} />
+
+<div class="switcher" bind:this={root}>
+  <button class="title" type="button" aria-haspopup="menu" aria-expanded={open} title="Change view" onclick={() => (open = !open)}>
+    <span class="name">{title}</span>
+    <svg class="chevron" class:open width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+      <path d="M2.5 4.5 6 8l3.5-3.5" />
+    </svg>
+  </button>
+
+  {#if open}
+    <div class="menu" role="menu" aria-label="Views">
+      <button type="button" role="menuitemradio" aria-checked={view.kind === "today"} onclick={() => choose({ kind: "today" })}>Today</button>
+      <button type="button" role="menuitemradio" aria-checked={view.kind === "upcoming"} onclick={() => choose({ kind: "upcoming" })}>Upcoming</button>
+      <button type="button" role="menuitemradio" aria-checked={view.kind === "projects"} onclick={() => choose({ kind: "projects" })}>All projects</button>
+
+      {#if tree.length > 0}
+        <p class="heading">Projects</p>
+        {#each tree as { project, depth } (project.id)}
+          <button
+            type="button"
+            role="menuitemradio"
+            aria-checked={view.kind === "project" && view.projectId === project.id}
+            style:padding-left="{10 + depth * 14}px"
+            onclick={() => choose({ kind: "project", projectId: project.id })}
+          >
+            <span class="dot" style:background={colorOf(project.color)}></span>
+            <span class="item-name">{project.name}</span>
+          </button>
+        {/each}
+      {/if}
+
+      <p class="heading">Filters</p>
+      {#each filters as filter (filter.id)}
+        <button
+          type="button"
+          role="menuitemradio"
+          aria-checked={view.kind === "filter" && view.query === filter.query}
+          title={filter.query}
+          onclick={() => choose({ kind: "filter", query: filter.query, name: filter.name })}
+        >
+          <span class="item-name">{filter.name}</span>
+        </button>
+      {/each}
+      <form onsubmit={submitQuery}>
+        <input bind:value={query} type="text" placeholder="Type a filter, e.g. p1 & today" aria-label="Filter query" autocomplete="off" spellcheck="false" />
+        <button class="apply" type="submit" aria-label="Apply filter" title="Apply filter" disabled={query.trim() === ""}>
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M3 8h9.5" />
+            <path d="M9 4.5 12.5 8 9 11.5" />
+          </svg>
+        </button>
+      </form>
+    </div>
+  {/if}
+</div>
+
+<style>
+  .switcher {
+    position: relative;
+    min-width: 0;
+  }
+
+  .title {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    /* The negative margins line the text up with the subtitle; add them back
+       here or the button ends up narrower than its own label. */
+    max-width: calc(100% + 14px);
+    margin: -3px -7px;
+    padding: 3px 7px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    font-family: var(--font-display);
+    font-size: 17px;
+    font-weight: 600;
+    line-height: 1.25;
+    cursor: default;
+    transition: background-color 120ms ease;
+  }
+
+  .title:hover,
+  .title[aria-expanded="true"] {
+    background: var(--fill-hover);
+  }
+
+  .title:focus-visible,
+  .menu button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
+  }
+
+  .name,
+  .item-name {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chevron {
+    flex: none;
+    color: var(--text-2);
+    transition: transform 140ms ease;
+  }
+
+  .chevron.open {
+    transform: rotate(180deg);
+  }
+
+  .menu {
+    position: absolute;
+    top: calc(100% + 8px);
+    left: -7px;
+    z-index: 10;
+    display: flex;
+    flex-direction: column;
+    width: min(264px, calc(100vw - 22px));
+    max-height: calc(100vh - 86px);
+    padding: 5px;
+    overflow-y: auto;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-window);
+    background: rgba(38, 38, 43, 0.97);
+    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+  }
+
+  .menu button {
+    display: flex;
+    flex: none;
+    align-items: center;
+    gap: 8px;
+    padding: 6px 10px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    text-align: left;
+    cursor: default;
+  }
+
+  .menu button:hover {
+    background: var(--fill-hover);
+  }
+
+  .menu button[aria-checked="true"] {
+    background: var(--fill-active);
+    color: var(--accent);
+  }
+
+  .heading {
+    margin: 8px 10px 3px;
+    font-size: 11px;
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--text-3);
+    text-transform: uppercase;
+  }
+
+  .dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+
+  form {
+    display: flex;
+    flex: none;
+    gap: 4px;
+    margin: 4px 5px 5px;
+  }
+
+  input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .menu .apply {
+    justify-content: center;
+    width: 30px;
+    padding: 0;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+    color: var(--text-2);
+  }
+
+  .menu .apply:disabled {
+    opacity: 0.4;
+  }
+</style>

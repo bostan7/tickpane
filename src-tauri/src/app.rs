@@ -12,7 +12,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::desktop_pin::{self, PinEvent, PinStatus};
 use crate::effects::Backdrop;
 use crate::geometry;
-use crate::settings::{self, Settings};
+use crate::settings::{self, Settings, View};
+use crate::sync::SyncEngine;
 use crate::tray::TrayHandles;
 use crate::win::RawHwnd;
 
@@ -69,6 +70,8 @@ pub struct UiState {
     pub pin: PinStatus,
     pub monitor: Option<MonitorSummary>,
     pub backdrop: Backdrop,
+    pub view: View,
+    pub collapsed_groups: Vec<String>,
     pub version: &'static str,
 }
 
@@ -88,6 +91,8 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         monitor: geometry::monitor_of(state.widget.load(Relaxed))
             .map(|monitor| MonitorSummary { name: monitor.name, scale: monitor.scale }),
         backdrop: state.backdrop.get().copied().unwrap_or(Backdrop::None),
+        view: settings.view,
+        collapsed_groups: settings.collapsed_groups,
         version: env!("CARGO_PKG_VERSION"),
     }
 }
@@ -128,6 +133,24 @@ pub fn set_visible(app: &AppHandle, visible: bool) {
 pub fn toggle_visible(app: &AppHandle) {
     let visible = app.state::<AppState>().settings().visible;
     set_visible(app, !visible);
+}
+
+/// Remembers the view and, for a filter view, has the sync engine run the filter.
+pub fn set_view(app: &AppHandle, view: View) {
+    let filter_query = view.filter_query();
+    update(app, |settings| settings.view = view);
+    app.state::<SyncEngine>().set_filter_query(app, filter_query);
+    broadcast(app);
+}
+
+pub fn set_group_collapsed(app: &AppHandle, group: String, collapsed: bool) {
+    update(app, |settings| {
+        settings.collapsed_groups.retain(|existing| *existing != group);
+        if collapsed {
+            settings.collapsed_groups.push(group);
+        }
+    });
+    broadcast(app);
 }
 
 /// Shows the widget for the first time, once the page has something to paint.

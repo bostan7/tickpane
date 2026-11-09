@@ -5,16 +5,22 @@
 compile_error!("Tickpane only runs on Windows.");
 
 mod app;
+mod credentials;
 mod desktop_pin;
 mod effects;
 mod geometry;
 mod settings;
+mod store;
+mod sync;
+mod todoist;
 mod tray;
 mod win;
 
 use std::time::Duration;
 
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+
+use crate::sync::SyncEngine;
 
 /// How long to wait for the page before showing the widget regardless.
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(3);
@@ -34,6 +40,33 @@ fn widget_ready(app: AppHandle) {
     app::reveal(&app);
 }
 
+#[tauri::command]
+fn get_data(app: AppHandle) -> sync::DataBundle {
+    app.state::<SyncEngine>().bundle()
+}
+
+/// Checks the token with Todoist and saves it in Credential Manager if it is accepted.
+#[tauri::command]
+async fn connect_todoist(app: AppHandle, token: String) -> Result<(), String> {
+    let engine = app.state::<SyncEngine>();
+    engine.connect(&app, token).await
+}
+
+#[tauri::command]
+fn refresh(app: AppHandle) {
+    app.state::<SyncEngine>().refresh();
+}
+
+#[tauri::command]
+fn set_view(app: AppHandle, view: settings::View) {
+    app::set_view(&app, view);
+}
+
+#[tauri::command]
+fn set_group_collapsed(app: AppHandle, group: String, collapsed: bool) {
+    app::set_group_collapsed(&app, group, collapsed);
+}
+
 fn main() {
     tauri::Builder::default()
         // Launching a second copy brings the existing widget back instead.
@@ -41,7 +74,16 @@ fn main() {
             let handle = app.clone();
             let _ = app.run_on_main_thread(move || app::set_visible(&handle, true));
         }))
-        .invoke_handler(tauri::generate_handler![get_ui_state, set_locked, widget_ready])
+        .invoke_handler(tauri::generate_handler![
+            get_ui_state,
+            set_locked,
+            widget_ready,
+            get_data,
+            connect_todoist,
+            refresh,
+            set_view,
+            set_group_collapsed
+        ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {
             // Alt+F4 on the widget must not close it; quitting is done from the tray.
@@ -53,14 +95,20 @@ fn main() {
         })
         .build(tauri::generate_context!())
         .expect("failed to start Tickpane")
-        .run(|_app, event| {
+        .run(|app, event| match event {
             // Stay alive in the tray when no window is open. `code` is only set
             // for an explicit exit, which is allowed through.
-            if let RunEvent::ExitRequested { api, code, .. } = event {
+            RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none() {
                     api.prevent_exit();
                 }
             }
+            RunEvent::Exit => {
+                if let Some(engine) = app.try_state::<SyncEngine>() {
+                    engine.flush();
+                }
+            }
+            _ => {}
         });
 }
 
@@ -69,6 +117,10 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let settings = settings::load(&settings_path);
     let locked = settings.locked;
     let saved_geometry = settings.geometry.clone();
+
+    // The task cache is machine-local data, so it goes under %LOCALAPPDATA%.
+    let cache_path = app.path().app_local_data_dir()?.join("cache.json");
+    app.manage(SyncEngine::new(cache_path, settings.view.filter_query())?);
     app.manage(app::AppState::new(settings, settings_path));
 
     // Created hidden; `desktop_pin` shows it once it is styled, placed and painted.
@@ -100,6 +152,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let tray = tray::build(app, &app::ui_state(app))?;
     app.state::<app::AppState>().attach_tray(tray);
 
+    sync::start(app);
     app::reveal_after(app, REVEAL_TIMEOUT);
     Ok(())
 }

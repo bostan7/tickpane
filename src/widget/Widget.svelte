@@ -1,131 +1,244 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
-  import { getUiState, onUiState, setLocked, widgetReady, type UiState } from "../lib/backend";
+  import {
+    getData,
+    getUiState,
+    onFilterResult,
+    onSyncStatus,
+    onTaskData,
+    onUiState,
+    refresh,
+    setGroupCollapsed,
+    setLocked,
+    setView,
+    widgetReady,
+    type FilterResult,
+    type SyncStatus,
+    type UiState,
+  } from "../lib/backend";
+  import { EMPTY_DATA, type TaskData } from "../lib/todoist";
+  import { buildView, viewTitle, type View } from "../lib/views";
+  import ConnectPanel from "./ConnectPanel.svelte";
+  import TaskRow from "./TaskRow.svelte";
+  import ViewSwitcher from "./ViewSwitcher.svelte";
 
   let ui = $state<UiState | null>(null);
+  let status = $state<SyncStatus | null>(null);
+  // Replaced wholesale on every update, so there is no need to track them deeply.
+  let data = $state.raw<TaskData>(EMPTY_DATA);
+  let filter = $state.raw<FilterResult | null>(null);
   let now = $state(new Date());
+
+  const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 
   // Until the backend answers, behave as locked so nothing can be dragged by accident.
   const locked = $derived(ui?.locked ?? true);
+  const view = $derived<View>(ui?.view ?? { kind: "today" });
+  const connected = $derived(status?.auth === "ok");
+  const collapsed = $derived(new Set(ui?.collapsedGroups ?? []));
+  const title = $derived(viewTitle(view, data));
+
+  /** The filter answer on hand belongs to the filter being shown. */
+  const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
+  const model = $derived(buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now));
+
+  type Body = "starting" | "connect" | "loading" | "unreachable" | "filter-loading" | "filter-error" | "empty" | "list";
+
+  // Decides what the body shows. An empty list is only ever shown when Todoist
+  // has actually told us there is nothing: never while loading or after a failure.
+  const body = $derived.by<Body>(() => {
+    if (!status) return "starting";
+    if (status.auth !== "ok") return "connect";
+    if (!status.hasSnapshot) return status.phase === "offline" || status.phase === "error" ? "unreachable" : "loading";
+    if (view.kind === "filter") {
+      if (!filterAnswer) return "filter-loading";
+      if (filterAnswer.tasks === null) return "filter-error";
+    }
+    return model.total === 0 ? "empty" : "list";
+  });
 
   const dateLabel = $derived(
     now.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }),
   );
 
-  const layerLabel = $derived.by(() => {
-    switch (ui?.pin.mode) {
-      case "desktop":
-        return "Desktop, behind all windows";
-      case "fallback":
-        return "Fallback, bottom of the stack";
-      case "disabled":
-        return "Off (debug run)";
-      default:
-        return "Checking…";
-    }
+  const subtitle = $derived.by(() => {
+    if (body !== "list" && body !== "empty") return dateLabel;
+    const count = `${model.total} ${model.total === 1 ? "task" : "tasks"}`;
+    return view.kind === "today" ? `${dateLabel} · ${count}` : count;
   });
 
-  const displayLabel = $derived.by(() => {
-    if (!ui?.monitor) return "Unknown";
-    // Windows names monitors like \\.\DISPLAY1.
-    const name = ui.monitor.name.replace(/^\\\\\.\\/, "");
-    return `${name} · ${Math.round(ui.monitor.scale * 100)}%`;
-  });
-
-  const statusLabel = $derived.by(() => {
-    if (!ui) return "Starting…";
-    if (!locked) return "Drag the header to move, an edge to resize";
-    if (ui.pin.mode === "desktop") return "Pinned to desktop";
-    if (ui.pin.mode === "fallback") return "Desktop not found, staying behind windows";
-    return "Pinning is off";
+  const statusLine = $derived.by((): { tone: "ok" | "warn" | "idle"; text: string } => {
+    if (!locked) return { tone: "ok", text: "Drag the header to move, an edge to resize" };
+    if (!status) return { tone: "idle", text: "Starting…" };
+    if (status.auth !== "ok") return { tone: "idle", text: "Not connected" };
+    const time = status.syncedAt === null ? null : clockFormat.format(status.syncedAt);
+    if (status.phase === "offline") return { tone: "warn", text: time ? `offline · last updated ${time}` : "offline" };
+    if (status.phase === "error") return { tone: "warn", text: time ? `sync problem · last updated ${time}` : "sync problem" };
+    return time ? { tone: "ok", text: `Synced ${time}` } : { tone: "idle", text: "Syncing…" };
   });
 
   onMount(() => {
     let disposed = false;
-    let stopListening: (() => void) | undefined;
+    const stops: (() => void)[] = [];
+    const keep = (subscription: Promise<() => void>) =>
+      subscription.then((stop) => (disposed ? stop() : stops.push(stop)));
 
-    onUiState((next) => (ui = next)).then((stop) => {
-      if (disposed) stop();
-      else stopListening = stop;
-    });
+    keep(onUiState((next) => (ui = next)));
+    keep(onSyncStatus((next) => (status = next)));
+    keep(onTaskData((next) => (data = next)));
+    keep(onFilterResult((next) => (filter = next)));
 
-    getUiState()
-      .then((initial) => (ui = initial))
+    Promise.all([getUiState(), getData()])
+      .then(([initialUi, bundle]) => {
+        ui = initialUi;
+        status = bundle.status;
+        data = bundle.data;
+        filter = bundle.filter;
+      })
       .catch((error) => console.error("could not read the widget state", error))
       .finally(() => widgetReady());
 
+    // Keeps "today", overdue marks and the date line right as time passes.
     const clock = setInterval(() => (now = new Date()), 30_000);
 
     return () => {
       disposed = true;
-      stopListening?.();
+      stops.forEach((stop) => stop());
       clearInterval(clock);
     };
   });
 
   function beginDrag(event: MouseEvent) {
     if (locked || event.button !== 0) return;
-    if ((event.target as HTMLElement).closest("button")) return;
+    if ((event.target as HTMLElement).closest("button, input, [role='menu']")) return;
     void getCurrentWindow().startDragging();
   }
 
-  function toggleLock() {
-    if (ui) void setLocked(!ui.locked);
+  // Clicking anywhere on the widget asks for fresh data, at most every ten seconds.
+  let lastClickRefresh = 0;
+  function refreshOnPress() {
+    if (!connected || Date.now() - lastClickRefresh < 10_000) return;
+    lastClickRefresh = Date.now();
+    void refresh();
+  }
+
+  function refreshNow() {
+    lastClickRefresh = Date.now();
+    void refresh();
   }
 </script>
 
 <svelte:window oncontextmenu={(event) => event.preventDefault()} />
 
-<main class="card" class:unlocked={!locked} class:no-backdrop={ui?.backdrop === "none"}>
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<main class="card" class:unlocked={!locked} class:no-backdrop={ui?.backdrop === "none"} onpointerdown={refreshOnPress}>
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header class="header" onmousedown={beginDrag}>
     <div class="titles">
-      <h1>Today</h1>
-      <p class="date">{dateLabel}</p>
+      {#if connected}
+        <ViewSwitcher {view} {title} projects={data.projects} filters={data.filters} onselect={(next) => void setView(next)} />
+      {:else}
+        <h1>Tickpane</h1>
+      {/if}
+      <p class="subtitle">{subtitle}</p>
     </div>
 
-    <button
-      class="icon-button"
-      class:active={!locked}
-      type="button"
-      title={locked ? "Unlock to move and resize" : "Lock position"}
-      aria-label={locked ? "Unlock to move and resize" : "Lock position"}
-      aria-pressed={!locked}
-      onclick={toggleLock}
-    >
-      <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <rect x="3.5" y="7.5" width="9" height="6" rx="1.5" />
-        {#if locked}
-          <path d="M5.5 7.5V5.2a2.5 2.5 0 0 1 5 0v2.3" />
-        {:else}
-          <path d="M5.5 7.5V5.2a2.5 2.5 0 0 1 4.85-.85" />
-        {/if}
-      </svg>
-    </button>
+    <div class="actions">
+      {#if connected}
+        <button class="icon-button" type="button" title="Refresh" aria-label="Refresh" onclick={refreshNow}>
+          <svg class:spinning={status?.phase === "syncing"} width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13.2 8a5.2 5.2 0 1 1-1.6-3.75" />
+            <path d="M13.3 2.6v2.9h-2.9" />
+          </svg>
+        </button>
+      {/if}
+      <button
+        class="icon-button"
+        class:active={!locked}
+        type="button"
+        title={locked ? "Unlock to move and resize" : "Lock position"}
+        aria-label={locked ? "Unlock to move and resize" : "Lock position"}
+        aria-pressed={!locked}
+        onclick={() => ui && void setLocked(!ui.locked)}
+      >
+        <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="3.5" y="7.5" width="9" height="6" rx="1.5" />
+          {#if locked}
+            <path d="M5.5 7.5V5.2a2.5 2.5 0 0 1 5 0v2.3" />
+          {:else}
+            <path d="M5.5 7.5V5.2a2.5 2.5 0 0 1 4.85-.85" />
+          {/if}
+        </svg>
+      </button>
+    </div>
   </header>
 
-  <section class="body">
-    <div class="empty">
-      <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <circle cx="12" cy="12" r="8.5" />
-        <path d="M8.4 12.3l2.4 2.4 4.8-5.2" />
-      </svg>
-      <p class="empty-title">No account connected yet</p>
-      <p class="empty-text">Task syncing arrives in the next milestone.</p>
-    </div>
-
-    <dl class="facts">
-      <div><dt>Layer</dt><dd>{layerLabel}</dd></div>
-      <div><dt>Show desktop</dt><dd>{ui?.pin.showDesktop ? "Active" : "Inactive"}</dd></div>
-      <div><dt>Display</dt><dd>{displayLabel}</dd></div>
-      <div><dt>Position</dt><dd>{locked ? "Locked" : "Unlocked"}</dd></div>
-    </dl>
+  <section class="body" aria-live="polite">
+    {#if body === "connect"}
+      <ConnectPanel invalid={status?.auth === "invalid"} />
+    {:else if body === "list"}
+      {#each model.groups as group (group.id)}
+        <section class="group" class:overdue={group.tone === "overdue"} class:muted={group.tone === "muted"}>
+          {#if group.title !== null}
+            {#if group.collapsible}
+              <button
+                class="group-head"
+                type="button"
+                aria-expanded={!group.collapsed}
+                style:padding-left="{group.depth * 12}px"
+                onclick={() => void setGroupCollapsed(group.id, !group.collapsed)}
+              >
+                <svg class="fold" class:folded={group.collapsed} width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M2.5 4.5 6 8l3.5-3.5" />
+                </svg>
+                {#if group.color}<span class="dot" style:background={group.color}></span>{/if}
+                <span class="group-title">{group.title}</span>
+                <span class="count">{group.count}</span>
+              </button>
+            {:else}
+              <h2 class="group-head">
+                <span class="group-title">{group.title}</span>
+                <span class="count">{group.count}</span>
+              </h2>
+            {/if}
+          {/if}
+          {#if !group.collapsed}
+            <ul class="rows">
+              {#each group.rows as row (row.task.id)}
+                <TaskRow {row} />
+              {/each}
+            </ul>
+          {/if}
+        </section>
+      {/each}
+    {:else}
+      <div class="notice" class:pulse={body === "loading" || body === "filter-loading" || body === "starting"}>
+        {#if body === "empty"}
+          <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="12" r="8.5" />
+            <path d="M8.4 12.3l2.4 2.4 4.8-5.2" />
+          </svg>
+          <p class="notice-title">{model.emptyMessage}</p>
+        {:else if body === "unreachable"}
+          <p class="notice-title">Can't load your tasks yet</p>
+          <p class="notice-text">{status?.error ?? "Todoist could not be reached."}</p>
+          <button class="text-button" type="button" onclick={refreshNow}>Try again</button>
+        {:else if body === "filter-error"}
+          <p class="notice-title">This filter could not be run</p>
+          <p class="notice-text">{filterAnswer?.error ?? "Todoist did not accept the query."}</p>
+        {:else if body === "filter-loading"}
+          <p class="notice-title">Running filter…</p>
+        {:else if body === "loading"}
+          <p class="notice-title">Loading your tasks…</p>
+        {/if}
+      </div>
+    {/if}
   </section>
 
   <footer class="footer">
-    <span class="dot" class:warn={ui !== null && ui.pin.mode !== "desktop"}></span>
-    <span class="status">{statusLabel}</span>
+    <span class="status-dot {statusLine.tone}"></span>
+    <span class="status" title={status?.error ?? undefined}>{statusLine.text}</span>
     {#if ui}<span class="version">v{ui.version}</span>{/if}
   </footer>
 </main>
@@ -155,7 +268,7 @@
     display: flex;
     align-items: flex-start;
     justify-content: space-between;
-    gap: 12px;
+    gap: 10px;
     padding: 16px 12px 10px 18px;
   }
 
@@ -167,6 +280,13 @@
     cursor: grabbing;
   }
 
+  .titles {
+    display: flex;
+    flex-direction: column;
+    align-items: flex-start;
+    min-width: 0;
+  }
+
   h1 {
     margin: 0;
     font-family: var(--font-display);
@@ -175,16 +295,21 @@
     line-height: 1.25;
   }
 
-  .date {
+  .subtitle {
     margin: 2px 0 0;
     font-size: 12px;
     color: var(--text-2);
   }
 
+  .actions {
+    display: flex;
+    flex: none;
+    gap: 2px;
+  }
+
   .icon-button {
     display: grid;
     place-items: center;
-    flex: none;
     width: 28px;
     height: 28px;
     padding: 0;
@@ -211,90 +336,175 @@
     color: var(--accent);
   }
 
-  .icon-button:focus-visible {
+  .icon-button:focus-visible,
+  .group-head:focus-visible,
+  .text-button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
 
-  .body {
-    display: flex;
-    flex: 1;
-    flex-direction: column;
-    gap: 18px;
-    min-height: 0;
-    padding: 4px 18px 12px;
-    overflow: auto;
+  .spinning {
+    animation: spin 900ms linear infinite;
   }
 
-  .empty {
+  @keyframes spin {
+    to {
+      transform: rotate(360deg);
+    }
+  }
+
+  .body {
+    flex: 1;
+    min-height: 0;
+    padding: 2px 18px 8px;
+    overflow-y: auto;
+    scrollbar-gutter: stable;
+  }
+
+  .group + .group {
+    margin-top: 10px;
+  }
+
+  .group-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    width: 100%;
+    margin: 0 0 2px;
+    padding: 4px 0;
+    border: 0;
+    border-bottom: 1px solid var(--hairline);
+    border-radius: 0;
+    background: transparent;
+    font-size: 12px;
+    font-weight: 600;
+    color: var(--text-2);
+    text-align: left;
+    cursor: default;
+  }
+
+  button.group-head:hover {
+    color: var(--text);
+  }
+
+  .overdue > .group-head {
+    color: var(--overdue);
+  }
+
+  .group-title {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .count {
+    flex: none;
+    font-weight: 400;
+    color: var(--text-3);
+  }
+
+  .fold {
+    flex: none;
+    transition: transform 140ms ease;
+  }
+
+  .fold.folded {
+    transform: rotate(-90deg);
+  }
+
+  .dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+
+  .rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .muted .rows {
+    color: var(--text-2);
+  }
+
+  .notice {
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 26px 8px 6px;
+    gap: 4px;
+    padding: 34px 8px 8px;
     color: var(--text-2);
     text-align: center;
   }
 
-  .empty svg {
-    margin-bottom: 10px;
+  .notice svg {
+    margin-bottom: 6px;
     color: var(--text-3);
   }
 
-  .empty-title {
+  .notice-title {
     margin: 0;
     font-size: 14px;
     font-weight: 600;
     color: var(--text);
   }
 
-  .empty-text {
-    margin: 4px 0 0;
+  .notice-text {
+    margin: 0;
     font-size: 12px;
   }
 
-  .facts {
-    display: flex;
-    flex-direction: column;
-    margin: 0;
-    border-top: 1px solid var(--hairline);
-  }
-
-  .facts div {
-    display: flex;
-    justify-content: space-between;
-    gap: 12px;
-    padding: 8px 0;
-    border-bottom: 1px solid var(--hairline);
-  }
-
-  dt {
-    flex: none;
+  .pulse .notice-title {
+    font-weight: 400;
     color: var(--text-2);
+    animation: pulse 1.6s ease-in-out infinite;
   }
 
-  dd {
-    margin: 0;
-    text-align: right;
+  @keyframes pulse {
+    50% {
+      opacity: 0.45;
+    }
+  }
+
+  .text-button {
+    margin-top: 8px;
+    padding: 5px 12px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+    background: var(--fill-hover);
+    cursor: default;
+  }
+
+  .text-button:hover {
+    background: var(--fill-active);
   }
 
   .footer {
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 10px 18px 12px;
+    padding: 9px 18px 12px;
     font-size: 11.5px;
     color: var(--text-3);
   }
 
-  .dot {
+  .status-dot {
     flex: none;
     width: 6px;
     height: 6px;
     border-radius: 50%;
+    background: var(--text-3);
+  }
+
+  .status-dot.ok {
     background: var(--ok);
   }
 
-  .dot.warn {
+  .status-dot.warn {
     background: var(--warn);
   }
 
@@ -308,5 +518,12 @@
 
   .version {
     flex: none;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .spinning,
+    .pulse .notice-title {
+      animation: none;
+    }
   }
 </style>

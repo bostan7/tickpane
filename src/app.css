@@ -13,6 +13,11 @@
   --accent: #7db7ff;
   --ok: #6fd6a0;
   --warn: #f2c063;
+  --overdue: #ff8a80;
+  /* Todoist's priority colours, lightened for a dark background. */
+  --p1: #ff7066;
+  --p2: #ffa033;
+  --p3: #5c9dff;
 
   /* Matches the corner radius Windows 11 gives rounded windows. */
   --radius-window: 8px;
@@ -51,4 +56,41 @@ body {
 button {
   font: inherit;
   color: inherit;
+}
+
+input {
+  padding: 6px 9px;
+  border: 1px solid var(--hairline);
+  border-radius: var(--radius-control);
+  background: rgba(0, 0, 0, 0.28);
+  font: inherit;
+  color: inherit;
+  /* Text fields are the one place where selecting text makes sense. */
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+input::placeholder {
+  color: var(--text-3);
+}
+
+input:focus-visible {
+  border-color: var(--accent);
+  outline: none;
+}
+
+/* Slim scrollbars that stay out of the way until needed. */
+::-webkit-scrollbar {
+  width: 8px;
+}
+
+::-webkit-scrollbar-thumb {
+  border: 2px solid transparent;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.18);
+  background-clip: content-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: rgba(255, 255, 255, 0.32);
 }

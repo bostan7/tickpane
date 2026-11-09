@@ -2,10 +2,11 @@
 
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Wry};
+use tauri::{AppHandle, Manager, Wry};
 
 use crate::app::{self, UiState};
 use crate::desktop_pin::PinMode;
+use crate::sync::SyncEngine;
 
 const TRAY_ID: &str = "tickpane";
 
@@ -19,8 +20,8 @@ pub struct TrayHandles {
 pub fn build(app: &AppHandle, ui: &UiState) -> tauri::Result<TrayHandles> {
     let toggle = MenuItem::with_id(app, "toggle", toggle_label(ui), true, None::<&str>)?;
     let lock = CheckMenuItem::with_id(app, "lock", "Lock position", true, ui.locked, None::<&str>)?;
-    // Refresh and Settings get wired up in later milestones.
-    let refresh = MenuItem::with_id(app, "refresh", "Refresh", false, None::<&str>)?;
+    let refresh = MenuItem::with_id(app, "refresh", "Refresh", true, None::<&str>)?;
+    // Settings arrives in a later milestone.
     let settings = MenuItem::with_id(app, "settings", "Settings…", false, None::<&str>)?;
     let status = MenuItem::with_id(app, "status", status_label(ui), false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Tickpane", true, None::<&str>)?;
@@ -47,6 +48,7 @@ pub fn build(app: &AppHandle, ui: &UiState) -> tauri::Result<TrayHandles> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "toggle" => app::toggle_visible(app),
             "lock" => app::toggle_locked(app),
+            "refresh" => app.state::<SyncEngine>().refresh(),
             "quit" => app::quit(app),
             _ => {}
         })

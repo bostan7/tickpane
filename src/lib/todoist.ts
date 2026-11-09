@@ -1,0 +1,120 @@
+// Todoist objects as the backend forwards them. Field names follow the Todoist
+// API (snake_case), unlike the rest of the app.
+
+export interface Due {
+  /** `YYYY-MM-DD`, or a date-time when the task has a time of day. */
+  date: string;
+  datetime?: string | null;
+  /** Set when the time is fixed to a time zone rather than "floating". */
+  timezone?: string | null;
+  /** The text the date was entered as, such as "every monday". */
+  string: string;
+  is_recurring: boolean;
+}
+
+export interface Task {
+  id: string;
+  content: string;
+  description: string;
+  project_id: string | null;
+  section_id: string | null;
+  parent_id: string | null;
+  child_order: number;
+  day_order: number;
+  /** 1 (normal) to 4 (urgent). The Todoist apps show 4 as "P1". */
+  priority: number;
+  due: Due | null;
+  labels: string[];
+}
+
+export interface Project {
+  id: string;
+  name: string;
+  /** A Todoist colour name such as `berry_red`. */
+  color: string;
+  parent_id: string | null;
+  child_order: number;
+  inbox_project: boolean;
+}
+
+export interface Section {
+  id: string;
+  project_id: string | null;
+  name: string;
+  section_order: number;
+}
+
+export interface Label {
+  id: string;
+  name: string;
+  color: string;
+}
+
+export interface SavedFilter {
+  id: string;
+  name: string;
+  query: string;
+  item_order: number;
+}
+
+/** The open tasks and everything needed to show them. */
+export interface TaskData {
+  tasks: Task[];
+  projects: Project[];
+  sections: Section[];
+  labels: Label[];
+  filters: SavedFilter[];
+}
+
+export const EMPTY_DATA: TaskData = { tasks: [], projects: [], sections: [], labels: [], filters: [] };
+
+// Todoist's fixed colour palette, by the names the API uses.
+const COLORS: Record<string, string> = {
+  berry_red: "#b8256f",
+  red: "#db4035",
+  orange: "#ff9933",
+  yellow: "#fad000",
+  olive_green: "#afb83b",
+  lime_green: "#7ecc49",
+  green: "#299438",
+  mint_green: "#6accbc",
+  teal: "#158fad",
+  sky_blue: "#14aaf5",
+  light_blue: "#96c3eb",
+  blue: "#4073ff",
+  grape: "#884dff",
+  violet: "#af38eb",
+  lavender: "#eb96eb",
+  magenta: "#e05194",
+  salmon: "#ff8d85",
+  charcoal: "#808080",
+  grey: "#b8b8b8",
+  taupe: "#ccac93",
+};
+
+export function colorOf(name: string | null | undefined): string {
+  return COLORS[name ?? ""] ?? COLORS.charcoal;
+}
+
+/** 1 for P1 (urgent) through 4 for P4 (normal), numbered the way the Todoist apps do. */
+export function priorityLevel(task: Pick<Task, "priority">): 1 | 2 | 3 | 4 {
+  const stored = Math.min(4, Math.max(1, Math.round(task.priority)));
+  return (5 - stored) as 1 | 2 | 3 | 4;
+}
+
+/** Task names may contain Markdown; show them as plain text. */
+export function plainText(markdown: string): string {
+  return (
+    markdown
+      // A leading "* " marks a task that cannot be completed (used as a heading).
+      .replace(/^\* /, "")
+      // [text](url) -> text
+      .replace(/\[([^\]]+)\]\([^)\s]+(?:\s+"[^"]*")?\)/g, "$1")
+      // **bold** and __bold__, then *italic* and _italic_. The delimiters must hug
+      // the text and not sit inside a word, so snake_case names are left alone.
+      .replace(/(^|[^\w*])(\*\*|__)(?=\S)(.+?)(?<=\S)\2(?![\w*])/g, "$1$3")
+      .replace(/(^|[^\w*])(\*|_)(?=\S)(.+?)(?<=\S)\2(?![\w*])/g, "$1$3")
+      .replace(/`([^`]+)`/g, "$1")
+      .trim()
+  );
+}

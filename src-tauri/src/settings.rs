@@ -5,9 +5,40 @@ use std::fs;
 use std::io;
 use std::path::Path;
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::geometry::SavedGeometry;
+
+/// Which list the widget shows.
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "camelCase", rename_all_fields = "camelCase")]
+pub enum View {
+    /// Due today, plus anything overdue.
+    #[default]
+    Today,
+    /// The next seven days by day, then tasks with no date.
+    Upcoming,
+    /// Every open task, grouped by project.
+    Projects,
+    Project {
+        project_id: String,
+    },
+    /// A Todoist filter query; `name` is set when it came from a saved filter.
+    Filter {
+        query: String,
+        #[serde(default)]
+        name: Option<String>,
+    },
+}
+
+impl View {
+    pub fn filter_query(&self) -> Option<String> {
+        match self {
+            View::Filter { query, .. } => Some(query.clone()),
+            _ => None,
+        }
+    }
+}
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
@@ -18,13 +49,30 @@ pub struct Settings {
     pub visible: bool,
     /// Where the widget was last placed; `None` until the user moves it.
     pub geometry: Option<SavedGeometry>,
+    /// The view to come back to.
+    #[serde(deserialize_with = "view_or_default")]
+    pub view: View,
+    /// Ids of the groups (projects, "No date") the user folded away.
+    pub collapsed_groups: Vec<String>,
 }
 
 impl Default for Settings {
     fn default() -> Self {
-        // Unlocked on first run so the widget can be dragged into place.
-        Settings { locked: false, visible: true, geometry: None }
+        Settings {
+            // Unlocked on first run so the widget can be dragged into place.
+            locked: false,
+            visible: true,
+            geometry: None,
+            view: View::default(),
+            collapsed_groups: Vec::new(),
+        }
     }
+}
+
+/// A view this version does not know falls back to Today instead of discarding every setting.
+fn view_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<View, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
 }
 
 /// Reads the settings, falling back to defaults when the file is missing or unreadable.
@@ -51,4 +99,28 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
     let temporary = path.with_extension("json.tmp");
     fs::write(&temporary, text)?;
     fs::rename(&temporary, path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn views_use_the_shape_the_page_sends() {
+        let project: View = serde_json::from_str(r#"{"kind":"project","projectId":"p1"}"#).unwrap();
+        assert_eq!(project, View::Project { project_id: "p1".into() });
+        let filter = View::Filter { query: "p1 & today".into(), name: None };
+        assert_eq!(serde_json::to_string(&filter).unwrap(), r#"{"kind":"filter","query":"p1 & today","name":null}"#);
+        assert_eq!(serde_json::to_string(&View::Today).unwrap(), r#"{"kind":"today"}"#);
+    }
+
+    #[test]
+    fn older_and_unknown_settings_still_load() {
+        let old: Settings = serde_json::from_str(r#"{"locked":true,"visible":true,"geometry":null}"#).unwrap();
+        assert!(old.locked);
+        assert_eq!(old.view, View::Today);
+        let future: Settings = serde_json::from_str(r#"{"locked":true,"view":{"kind":"calendar"}}"#).unwrap();
+        assert!(future.locked);
+        assert_eq!(future.view, View::Today);
+    }
 }
