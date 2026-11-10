@@ -4,16 +4,21 @@
   let {
     onadd,
     onclose,
+    hint = "",
+    text = $bindable(""),
   }: {
     /** Resolves to a line saying what was added; rejects with a message for the user. */
     onadd: (text: string) => Promise<string>;
     onclose: () => void;
+    /** Shown under the field while there is nothing else to say. */
+    hint?: string;
+    /** What the field holds. Bound by a parent that must not lose it when the box goes away. */
+    text?: string;
   } = $props();
 
   /** How long "Added to …" stays up. */
   const CONFIRMATION_MS = 8000;
 
-  let text = $state("");
   let busy = $state(false);
   let note = $state<{ tone: "ok" | "error"; text: string } | null>(null);
   let field = $state<HTMLInputElement>();
@@ -23,6 +28,27 @@
     field?.focus();
     return () => clearTimeout(noteTimer);
   });
+
+  /** Puts the cursor in the field. */
+  export function focus() {
+    field?.focus();
+  }
+
+  /** Forgets what was typed and what was said about it. */
+  export function clear() {
+    text = "";
+    dropNote();
+  }
+
+  /** Takes "Added to …" away. A failure stays, with the text it is about. */
+  export function clearConfirmation() {
+    if (note?.tone === "ok") dropNote();
+  }
+
+  function dropNote() {
+    clearTimeout(noteTimer);
+    note = null;
+  }
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -74,12 +100,15 @@
   </div>
   {#if note}
     <p class="note {note.tone}" role={note.tone === "error" ? "alert" : "status"}>{note.text}</p>
+  {:else if hint}
+    <p class="note hint">{hint}</p>
   {/if}
 </form>
 
 <style>
+  /* The variables let the quick-add popup, which shows this box larger, set its own measures. */
   .add {
-    padding: 0 18px 8px;
+    padding: var(--add-padding, 0 18px 8px);
   }
 
   .row {
@@ -96,7 +125,7 @@
     display: grid;
     flex: none;
     place-items: center;
-    width: 32px;
+    width: var(--add-button-width, 32px);
     padding: 0;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-control);
@@ -135,10 +164,14 @@
   .note {
     margin: 5px 1px 0;
     overflow: hidden;
-    font-size: 11.5px;
+    font-size: var(--add-note-size, 11.5px);
     color: var(--text-2);
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .note.hint {
+    color: var(--text-3);
   }
 
   .note.ok {

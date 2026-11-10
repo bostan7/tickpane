@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "quick-add",
+  "description": "What the quick-add popup may ask the core to do: listen for events, nothing more.",
+  "windows": ["quick-add"],
+  "permissions": ["core:event:allow-listen", "core:event:allow-unlisten"]
+}

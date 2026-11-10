@@ -23,6 +23,9 @@
 //   size:<w>x<h>        lay the page out at another size ("size:" alone undoes it)
 // An element is looked up by aria-label, then by data-day (calendar days), then
 // by exact text. The port can be changed with CDP_PORT.
+// The steps go to the widget's page; CDP_PAGE=quick-add sends them to the page
+// of the quick-add popup instead. CDP_FOCUS=off leaves out the pretence that
+// the page has the keyboard, for checking whether it really does.
 // Exits with 1 if a step fails or the page reported an error meanwhile.
 import { writeFile } from "node:fs/promises";
 
@@ -33,10 +36,12 @@ if (steps.length === 0) {
   process.exit(1);
 }
 
+// The app has two pages. Steps go to the widget unless CDP_PAGE=quick-add asks for the popup.
+const popupWanted = process.env.CDP_PAGE === "quick-add";
 const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then((answer) => answer.json());
-const page = targets.find((target) => target.type === "page");
+const page = targets.find((target) => target.type === "page" && target.url.includes("quick-add") === popupWanted);
 if (!page) {
-  console.error("the widget's page was not found on the debugging port");
+  console.error(`the ${popupWanted ? "popup" : "widget"}'s page was not found on the debugging port`);
   process.exit(1);
 }
 
@@ -206,7 +211,8 @@ async function run(step) {
 await send("Runtime.enable");
 await send("Page.enable");
 // Lets fields take focus and typing even though the widget is not the active window.
-await send("Emulation.setFocusEmulationEnabled", { enabled: true });
+// CDP_FOCUS=off leaves the page as it is, for checking who really has the keyboard.
+if (process.env.CDP_FOCUS !== "off") await send("Emulation.setFocusEmulationEnabled", { enabled: true });
 
 let failed = false;
 for (const step of steps) {

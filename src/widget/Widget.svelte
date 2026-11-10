@@ -100,6 +100,14 @@
     return time ? { tone: "ok", text: `Synced ${time}` } : { tone: "idle", text: "Syncing…" };
   });
 
+  /** Set while the hotkey that opens quick add does not work, so that it never fails unnoticed. */
+  const hotkeyProblem = $derived.by(() => {
+    const hotkey = ui?.hotkey;
+    if (!hotkey?.problem) return null;
+    const label = hotkey.state === "invalid" ? "Hotkey not understood" : `${hotkey.combination} unavailable`;
+    return { label, detail: `${hotkey.problem} You can still add a task from the tray menu.` };
+  });
+
   onMount(() => {
     let disposed = false;
     const stops: (() => void)[] = [];
@@ -343,6 +351,7 @@
   <footer class="footer">
     <span class="status-dot {statusLine.tone}"></span>
     <span class="status" title={status?.error ?? undefined}>{statusLine.text}</span>
+    {#if hotkeyProblem}<span class="hotkey-problem" title={hotkeyProblem.detail}>{hotkeyProblem.label}</span>{/if}
     {#if ui}<span class="version">v{ui.version}</span>{/if}
   </footer>
 </main>
@@ -705,6 +714,11 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  .hotkey-problem {
+    flex: none;
+    color: var(--warn);
   }
 
   .version {

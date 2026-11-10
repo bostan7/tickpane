@@ -14,5 +14,7 @@ export default defineConfig({
   build: {
     // WebView2 is evergreen Chromium; no need to transpile down.
     target: "chrome120",
+    // Two pages: the widget, and the quick-add popup the hotkey opens.
+    rolldownOptions: { input: { widget: "index.html", quickAdd: "quick-add.html" } },
   },
 });

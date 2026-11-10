@@ -60,7 +60,10 @@ foreach ($h in [U]::Order()) {
 }
 if ($widget -eq [IntPtr]::Zero) { 'widget window not found'; return }
 
-$settingsPath = "$env:APPDATA\com.bostan7.tickpane\settings.json"
+# A debug build is taken to be a test run against the mock API, which keeps its
+# settings in a folder of its own (see setup in src-tauri/src/main.rs).
+$settingsFolder = if ($proc.Path -like '*\target\debug\*') { 'com.bostan7.tickpane\mock' } else { 'com.bostan7.tickpane' }
+$settingsPath = "$env:APPDATA\$settingsFolder\settings.json"
 $noZ = 0x0004 -bor 0x0010          # SWP_NOZORDER | SWP_NOACTIVATE
 
 function Get-Rect {

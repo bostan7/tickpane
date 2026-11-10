@@ -9,6 +9,8 @@ mod credentials;
 mod desktop_pin;
 mod effects;
 mod geometry;
+mod hotkey;
+mod quick_add;
 mod settings;
 mod store;
 mod sync;
@@ -87,6 +89,32 @@ async fn add_task(app: AppHandle, text: String) -> Result<Option<todoist::Task>,
     engine.add(&app, text).await
 }
 
+/// Esc in the quick-add popup, or the end of its "Added" line: hides it and
+/// gives the keyboard back to the window that had it.
+#[tauri::command]
+fn quick_add_close(app: AppHandle) {
+    quick_add::close(&app);
+}
+
+/// Brings the popup back, without the keyboard, to say that a task was not added.
+#[tauri::command]
+fn quick_add_reveal(app: AppHandle) {
+    quick_add::reveal(&app);
+}
+
+/// The popup's page says how tall its content is, in logical pixels.
+#[tauri::command]
+fn quick_add_resize(height: f64) {
+    quick_add::set_height(height);
+}
+
+/// Changes the hotkey that opens quick add; an empty text switches it off. The
+/// error is a message for the user, and then the hotkey in use stays as it is.
+#[tauri::command]
+fn set_hotkey(app: AppHandle, combination: String) -> Result<(), String> {
+    app::set_hotkey(&app, &combination)
+}
+
 #[tauri::command]
 fn set_view(app: AppHandle, view: settings::View) {
     app::set_view(&app, view);
@@ -117,15 +145,23 @@ fn main() {
             undo_complete,
             update_task,
             add_task,
+            quick_add_close,
+            quick_add_reveal,
+            quick_add_resize,
+            set_hotkey,
             set_view,
             set_group_collapsed
         ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {
-            // Alt+F4 on the widget must not close it; quitting is done from the tray.
+            // Alt+F4 must not close either window; quitting is done from the tray.
+            // The quick-add popup it hides, the way a click elsewhere does.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == app::WIDGET_LABEL {
                     api.prevent_close();
+                } else if window.label() == quick_add::LABEL {
+                    api.prevent_close();
+                    quick_add::close(window.app_handle());
                 }
             }
         })
@@ -156,13 +192,21 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         std::process::exit(0);
     }
 
-    let settings_path = app.path().app_config_dir()?.join("settings.json");
+    // The task cache is machine-local data, so it goes under %LOCALAPPDATA%.
+    let (mut config_dir, mut cache_dir) = (app.path().app_config_dir()?, app.path().app_local_data_dir()?);
+    if todoist::uses_mock_api() {
+        // A test run against a mock API keeps to a folder of its own, like its
+        // token: it must not move the real widget or put mock tasks in its cache.
+        config_dir.push("mock");
+        cache_dir.push("mock");
+    }
+
+    let settings_path = config_dir.join("settings.json");
     let settings = settings::load(&settings_path);
     let locked = settings.locked;
     let saved_geometry = settings.geometry.clone();
 
-    // The task cache is machine-local data, so it goes under %LOCALAPPDATA%.
-    let cache_path = app.path().app_local_data_dir()?.join("cache.json");
+    let cache_path = cache_dir.join("cache.json");
     app.manage(SyncEngine::new(cache_path, settings.view.filter_query())?);
     app.manage(app::AppState::new(settings, settings_path));
 
@@ -191,6 +235,11 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let pin_enabled = std::env::var("TICKPANE_PIN").map(|value| value != "off").unwrap_or(true);
     let listener_app = app.clone();
     desktop_pin::install(hwnd, pin_enabled, move |event| app::handle_pin_event(&listener_app, event))?;
+
+    // The popup exists, hidden, before the hotkey that opens it is registered,
+    // and the hotkey's fate is known before the tray menu describes it.
+    quick_add::create(app)?;
+    app::start_hotkey(app);
 
     let tray = tray::build(app, &app::ui_state(app))?;
     app.state::<app::AppState>().attach_tray(tray);

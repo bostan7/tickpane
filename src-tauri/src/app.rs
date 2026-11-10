@@ -12,6 +12,8 @@ use tauri::{AppHandle, Emitter, Manager};
 use crate::desktop_pin::{self, PinEvent, PinStatus};
 use crate::effects::Backdrop;
 use crate::geometry;
+use crate::hotkey::{self, HotkeyEvent, HotkeyStatus};
+use crate::quick_add;
 use crate::settings::{self, Settings, View};
 use crate::sync::SyncEngine;
 use crate::tray::TrayHandles;
@@ -74,6 +76,8 @@ pub struct UiState {
     pub collapsed_groups: Vec<String>,
     /// The day weeks start on in Windows' regional settings, 0 (Sunday) to 6.
     pub first_weekday: u8,
+    /// The hotkey that opens quick add, and whether it works.
+    pub hotkey: HotkeyStatus,
     pub version: &'static str,
 }
 
@@ -96,6 +100,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         view: settings.view,
         collapsed_groups: settings.collapsed_groups,
         first_weekday: win::first_weekday(),
+        hotkey: hotkey::status(),
         version: env!("CARGO_PKG_VERSION"),
     }
 }
@@ -154,6 +159,38 @@ pub fn set_group_collapsed(app: &AppHandle, group: String, collapsed: bool) {
         }
     });
     broadcast(app);
+}
+
+/// Registers the hotkey kept in the settings. One that cannot be registered
+/// leaves the app running, and the widget footer and the tray say why.
+pub fn start_hotkey(app: &AppHandle) {
+    let listener_app = app.clone();
+    if let Err(error) = hotkey::install(move |event| handle_hotkey_event(&listener_app, event)) {
+        eprintln!("hotkey: {error}");
+    }
+    let status = hotkey::apply(&app.state::<AppState>().settings().hotkey);
+    if let Some(problem) = status.problem {
+        eprintln!("hotkey: {problem}");
+    }
+}
+
+/// Changes the hotkey, for the settings screen. The new combination is
+/// registered first and stored only if Windows accepts it; if it does not, the
+/// hotkey in use stays and the error says why, in words for the user. An empty
+/// text switches the hotkey off.
+pub fn set_hotkey(app: &AppHandle, combination: &str) -> Result<(), String> {
+    let status = hotkey::switch_to(combination)?;
+    update(app, |settings| settings.hotkey = status.combination.clone());
+    broadcast(app);
+    Ok(())
+}
+
+fn handle_hotkey_event(app: &AppHandle, event: HotkeyEvent) {
+    match event {
+        HotkeyEvent::Pressed => quick_add::open(app),
+        // A combination another program was holding has come free.
+        HotkeyEvent::StatusChanged => broadcast(app),
+    }
 }
 
 /// Shows the widget for the first time, once the page has something to paint.

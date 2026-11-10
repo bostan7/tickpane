@@ -11,10 +11,11 @@
 // Control endpoints (GET, no token), for driving tests
 //   /control/add       a new urgent task due today, as if added from another app
 //   /control/complete  completes "Water the plants" elsewhere
-//   /control/fail?mode=command|http|drop|lost&times=1
+//   /control/fail?mode=command|http|drop|lost|unauthorized&times=1
 //                      makes the next write fail: Todoist refuses each command,
 //                      answers 503, the connection drops before anything is
-//                      done, or the commands are carried out and the answer lost
+//                      done, the commands are carried out and the answer lost,
+//                      or the token is turned down (401) for that one request
 //   /control/echo?on=0 leaves the changed tasks out of the answer to a write
 //                      (they arrive with the next sync instead); on=bare answers
 //                      a write with "full_sync": true and nothing else, the way
@@ -323,6 +324,10 @@ const server = http.createServer(async (req, res) => {
         console.log(`POST ${path} ${commands.length} command(s) -> 503`);
         return send(res, 503, { error: "Service unavailable", http_code: 503 });
       }
+      if (fault === "unauthorized") {
+        console.log(`POST ${path} ${commands.length} command(s) -> 401`);
+        return send(res, 401, { error: "Unauthorized", http_code: 401 });
+      }
     }
 
     const sync_status = {};
@@ -381,6 +386,10 @@ const server = http.createServer(async (req, res) => {
     if (fault === "drop") {
       console.log(`POST ${path} -> connection dropped`);
       return req.socket.destroy();
+    }
+    if (fault === "unauthorized") {
+      console.log(`POST ${path} -> 401`);
+      return send(res, 401, { error: "Unauthorized", http_code: 401 });
     }
     if (fault && fault !== "lost") {
       console.log(`POST ${path} -> 503`);

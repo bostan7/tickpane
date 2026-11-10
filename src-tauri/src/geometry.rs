@@ -8,13 +8,15 @@
 use std::ptr::{null, null_mut};
 
 use serde::{Deserialize, Serialize};
-use windows_sys::Win32::Foundation::{BOOL, LPARAM, RECT};
+use windows_sys::Win32::Foundation::{BOOL, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Gdi::{
-    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromWindow, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
-    MONITOR_DEFAULTTONEAREST,
+    EnumDisplayMonitors, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HDC, HMONITOR, MONITORINFO,
+    MONITORINFOEXW, MONITOR_DEFAULTTONEAREST,
 };
 use windows_sys::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI};
-use windows_sys::Win32::UI::WindowsAndMessaging::{SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GetCursorPos, SetWindowPos, SWP_NOACTIVATE, SWP_NOSIZE, SWP_NOZORDER,
+};
 
 use crate::win::{self, RawHwnd, Rect};
 
@@ -80,6 +82,24 @@ pub fn monitor_of(raw: RawHwnd) -> Option<Monitor> {
     unsafe { describe(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST)) }
 }
 
+/// The monitor the mouse pointer is on.
+pub fn monitor_at_pointer() -> Option<Monitor> {
+    let mut point = POINT { x: 0, y: 0 };
+    unsafe {
+        if GetCursorPos(&mut point) == 0 {
+            return None;
+        }
+        describe(MonitorFromPoint(point, MONITOR_DEFAULTTONEAREST))
+    }
+}
+
+/// The primary monitor, or any monitor if Windows names none as primary.
+pub fn primary_monitor() -> Option<Monitor> {
+    let mut all = monitors();
+    let primary = all.iter().position(|monitor| monitor.primary).unwrap_or(0);
+    (!all.is_empty()).then(|| all.swap_remove(primary))
+}
+
 unsafe fn describe(monitor: HMONITOR) -> Option<Monitor> {
     let mut info: MONITORINFOEXW = std::mem::zeroed();
     info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -128,7 +148,6 @@ pub fn capture(raw: RawHwnd) -> Option<SavedGeometry> {
 /// Moves the window to its saved placement, or to the default one (top-right of
 /// the primary monitor) when nothing is saved.
 pub fn place(raw: RawHwnd, saved: Option<&SavedGeometry>) {
-    let hwnd = win::hwnd(raw);
     let all = monitors();
     let Some(primary) = all.iter().find(|monitor| monitor.primary).or(all.first()) else {
         return;
@@ -138,8 +157,13 @@ pub fn place(raw: RawHwnd, saved: Option<&SavedGeometry>) {
     let wanted = saved.unwrap_or(&fallback);
     // A monitor that is gone falls back to the primary one, keeping the corner and gaps.
     let monitor = all.iter().find(|monitor| monitor.name == wanted.monitor).unwrap_or(primary);
-    let target = resolve(wanted, monitor);
+    move_to(raw, resolve(wanted, monitor));
+}
 
+/// Moves and sizes a window, in physical pixels, without activating it or
+/// changing its place in the z-order.
+pub fn move_to(raw: RawHwnd, target: Rect) {
+    let hwnd = win::hwnd(raw);
     unsafe {
         // Two steps: arriving on a monitor with different scaling makes the window
         // rescale itself, so the final size is applied once it is already there.

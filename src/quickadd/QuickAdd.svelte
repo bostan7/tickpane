@@ -1,0 +1,227 @@
+<script lang="ts">
+  // The page of the quick-add popup: one field, sent through the same add box
+  // as in the widget. The window itself (where it appears, who has the
+  // keyboard, when it hides) is run by src-tauri/src/quick_add.rs, which tells
+  // this page what happened.
+  import { onMount } from "svelte";
+  import {
+    addTask,
+    closeQuickAdd,
+    getData,
+    getUiState,
+    onQuickAddHidden,
+    onQuickAddShown,
+    onSyncStatus,
+    resizeQuickAdd,
+    revealQuickAdd,
+    type Backdrop,
+    type SyncStatus,
+  } from "../lib/backend";
+  import { EMPTY_DATA } from "../lib/todoist";
+  import { addedSummary } from "../lib/views";
+  import AddBox from "../widget/AddBox.svelte";
+
+  /** How long "Added to …" stays up before the popup closes by itself. */
+  const CONFIRMATION_MS = 1600;
+  const HINT = "Enter adds it · Esc closes · Todoist reads dates, #project, @label and p1 to p4";
+
+  let status = $state<SyncStatus | null>(null);
+  let backdrop = $state<Backdrop>("acrylic");
+  /** The popup has the keyboard. */
+  let focused = $state(true);
+  /**
+   * What is in the field. Kept here, not in the add box: the box goes away
+   * when Todoist turns the token down, and the task being typed must not go with it.
+   */
+  let text = $state("");
+  let card = $state<HTMLElement>();
+  let box = $state<ReturnType<typeof AddBox>>();
+
+  /** The window is on screen. */
+  let shown = false;
+  /** A task is on its way to Todoist. */
+  let sending = false;
+  let closeTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The height the window was last asked to take. */
+  let fitted = 0;
+
+  const connected = $derived(status?.auth === "ok");
+
+  // Without a working connection a field could only disappoint: say where to make one.
+  const message = $derived.by(() => {
+    if (!status) return { title: "Tickpane is still starting", text: "Try again in a moment." };
+    const where = "into the Tickpane widget on your desktop (Win+D shows it), then add the task again.";
+    return status.auth === "invalid"
+      ? { title: "Todoist no longer accepts the saved token", text: `Paste a new API token ${where}` }
+      : { title: "Connect Tickpane to Todoist first", text: `Paste your API token ${where}` };
+  });
+
+  onMount(() => {
+    let disposed = false;
+    const stops: (() => void)[] = [];
+    const keep = (subscription: Promise<() => void>) =>
+      subscription.then((stop) => (disposed ? stop() : stops.push(stop)));
+
+    keep(onSyncStatus((next) => (status = next)));
+    keep(onQuickAddShown((event) => opened(event.focused)));
+    keep(onQuickAddHidden(closed));
+
+    getData()
+      // Unless an update has already come in, which is newer.
+      .then((bundle) => (status ??= bundle.status))
+      .catch((error) => console.error("could not read the sync status", error));
+    getUiState()
+      .then((ui) => (backdrop = ui.backdrop))
+      .catch((error) => console.error("could not read the window state", error));
+
+    // The window is as tall as what the page shows.
+    const observer = new ResizeObserver(fit);
+    if (card) observer.observe(card);
+    fit();
+
+    return () => {
+      disposed = true;
+      stops.forEach((stop) => stop());
+      observer.disconnect();
+      clearTimeout(closeTimer);
+    };
+  });
+
+  function fit() {
+    const height = card ? Math.ceil(card.getBoundingClientRect().height) : 0;
+    if (height > 0 && height !== fitted) {
+      fitted = height;
+      void resizeQuickAdd(height);
+    }
+  }
+
+  /** The window came on screen, or got the keyboard while it was there. */
+  function opened(hasKeyboard: boolean) {
+    shown = true;
+    focused = hasKeyboard;
+    if (!hasKeyboard) return;
+    // Here to type: not to be closed under their hands, nor shown old news.
+    clearTimeout(closeTimer);
+    if (!sending) box?.clearConfirmation();
+    box?.focus();
+  }
+
+  /** The window left the screen. What was typed stays for the next time; "Added" does not. */
+  function closed() {
+    shown = false;
+    clearTimeout(closeTimer);
+    if (!sending) box?.clearConfirmation();
+  }
+
+  function close() {
+    closed();
+    void closeQuickAdd();
+  }
+
+  /** Esc: close and forget what was typed, unless it is on its way to Todoist. */
+  function dismiss() {
+    if (!sending) box?.clear();
+    close();
+  }
+
+  async function add(typed: string): Promise<string> {
+    clearTimeout(closeTimer);
+    sending = true;
+    try {
+      const added = await addTask(typed);
+      // Only for the project's name in "Added to …"; failing to get it is not a failure to add.
+      const data = await getData().then(
+        (bundle) => bundle.data,
+        () => EMPTY_DATA,
+      );
+      if (shown) closeTimer = setTimeout(close, CONFIRMATION_MS);
+      // Closed meanwhile: nobody is there to read "Added", and it must not greet the next opening.
+      else setTimeout(() => (shown ? undefined : box?.clearConfirmation()));
+      return addedSummary(added, data, new Date());
+    } catch (reason) {
+      // Closed meanwhile: a task that was not added must not go unnoticed, so the popup comes back.
+      if (!shown) {
+        shown = true;
+        void revealQuickAdd();
+      }
+      throw reason;
+    } finally {
+      sending = false;
+    }
+  }
+
+  /** Typing while "Added" shows means another task is coming: stay open. */
+  function stayOpen() {
+    clearTimeout(closeTimer);
+  }
+
+  function closeOnEscape(event: KeyboardEvent) {
+    // The add box sees to Esc itself while the cursor is in it.
+    const inBox = event.target instanceof Element && event.target.closest("form") !== null;
+    if (event.key === "Escape" && !inBox) dismiss();
+  }
+
+  /** A click beside the field must not take the cursor out of it. */
+  function keepCursor(event: MouseEvent) {
+    if (event.target instanceof Element && !event.target.closest("input, button")) event.preventDefault();
+  }
+</script>
+
+<svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={closeOnEscape} />
+
+<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
+<main class="card" class:no-backdrop={backdrop === "none"} bind:this={card} onmousedown={keepCursor} oninput={stayOpen}>
+  {#if connected}
+    <AddBox bind:this={box} bind:text onadd={add} onclose={dismiss} hint={focused ? HINT : "Click here to type."} />
+  {:else}
+    <div class="message" role="alert">
+      <p class="message-title">{message.title}</p>
+      <p class="message-text">{message.text} <span class="aside">Esc closes this.</span></p>
+    </div>
+  {/if}
+</main>
+
+<style>
+  .card {
+    padding: 12px 12px 10px;
+    border-radius: var(--radius-window);
+    /* The widget's sheen; the acrylic behind the window supplies the colour. The
+       hairline is a little stronger than the widget's, to give the box an edge
+       over a dark window. */
+    background: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0, rgba(255, 255, 255, 0) 140px);
+    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+    /* Larger type than the widget's: this is read at a glance, in the middle of something else. */
+    font-size: 15px;
+    --add-padding: 0;
+    --add-note-size: 12px;
+    --add-button-width: 40px;
+  }
+
+  /* No blur available: carry the darkness ourselves so text stays readable. */
+  .card.no-backdrop {
+    background-color: rgba(22, 22, 26, 0.94);
+  }
+
+  .card :global(input) {
+    padding: 8px 11px;
+  }
+
+  .message {
+    padding: 1px 4px 2px;
+  }
+
+  .message-title {
+    margin: 0;
+    font-weight: 600;
+  }
+
+  .message-text {
+    margin: 4px 0 0;
+    font-size: 12.5px;
+    color: var(--text-2);
+  }
+
+  .aside {
+    color: var(--text-3);
+  }
+</style>

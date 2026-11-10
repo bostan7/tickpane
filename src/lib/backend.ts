@@ -7,6 +7,21 @@ import type { View } from "./views";
 
 export type PinMode = "desktop" | "fallback" | "disabled";
 export type Backdrop = "acrylic" | "blur" | "system" | "none";
+/**
+ * Whether the hotkey for quick add works: registered, switched off (an empty
+ * setting), held by another program, not a usable combination, or refused by
+ * Windows for another reason.
+ */
+export type HotkeyState = "active" | "off" | "taken" | "invalid" | "failed";
+
+/** Mirrors `HotkeyStatus` in src-tauri/src/hotkey.rs. */
+export interface HotkeyStatus {
+  /** The combination, such as "Ctrl+Alt+T"; empty when there is none. */
+  combination: string;
+  state: HotkeyState;
+  /** Why the hotkey does not work, as a sentence for the user. */
+  problem: string | null;
+}
 
 /** Window and preference state. */
 export interface UiState {
@@ -27,6 +42,8 @@ export interface UiState {
   collapsedGroups: string[];
   /** The day weeks start on in Windows' regional settings, 0 (Sunday) to 6. */
   firstWeekday: number;
+  /** The hotkey that opens quick add from anywhere, and whether it works. */
+  hotkey: HotkeyStatus;
   version: string;
 }
 
@@ -103,6 +120,21 @@ export const setView = (view: View) => invoke<void>("set_view", { view });
 export const setGroupCollapsed = (group: string, collapsed: boolean) =>
   invoke<void>("set_group_collapsed", { group, collapsed });
 
+/**
+ * Changes the hotkey that opens quick add, written like "Ctrl+Alt+T"; an empty
+ * text switches it off. Rejects with a message for the user if the combination
+ * cannot be used or another program holds it, and then the hotkey in use stays.
+ */
+export const setHotkey = (combination: string) => invoke<void>("set_hotkey", { combination });
+
+// The quick-add popup, for its own page.
+/** Hides the popup and gives the keyboard back to the window that had it. */
+export const closeQuickAdd = () => invoke<void>("quick_add_close");
+/** Brings the popup back, without the keyboard, to say that a task was not added. */
+export const revealQuickAdd = () => invoke<void>("quick_add_reveal");
+/** Tells the window how tall the page's content is, in CSS pixels. */
+export const resizeQuickAdd = (height: number) => invoke<void>("quick_add_resize", { height });
+
 const on =
   <T>(event: string) =>
   (handler: (payload: T) => void): Promise<UnlistenFn> =>
@@ -113,3 +145,10 @@ export const onSyncStatus = on<SyncStatus>("sync-status");
 export const onTaskData = on<TaskData>("tasks-data");
 export const onFilterResult = on<FilterResult | null>("filter-result");
 export const onNotice = on<Notice>("task-notice");
+/**
+ * The quick-add popup is on screen. `focused` is false when it does not have
+ * the keyboard: Windows would not hand it over, or the popup came back by
+ * itself to report a failure.
+ */
+export const onQuickAddShown = on<{ focused: boolean }>("quick-add-shown");
+export const onQuickAddHidden = on<null>("quick-add-hidden");
