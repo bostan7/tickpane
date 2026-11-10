@@ -3,8 +3,14 @@
 #   move    - moves and resizes the window, then reports "the user finished dragging"
 #   display - shoves the window aside, then reports "displays changed"; it should return
 #   blur    - puts a striped pattern behind the widget and screenshots it (needs TICKPANE_PIN=off)
+#   endsession - sends the app the two messages Windows sends every window when
+#             the PC shuts down or the user signs out, and reports how long the
+#             app took to answer. The app does what it does at a real shutdown
+#             and is then stopped, as Windows stops it. Use it with a debug
+#             build on the mock API only: with the real widget it sends any
+#             ticked task to Todoist and closes the widget.
 param(
-    [Parameter(Mandatory = $true)][ValidateSet('lock', 'move', 'display', 'blur', 'ui')][string]$Mode,
+    [Parameter(Mandatory = $true)][ValidateSet('lock', 'move', 'display', 'blur', 'ui', 'endsession')][string]$Mode,
     [string]$Shot = '',
     # For -Mode ui: steps separated by ';' -
     #   invoke:<name>  press the button or menu item with that accessible name
@@ -32,6 +38,7 @@ public static class U {
     [DllImport("user32.dll")] public static extern IntPtr SetThreadDpiAwarenessContext(IntPtr ctx);
     [DllImport("user32.dll")] public static extern bool SetWindowPos(IntPtr h, IntPtr after, int x, int y, int cx, int cy, uint flags);
     [DllImport("user32.dll")] public static extern bool PostMessage(IntPtr h, uint msg, IntPtr w, IntPtr l);
+    [DllImport("user32.dll")] public static extern IntPtr SendMessageTimeout(IntPtr h, uint msg, IntPtr w, IntPtr l, uint flags, uint timeout, out IntPtr result);
     [DllImport("user32.dll")] public static extern bool PrintWindow(IntPtr h, IntPtr hdc, uint flags);
     [StructLayout(LayoutKind.Sequential)] public struct RECT { public int L, T, R, B; }
 
@@ -203,6 +210,39 @@ switch ($Mode) {
                 default { "unknown step '$step'" }
             }
         }
+    }
+    'endsession' {
+        # What Windows does at shutdown and sign-out: every top-level window is
+        # asked whether the session may end (WM_QUERYENDSESSION) and, if none
+        # objects, told that it is ending (WM_ENDSESSION). Windows waits about
+        # five seconds for each answer before it calls the program unresponsive.
+        $all = @()
+        foreach ($h in [U]::Order()) { if ([U]::Pid($h) -eq $proc.Id) { $all += $h } }
+        "process $($proc.Id): asking its $($all.Count) top-level windows whether the session may end"
+        $answer = [IntPtr]::Zero
+        $objected = $false
+        $total = [System.Diagnostics.Stopwatch]::StartNew()
+        foreach ($h in $all) {
+            $sent = [U]::SendMessageTimeout($h, 0x0011, [IntPtr]::Zero, [IntPtr]::Zero, 0, 15000, [ref]$answer)
+            if ($sent -ne [IntPtr]::Zero -and $answer -eq [IntPtr]::Zero) { $objected = $true; "   window '$([U]::Cls($h))' objects" }
+        }
+        "asked: $($total.ElapsedMilliseconds) ms"
+        if ($objected) { 'a window objected, so Windows would not end the session; nothing more is sent'; return }
+
+        $slowest = 0
+        foreach ($h in $all) {
+            $one = [System.Diagnostics.Stopwatch]::StartNew()
+            # wParam 1: the session is ending.
+            [void][U]::SendMessageTimeout($h, 0x0016, [IntPtr]1, [IntPtr]::Zero, 0, 15000, [ref]$answer)
+            $took = $one.ElapsedMilliseconds
+            if ($took -gt $slowest) { $slowest = $took }
+            if ($took -ge 20) { "   window '$([U]::Cls($h))' '$([U]::Txt($h))' answered after $took ms" }
+        }
+        "told every window that the session is ending: $($total.ElapsedMilliseconds) ms in all, the slowest answer $slowest ms (Windows allows about 5000)"
+        # Once every window has answered, Windows ends the program.
+        Start-Sleep -Milliseconds 200
+        if ($proc.HasExited) { 'the app had exited by itself' }
+        else { Stop-Process -Id $proc.Id -Force; 'the app was stopped, as Windows stops it' }
     }
     'blur' {
         $r = Get-Rect

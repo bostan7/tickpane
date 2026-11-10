@@ -23,6 +23,12 @@ export interface HotkeyStatus {
   problem: string | null;
 }
 
+/** How many tasks are due, as the Today view lists them. */
+export interface DueCounts {
+  today: number;
+  overdue: number;
+}
+
 /** Window and preference state. */
 export interface UiState {
   /** Position and size are frozen. */
@@ -44,7 +50,39 @@ export interface UiState {
   firstWeekday: number;
   /** The hotkey that opens quick add from anywhere, and whether it works. */
   hotkey: HotkeyStatus;
+  /** How dense the widget's glass is, in percent: 100 is a solid colour. */
+  opacity: number;
+  /** The size of what the widget shows, in percent of the normal size. */
+  textSize: number;
+  /** The widget is folded down to its title and a count of its tasks. */
+  compact: boolean;
+  /** The widget's width in logical pixels, as it is saved. */
+  width: number;
+  /** What the tray tooltip says is due; null while there is nothing to count. */
+  counts: DueCounts | null;
+  /** Set when the settings file could not be read at startup, until it is dismissed. */
+  settingsProblem: string | null;
+  /** The name of the token's entry in Windows Credential Manager. */
+  tokenEntry: string;
+  /** A test run against a stand-in for the Todoist API. */
+  mockApi: boolean;
   version: string;
+}
+
+/**
+ * Whether Windows starts Tickpane when the user signs in: not at all, this
+ * copy, another copy of the program, or an entry the user switched off in
+ * Windows' own list of startup apps.
+ */
+export type AutostartState = "off" | "on" | "elsewhere" | "disabled";
+
+/** Mirrors `Autostart` in src-tauri/src/autostart.rs. Read from the registry, never remembered. */
+export interface Autostart {
+  state: AutostartState;
+  /** The program the entry starts, when that is not the one that is running. */
+  otherProgram: string | null;
+  /** The name of the entry in the registry. */
+  entry: string;
 }
 
 export type Auth = "missing" | "ok" | "invalid";
@@ -86,12 +124,27 @@ export interface TaskEdit {
   projectId?: string;
 }
 
+/** A task that one of several changes did not reach. */
+export interface Unchanged {
+  id: string;
+  /** Its name, as Todoist holds it; empty if the task is not known any more. */
+  name: string;
+  /** Why, as a sentence for the user. */
+  reason: string;
+}
+
 /** Tasks that had been hidden as done are back, because completing them failed. */
 export interface Notice {
   /** Their names, as Todoist holds them (Markdown and all). */
   tasks: string[];
   reason: string;
 }
+
+/**
+ * The service the tasks come from, as the settings screen names it. The one
+ * place to change once the tasks can come from another service as well.
+ */
+export const SOURCE_NAME = "Todoist";
 
 export const getUiState = () => invoke<UiState>("get_ui_state");
 export const setLocked = (locked: boolean) => invoke<void>("set_locked", { locked });
@@ -110,6 +163,12 @@ export const undoComplete = () => invoke<void>("undo_complete");
 /** Rejects with a message for the user if the change does not go through. */
 export const updateTask = (edit: TaskEdit) => invoke<void>("update_task", { edit });
 /**
+ * Changes several tasks in one go. Resolves to the ones that were not
+ * changed, each with the reason; rejects with a message for the user when
+ * nothing could be tried at all.
+ */
+export const updateTasks = (edits: TaskEdit[]) => invoke<Unchanged[]>("update_tasks", { edits });
+/**
  * Adds a task from one line of text, read by Todoist's Quick Add. Resolves to
  * the task it made, or null if Todoist did not describe it. Rejects with a
  * message for the user.
@@ -126,6 +185,39 @@ export const setGroupCollapsed = (group: string, collapsed: boolean) =>
  * cannot be used or another program holds it, and then the hotkey in use stays.
  */
 export const setHotkey = (combination: string) => invoke<void>("set_hotkey", { combination });
+/**
+ * A warning to show with a combination that works but may get in the way,
+ * such as one that types a character on one of the user's keyboards.
+ */
+export const hotkeyCaution = (combination: string) => invoke<string | null>("hotkey_caution", { combination });
+
+// The settings. Each applies at once. `keep` is false while a slider is still
+// moving: the change shows, and is written to disk where the slider stops.
+export const setOpacity = (opacity: number, keep: boolean) => invoke<void>("set_opacity", { opacity, keep });
+export const setWidth = (width: number, keep: boolean) => invoke<void>("set_width", { width, keep });
+export const setTextSize = (percent: number) => invoke<void>("set_text_size", { percent });
+/** Folds the widget down to its title and a task count, or opens it again. */
+export const setCompact = (compact: boolean) => invoke<void>("set_compact", { compact });
+/** Tells the tray tooltip how many tasks are due; null while there is nothing to count. */
+export const setDueCounts = (counts: DueCounts | null) => invoke<void>("set_due_counts", { counts });
+export const getAutostart = () => invoke<Autostart>("get_autostart");
+/** Resolves to what is registered afterwards; rejects with a message for the user. */
+export const setAutostart = (enabled: boolean) => invoke<Autostart>("set_autostart", { enabled });
+/** Why the glass is a solid colour for now, when Windows is the reason. */
+export const glassNote = () => invoke<string | null>("glass_note");
+/**
+ * Forgets the connected account on this PC and takes the widget back to its
+ * connect screen. Resolves to a note if something did not go cleanly; rejects
+ * with a message for the user, and then nothing has changed.
+ */
+export const disconnectAccount = () => invoke<string | null>("disconnect");
+export const dismissSettingsProblem = () => invoke<void>("dismiss_settings_problem");
+
+// The settings window.
+export const openSettings = () => invoke<void>("open_settings");
+/** Tells the backend the settings page has drawn, so it can show the window. */
+export const settingsReady = () => invoke<void>("settings_ready");
+export const closeSettings = () => invoke<void>("settings_close");
 
 // The quick-add popup, for its own page.
 /** Hides the popup and gives the keyboard back to the window that had it. */

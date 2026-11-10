@@ -1,4 +1,4 @@
-//! App state and the actions the tray, the widget and Windows can trigger.
+//! App state and the actions the tray, the pages and Windows can trigger.
 //! Everything here runs on the main (UI) thread.
 
 use std::path::PathBuf;
@@ -6,41 +6,61 @@ use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
-use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use serde::{Deserialize, Serialize};
+use tauri::{AppHandle, Emitter, LogicalSize, Manager};
 
+use crate::credentials;
 use crate::desktop_pin::{self, PinEvent, PinStatus};
-use crate::effects::Backdrop;
-use crate::geometry;
+use crate::effects::{self, Backdrop};
+use crate::geometry::{self, SavedGeometry};
 use crate::hotkey::{self, HotkeyEvent, HotkeyStatus};
 use crate::quick_add;
-use crate::settings::{self, Settings, View};
+use crate::settings::{self, Loaded, Settings, View};
+use crate::settings_window;
 use crate::sync::SyncEngine;
+use crate::todoist;
 use crate::tray::TrayHandles;
 use crate::win::{self, RawHwnd};
 
 pub const WIDGET_LABEL: &str = "widget";
 const UI_STATE_EVENT: &str = "ui-state";
 
+/// How many tasks are due, as the widget's page counts them for its Today view.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DueCounts {
+    pub today: u32,
+    pub overdue: u32,
+}
+
 pub struct AppState {
     settings: Mutex<Settings>,
     settings_path: PathBuf,
+    /// False while a settings file that could not be read is still in place.
+    /// It is the user's to repair, so nothing is written over it.
+    settings_writable: bool,
+    /// What went wrong with the settings file at startup, until the user has read it.
+    settings_problem: Mutex<Option<String>>,
     widget: AtomicIsize,
     backdrop: OnceLock<Backdrop>,
     tray: OnceLock<TrayHandles>,
     /// The widget has been shown (or deliberately left hidden) after startup.
     revealed: AtomicBool,
+    /// What the widget's page last counted, for the tray tooltip.
+    counts: Mutex<Option<DueCounts>>,
 }
 
 impl AppState {
-    pub fn new(settings: Settings, settings_path: PathBuf) -> Self {
+    pub fn new(loaded: Loaded, settings_path: PathBuf) -> Self {
         AppState {
-            settings: Mutex::new(settings),
+            settings: Mutex::new(loaded.settings),
             settings_path,
+            settings_writable: loaded.writable,
+            settings_problem: Mutex::new(loaded.problem),
             widget: AtomicIsize::new(0),
             backdrop: OnceLock::new(),
             tray: OnceLock::new(),
             revealed: AtomicBool::new(false),
+            counts: Mutex::new(None),
         }
     }
 
@@ -54,16 +74,20 @@ impl AppState {
     }
 
     pub fn settings(&self) -> Settings {
-        self.lock().clone()
+        held(&self.settings).clone()
     }
 
-    fn lock(&self) -> MutexGuard<'_, Settings> {
-        // A panic while holding the lock leaves the settings themselves intact.
-        self.settings.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    fn backdrop(&self) -> Backdrop {
+        self.backdrop.get().copied().unwrap_or(Backdrop::None)
     }
 }
 
-/// What the widget and the tray render. Mirrored by `UiState` in src/lib/backend.ts.
+/// A panic while holding one of these locks leaves what it guards intact.
+fn held<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
+/// What the pages and the tray render. Mirrored by `UiState` in src/lib/backend.ts.
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct UiState {
@@ -78,6 +102,22 @@ pub struct UiState {
     pub first_weekday: u8,
     /// The hotkey that opens quick add, and whether it works.
     pub hotkey: HotkeyStatus,
+    /// How dense the widget's glass is, in percent.
+    pub opacity: u8,
+    /// The size of what the widget shows, in percent of the normal size.
+    pub text_size: u16,
+    /// The widget is folded down to its title and a count of its tasks.
+    pub compact: bool,
+    /// The widget's width in logical pixels, as it is saved.
+    pub width: f64,
+    /// Tasks due today and overdue; `None` while the widget has none to count.
+    pub counts: Option<DueCounts>,
+    /// Set when the settings file could not be read at startup, until the user has read this.
+    pub settings_problem: Option<String>,
+    /// The name of the token's entry in Windows Credential Manager.
+    pub token_entry: &'static str,
+    /// A test run against a stand-in for the Todoist API.
+    pub mock_api: bool,
     pub version: &'static str,
 }
 
@@ -90,29 +130,39 @@ pub struct MonitorSummary {
 pub fn ui_state(app: &AppHandle) -> UiState {
     let state = app.state::<AppState>();
     let settings = state.settings();
+    let counts = *held(&state.counts);
+    let settings_problem = held(&state.settings_problem).clone();
     UiState {
         locked: settings.locked,
         visible: settings.visible,
         pin: desktop_pin::status(),
         monitor: geometry::monitor_of(state.widget.load(Relaxed))
             .map(|monitor| MonitorSummary { name: monitor.name, scale: monitor.scale }),
-        backdrop: state.backdrop.get().copied().unwrap_or(Backdrop::None),
+        backdrop: state.backdrop(),
         view: settings.view,
         collapsed_groups: settings.collapsed_groups,
         first_weekday: win::first_weekday(),
         hotkey: hotkey::status(),
+        opacity: settings.opacity,
+        text_size: settings.text_size,
+        compact: settings.compact,
+        width: settings.geometry.as_ref().map_or(geometry::DEFAULT_WIDTH, |saved| saved.width),
+        counts,
+        settings_problem,
+        token_entry: credentials::target_name(),
+        mock_api: todoist::uses_mock_api(),
         version: env!("CARGO_PKG_VERSION"),
     }
 }
 
-/// Pushes the current state to the widget and the tray menu.
+/// Pushes the current state to the pages and the tray menu.
 pub fn broadcast(app: &AppHandle) {
     let ui = ui_state(app);
     if let Some(tray) = app.state::<AppState>().tray.get() {
         tray.refresh(app, &ui);
     }
     if let Err(error) = app.emit(UI_STATE_EVENT, ui) {
-        eprintln!("could not send the state to the widget: {error}");
+        eprintln!("could not send the state to the pages: {error}");
     }
 }
 
@@ -161,6 +211,155 @@ pub fn set_group_collapsed(app: &AppHandle, group: String, collapsed: bool) {
     broadcast(app);
 }
 
+/// Sets how dense the widget's glass is, in percent. With `keep` false the
+/// change shows but is not written to disk, for a slider that is still moving.
+pub fn set_opacity(app: &AppHandle, opacity: u8, keep: bool) {
+    let opacity = settings::clamp_opacity(opacity);
+    change(app, keep, |settings| settings.opacity = opacity);
+    let state = app.state::<AppState>();
+    effects::set_tint(state.widget.load(Relaxed), state.backdrop(), effects::tint_at(opacity));
+    broadcast(app);
+}
+
+/// Sets the widget's width in logical pixels, keeping the edge it is anchored
+/// to where it is. `keep` as for `set_opacity`.
+pub fn set_width(app: &AppHandle, width: f64, keep: bool) {
+    if !width.is_finite() {
+        return;
+    }
+    let Some(mut placement) = placement(app) else {
+        return;
+    };
+    placement.width = width.clamp(geometry::MIN_WIDTH, geometry::MAX_WIDTH);
+    change(app, keep, |settings| settings.geometry = Some(placement));
+    lay_out(app);
+    broadcast(app);
+}
+
+/// Sets the size of everything the widget shows, in percent of the normal size.
+pub fn set_text_size(app: &AppHandle, percent: u16) {
+    let percent = settings::clamp_text_size(percent);
+    update(app, |settings| settings.text_size = percent);
+    apply_text_size(app);
+    // The folded widget is as tall as its title, which has just changed size.
+    lay_out(app);
+    broadcast(app);
+}
+
+/// Scales what the widget's page draws by the text size in the settings. It
+/// is the web view's own zoom, the same as Ctrl and plus in a browser, so
+/// spacing and icons grow with the text.
+pub fn apply_text_size(app: &AppHandle) {
+    let percent = app.state::<AppState>().settings().text_size;
+    if let Some(window) = app.get_webview_window(WIDGET_LABEL) {
+        if let Err(error) = window.set_zoom(f64::from(percent) / 100.0) {
+            eprintln!("could not change the widget's text size: {error}");
+        }
+    }
+}
+
+/// Folds the widget down to its title and a task count, or opens it again.
+pub fn set_compact(app: &AppHandle, compact: bool) {
+    update(app, |settings| settings.compact = compact);
+    lay_out(app);
+    broadcast(app);
+}
+
+/// Puts the widget where the settings say, at the size they say: its saved
+/// placement, or only as tall as its title in compact mode.
+pub fn lay_out(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let settings = state.settings();
+    let widget = state.widget.load(Relaxed);
+    let window = app.get_webview_window(WIDGET_LABEL);
+    let limit = |result: tauri::Result<()>| {
+        if let Err(error) = result {
+            eprintln!("could not change the widget's size limits: {error}");
+        }
+    };
+
+    // Whole logical pixels, so that this and the window layer round alike.
+    let folded = settings.compact.then(|| (geometry::COMPACT_HEIGHT * f64::from(settings.text_size) / 100.0).round());
+    // The window layer holds the window between its smallest and largest size
+    // whoever resizes it, so a limit that is in the way moves before the
+    // window does, and the other one after.
+    match folded {
+        Some(height) => {
+            if let Some(window) = &window {
+                limit(window.set_min_size(Some(LogicalSize::new(geometry::MIN_WIDTH, height))));
+            }
+            geometry::place(widget, settings.geometry.as_ref(), folded);
+            // Folded, only the width can be dragged.
+            if let Some(window) = &window {
+                limit(window.set_max_size(Some(LogicalSize::new(geometry::UNLIMITED, height))));
+            }
+        }
+        None => {
+            if let Some(window) = &window {
+                limit(window.set_max_size(None::<LogicalSize<f64>>));
+            }
+            geometry::place(widget, settings.geometry.as_ref(), None);
+            if let Some(window) = &window {
+                limit(window.set_min_size(Some(LogicalSize::new(geometry::MIN_WIDTH, geometry::MIN_HEIGHT))));
+            }
+        }
+    }
+}
+
+/// Where the widget is, in the form that is saved: the saved placement, or the
+/// window's own if the user has never moved it.
+fn placement(app: &AppHandle) -> Option<SavedGeometry> {
+    let state = app.state::<AppState>();
+    let settings = state.settings();
+    if settings.geometry.is_some() {
+        return settings.geometry;
+    }
+    let mut captured = geometry::capture(state.widget.load(Relaxed))?;
+    if settings.compact {
+        // Folded, the window is only as tall as its title, which is not the height to open to.
+        captured.height = geometry::DEFAULT_HEIGHT;
+    }
+    Some(captured)
+}
+
+/// The widget's page says how many tasks are due; the tray tooltip repeats it.
+pub fn set_due_counts(app: &AppHandle, counts: Option<DueCounts>) {
+    let state = app.state::<AppState>();
+    let changed = std::mem::replace(&mut *held(&state.counts), counts) != counts;
+    if changed {
+        if let Some(tray) = state.tray.get() {
+            tray.refresh(app, &ui_state(app));
+        }
+    }
+}
+
+/// The user has read that the settings file could not be used.
+pub fn dismiss_settings_problem(app: &AppHandle) {
+    *held(&app.state::<AppState>().settings_problem) = None;
+    broadcast(app);
+}
+
+pub fn open_settings(app: &AppHandle) {
+    settings_window::open(app, app.state::<AppState>().widget.load(Relaxed));
+}
+
+/// The account has been disconnected. The widget shows its connect screen, so
+/// it must not stay folded away, and what it remembered about the account's
+/// projects and filters goes.
+pub fn after_disconnect(app: &AppHandle) {
+    update(app, |settings| {
+        settings.compact = false;
+        if matches!(settings.view, View::Project { .. } | View::Filter { .. }) {
+            settings.view = View::default();
+        }
+        settings.collapsed_groups.clear();
+    });
+    app.state::<SyncEngine>().set_filter_query(app, None);
+    *held(&app.state::<AppState>().counts) = None;
+    lay_out(app);
+    broadcast(app);
+}
+
 /// Registers the hotkey kept in the settings. One that cannot be registered
 /// leaves the app running, and the widget footer and the tray say why.
 pub fn start_hotkey(app: &AppHandle) {
@@ -199,6 +398,8 @@ pub fn reveal(app: &AppHandle) {
     if state.revealed.swap(true, Relaxed) {
         return;
     }
+    // Again now that the page is loaded, in case the web view dropped a zoom set before it was.
+    apply_text_size(app);
     if state.settings().visible {
         desktop_pin::set_visible(true);
     }
@@ -227,31 +428,46 @@ pub fn handle_pin_event(app: &AppHandle, event: PinEvent) {
     let Some(state) = app.try_state::<AppState>() else {
         return;
     };
-    let widget = state.widget.load(Relaxed);
     match event {
         PinEvent::StatusChanged => {}
         PinEvent::MovedByUser => {
-            if let Some(placement) = geometry::capture(widget) {
+            if let Some(mut placement) = geometry::capture(state.widget.load(Relaxed)) {
+                let settings = state.settings();
+                if settings.compact {
+                    // Folded, the window is only as tall as its title. The
+                    // height to open to again is the one from before.
+                    placement.height = settings.geometry.map_or(geometry::DEFAULT_HEIGHT, |saved| saved.height);
+                }
                 update(app, |settings| settings.geometry = Some(placement));
             }
         }
         PinEvent::DisplayChanged => {
             // Put the widget back where the user left it; a monitor may have
             // appeared, disappeared or changed size.
-            geometry::place(widget, state.settings().geometry.as_ref());
+            lay_out(app);
         }
     }
     broadcast(app);
 }
 
 /// Changes the settings and writes them to disk.
-fn update(app: &AppHandle, change: impl FnOnce(&mut Settings)) {
+fn update(app: &AppHandle, alter: impl FnOnce(&mut Settings)) {
+    change(app, true, alter);
+}
+
+/// Changes the settings and, with `keep`, writes them to disk. A slider on its
+/// way somewhere changes them many times a second; only where it stops is kept.
+fn change(app: &AppHandle, keep: bool, alter: impl FnOnce(&mut Settings)) {
     let state = app.state::<AppState>();
     let snapshot = {
-        let mut settings = state.lock();
-        change(&mut settings);
+        let mut settings = held(&state.settings);
+        alter(&mut settings);
         settings.clone()
     };
+    // Not over a file that could not be read and is still where it was.
+    if !keep || !state.settings_writable {
+        return;
+    }
     if let Err(error) = settings::save(&state.settings_path, &snapshot) {
         eprintln!("settings: could not save {}: {error}", state.settings_path.display());
     }

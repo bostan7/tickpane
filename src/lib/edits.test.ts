@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addMonths, clockOf, draftOf, draftProblem, dueInput, editFor, monthOf, monthWeeks, parseTime, quickDay, rescheduleEdit, rescheduled } from "./edits";
+import { addMonths, clockOf, draftOf, draftProblem, dueInput, editFor, monthOf, monthWeeks, moveAllTo, parseTime, quickDay, rescheduleEdit, rescheduled } from "./edits";
 import type { Due, Task } from "./todoist";
 
 // Monday 9 November 2026.
@@ -111,6 +111,44 @@ describe("the due date that is sent", () => {
     expect(rescheduleEdit(dated, null)).toEqual({ id: "t1", due: null });
     expect(rescheduleEdit(task(), null)).toBeNull();
     expect(rescheduleEdit(task(), "2026-11-09")).toEqual({ id: "t1", due: { date: "2026-11-09" } });
+  });
+});
+
+describe("moving every overdue task to today", () => {
+  const overdue = [
+    task({ id: "plain", due: due("2026-11-06") }),
+    task({ id: "timed", due: due("2026-11-08T09:30:00") }),
+    task({ id: "repeating", due: due("2026-11-07", { string: "every day", lang: "en", is_recurring: true }) }),
+    task({ id: "standup", due: due("2026-11-06T09:30:00", { string: "every weekday 9:30", lang: "en", is_recurring: true }) }),
+  ];
+
+  it("gives each task today's date and keeps its time and its repeat rule", () => {
+    expect(moveAllTo(overdue, TODAY)).toEqual([
+      { id: "plain", due: { date: "2026-11-09" } },
+      { id: "timed", due: { date: "2026-11-09T09:30:00" } },
+      { id: "repeating", due: { date: "2026-11-09", string: "every day", lang: "en", is_recurring: true } },
+      { id: "standup", due: { date: "2026-11-09T09:30:00", string: "every weekday 9:30", lang: "en", is_recurring: true } },
+    ]);
+  });
+
+  it("keeps a time that is fixed to a zone at the same time of day", () => {
+    const fixed = task({ id: "fixed", due: due("2026-11-06T14:00:00Z", { timezone: "Europe/Madrid" }) });
+    const [edit] = moveAllTo([fixed], TODAY);
+    // The same clock time as before, on the new day, sent as an instant in UTC.
+    const before = new Date("2026-11-06T14:00:00Z");
+    const moved = new Date(2026, 10, 9, before.getHours(), before.getMinutes());
+    expect(edit).toEqual({ id: "fixed", due: { date: `${moved.toISOString().slice(0, 19)}Z`, timezone: "Europe/Madrid" } });
+  });
+
+  it("is exactly what the Today button does for one task", () => {
+    for (const each of overdue) expect(moveAllTo([each], TODAY)).toEqual([rescheduleEdit(each, TODAY)]);
+  });
+
+  it("sends nothing for a task that is due today already, or for no tasks", () => {
+    const today = task({ id: "today", due: due("2026-11-09T18:00:00") });
+    expect(moveAllTo([today], TODAY)).toEqual([]);
+    expect(moveAllTo([today, overdue[0]], TODAY)).toEqual([{ id: "plain", due: { date: "2026-11-09" } }]);
+    expect(moveAllTo([], TODAY)).toEqual([]);
   });
 });
 

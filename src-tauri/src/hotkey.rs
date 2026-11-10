@@ -19,9 +19,11 @@ use std::sync::{Mutex, MutexGuard, OnceLock};
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_HOTKEY_ALREADY_REGISTERED, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::Globalization::{GetLocaleInfoW, LOCALE_SENGLISHLANGUAGENAME};
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    RegisterHotKey, UnregisterHotKey, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_DELETE, VK_DOWN,
-    VK_END, VK_F1, VK_HOME, VK_INSERT, VK_LEFT, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SPACE, VK_TAB, VK_UP,
+    GetKeyboardLayoutList, MapVirtualKeyExW, RegisterHotKey, ToUnicodeEx, UnregisterHotKey, HKL, MAPVK_VK_TO_VSC,
+    MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, VK_CONTROL, VK_DELETE, VK_DOWN, VK_END, VK_F1, VK_HOME,
+    VK_INSERT, VK_LEFT, VK_MENU, VK_NEXT, VK_PRIOR, VK_RETURN, VK_RIGHT, VK_SHIFT, VK_SPACE, VK_TAB, VK_UP,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, KillTimer, RegisterClassW, SetTimer, HWND_MESSAGE, WM_HOTKEY, WM_TIMER,
@@ -156,6 +158,102 @@ fn key_named(name: &str) -> Option<u32> {
         return (1..=FUNCTION_KEYS).contains(&number).then(|| u32::from(VK_F1) + number - 1);
     }
     NAMED_KEYS.iter().find(|(known, _)| known.eq_ignore_ascii_case(name)).map(|(_, key)| u32::from(*key))
+}
+
+/// A warning to go with a combination that can be registered but may get in
+/// the user's way: one that types a character on one of their keyboards, or
+/// one that programs use as a shortcut of their own. `None` when there is
+/// nothing to warn about, which includes a text that is no combination at all.
+///
+/// It only reads the text and the keyboards, so it serves any hotkey, not
+/// just the one registered here.
+pub fn caution(setting: &str) -> Option<String> {
+    let combination = parse(setting).ok().flatten()?;
+    typed_character_caution(combination).or_else(|| shortcut_caution(combination))
+}
+
+/// Windows treats the AltGr key as Ctrl+Alt. On a keyboard layout where AltGr
+/// with the key types a character, the hotkey takes that character away.
+fn typed_character_caution(combination: Combination) -> Option<String> {
+    if !is_altgr(combination.modifiers) {
+        return None;
+    }
+    let shift = combination.modifiers & MOD_SHIFT != 0;
+    let (layout, character) = keyboard_layouts()
+        .into_iter()
+        .find_map(|layout| typed_with_altgr(layout, combination.key, shift).map(|character| (layout, character)))?;
+    // "T", or "Shift+T".
+    let keys = Combination { modifiers: combination.modifiers & MOD_SHIFT, key: combination.key };
+    let keyboard = match language_of(layout) {
+        Some(language) => format!("On your {language} keyboard"),
+        None => "On one of your keyboards".to_string(),
+    };
+    Some(format!(
+        "{keyboard}, AltGr+{keys} types “{character}”. While this is the hotkey, pressing that opens quick add instead."
+    ))
+}
+
+/// Ctrl and Alt together, with or without Shift, is what the AltGr key sends.
+fn is_altgr(modifiers: u32) -> bool {
+    (modifiers & (MOD_CONTROL | MOD_ALT | MOD_WIN)) == (MOD_CONTROL | MOD_ALT)
+}
+
+/// With only Ctrl or only Alt, a key is a shortcut in most programs: copy,
+/// save, close a window.
+fn shortcut_caution(combination: Combination) -> Option<String> {
+    let alone = combination.modifiers == MOD_CONTROL || combination.modifiers == MOD_ALT;
+    alone.then(|| {
+        format!(
+            "Many programs use {combination} themselves. While it is the hotkey it opens quick add everywhere, \
+             and they no longer get it."
+        )
+    })
+}
+
+/// The keyboard layouts installed for the user.
+fn keyboard_layouts() -> Vec<HKL> {
+    unsafe {
+        let count = GetKeyboardLayoutList(0, null_mut());
+        let mut layouts: Vec<HKL> = vec![null_mut(); count.max(0) as usize];
+        let filled = GetKeyboardLayoutList(layouts.len() as i32, layouts.as_mut_ptr());
+        layouts.truncate(filled.max(0) as usize);
+        layouts
+    }
+}
+
+/// The character a keyboard layout types for AltGr and a key, if it types one.
+fn typed_with_altgr(layout: HKL, key: u32, shift: bool) -> Option<char> {
+    const DOWN: u8 = 0x80;
+    /// Leaves the keyboard's own state alone, such as an accent waiting for its letter.
+    const KEEP_STATE: u32 = 1 << 2;
+
+    let mut keys = [0u8; 256];
+    keys[usize::from(VK_CONTROL)] = DOWN;
+    keys[usize::from(VK_MENU)] = DOWN;
+    if shift {
+        keys[usize::from(VK_SHIFT)] = DOWN;
+    }
+    let mut typed = [0u16; 8];
+    let count = unsafe {
+        let scan_code = MapVirtualKeyExW(key, MAPVK_VK_TO_VSC, layout);
+        ToUnicodeEx(key, scan_code, keys.as_ptr(), typed.as_mut_ptr(), typed.len() as i32, KEEP_STATE, layout)
+    };
+    // A negative count is an accent that waits for the next letter, which is typing too.
+    if count == 0 {
+        return None;
+    }
+    char::from_u32(u32::from(typed[0])).filter(|character| !character.is_control() && !character.is_whitespace())
+}
+
+/// The language a keyboard layout is for, in English: "Romanian".
+fn language_of(layout: HKL) -> Option<String> {
+    // The low half of the handle is the language's identifier.
+    let language = (layout as usize & 0xFFFF) as u32;
+    let mut name = [0u16; 80];
+    let length =
+        unsafe { GetLocaleInfoW(language, LOCALE_SENGLISHLANGUAGENAME, name.as_mut_ptr(), name.len() as i32) };
+    // The length takes in the terminating zero.
+    (length > 1).then(|| String::from_utf16_lossy(&name[..length as usize - 1]))
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -440,6 +538,46 @@ mod tests {
         assert_eq!(parse("Ctrl+F25"), Err(ParseError::UnknownKey("F25".into())));
         assert_eq!(parse("Ctrl+F0"), Err(ParseError::UnknownKey("F0".into())));
         assert_eq!(parse("Ctrl+é"), Err(ParseError::UnknownKey("é".into())));
+    }
+
+    #[test]
+    fn warns_about_combinations_programs_use_themselves() {
+        let copy = caution("Ctrl+C").unwrap();
+        assert!(copy.starts_with("Many programs use Ctrl+C themselves."), "{copy}");
+        assert!(caution("alt+f4").unwrap().contains("Alt+F4"));
+        // Two modifier keys, or the Windows key, are what hotkeys are made of.
+        assert_eq!(shortcut_caution(parse("Ctrl+Shift+Y").unwrap().unwrap()), None);
+        assert_eq!(shortcut_caution(parse("Ctrl+Alt+T").unwrap().unwrap()), None);
+        assert_eq!(shortcut_caution(parse("Win+Y").unwrap().unwrap()), None);
+        // No combination, no warning: that it cannot be used is said elsewhere.
+        assert_eq!(caution(""), None);
+        assert_eq!(caution("Ctrl+Nope"), None);
+        assert_eq!(caution("Shift+T"), None);
+    }
+
+    #[test]
+    fn altgr_is_ctrl_and_alt_with_or_without_shift() {
+        assert!(is_altgr(MOD_CONTROL | MOD_ALT));
+        assert!(is_altgr(MOD_CONTROL | MOD_ALT | MOD_SHIFT));
+        assert!(!is_altgr(MOD_CONTROL));
+        assert!(!is_altgr(MOD_ALT | MOD_SHIFT));
+        assert!(!is_altgr(MOD_CONTROL | MOD_ALT | MOD_WIN));
+    }
+
+    #[test]
+    fn asking_the_installed_keyboards_does_not_fail() {
+        // What they answer depends on the keyboards of the PC the test runs on.
+        for layout in keyboard_layouts() {
+            for key in [0x54, 0x45, 0x32] {
+                if let Some(character) = typed_with_altgr(layout, key, false) {
+                    assert!(!character.is_control());
+                }
+            }
+            assert_ne!(language_of(layout).as_deref(), Some(""));
+        }
+        if let Some(warning) = caution("Ctrl+Alt+E") {
+            assert!(warning.contains("AltGr+E types"), "{warning}");
+        }
     }
 
     /// Uses the real `RegisterHotKey`, with a combination nobody is likely to

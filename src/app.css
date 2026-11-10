@@ -19,6 +19,39 @@
   --p2: #ffa033;
   --p3: #5c9dff;
 
+  /* Text and marks on an accent-coloured control. */
+  --on-accent: #0b1220;
+  /* The inside of a field, a track or a switch, sunk below the surface. */
+  --fill-sunken: rgba(0, 0, 0, 0.28);
+  /* A panel lying on the glass: a notice, a question. */
+  --surface-raised: rgba(40, 40, 46, 0.9);
+  --surface-sunken: rgba(0, 0, 0, 0.22);
+  /* The edge of a window that lies over other windows, stronger than the widget's hairline. */
+  --hairline-strong: rgba(255, 255, 255, 0.14);
+  --control-border: rgba(255, 255, 255, 0.28);
+  --track: rgba(255, 255, 255, 0.18);
+  --thumb: #f2f4f8;
+  --thumb-edge: rgba(0, 0, 0, 0.35);
+
+  /* The user's own choices, set by the widget's page from the settings.
+     How dense the glass is, from 0 to 1: Windows draws the glass with it, and
+     what the page paints itself follows it. */
+  --glass-opacity: 0.6;
+  /* How much the widget is enlarged, 1 being normal. The web view does the
+     enlarging, so every size in here stays what it is at normal size. */
+  --text-scale: 1;
+  /* The faint light at the top edge of a window. */
+  --sheen: rgba(255, 255, 255, 0.05);
+  /* What a window paints itself with when Windows gives it no blur, as red, green, blue. */
+  --solid: 22, 22, 26;
+
+  --text-size: 13px;
+  --text-size-small: 12px;
+  --text-size-smaller: 11.5px;
+  --text-size-caption: 11px;
+  --text-size-heading: 15px;
+  --text-size-title: 17px;
+
   /* Matches the corner radius Windows 11 gives rounded windows. */
   --radius-window: 8px;
   --radius-control: 6px;

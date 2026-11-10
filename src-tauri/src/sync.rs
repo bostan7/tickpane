@@ -12,7 +12,7 @@ use serde::Serialize;
 use tauri::{AppHandle, Emitter, Manager};
 use tokio::sync::Notify;
 
-pub use self::actions::TaskEdit;
+pub use self::actions::{TaskEdit, Unchanged};
 use self::actions::{ClosingTask, Closings};
 use crate::credentials;
 use crate::store::{self, DataView, Snapshot};
@@ -34,6 +34,8 @@ const CACHE_SAVE_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const RETRY_DELAYS: [u64; 4] = [15, 30, 60, 120];
 /// With no usable token there is nothing to do until `connect` wakes the loop.
 const WAIT_FOR_TOKEN: Duration = Duration::from_secs(60 * 60);
+/// How long disconnecting waits for a request that is being answered just then.
+const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -240,6 +242,50 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Forgets the account. The token leaves Credential Manager, the tasks
+    /// leave memory and the cache file, and the page is told, which takes it
+    /// back to its connect screen. Tasks ticked in the last few seconds are
+    /// sent to Todoist first, while there is still a token to send them with.
+    ///
+    /// The error is a message for the user, and then nothing has changed.
+    /// `Ok` may carry a note about something that did not go cleanly.
+    pub async fn disconnect(&self, app: &AppHandle) -> Result<Option<String>, String> {
+        self.send_waiting_closes().await;
+        credentials::delete().map_err(|error| sentence(&error))?;
+
+        let data = {
+            let mut inner = self.lock();
+            // From here on an answer still on its way is for an account that
+            // is no longer connected, and is dropped when it arrives.
+            inner.token = None;
+            inner.auth = Auth::Missing;
+            inner.phase = Phase::Idle;
+            inner.error = None;
+            inner.snapshot = Snapshot::default();
+            inner.filter = None;
+            inner.filter_fetched = None;
+            inner.filter_forced = false;
+            inner.failures = 0;
+            inner.closing.clear();
+            task_data(&inner)
+        };
+        // An answer that was already being folded in may still be writing the
+        // cache; let it finish, so that the file is not written after it is deleted.
+        let _ = tokio::time::timeout(DISCONNECT_WAIT, self.sync_gate.lock()).await;
+        let note = store::forget(&self.cache_path).err().map(|error| {
+            eprintln!("cache: could not delete {}: {error}", self.cache_path.display());
+            format!(
+                "Disconnected, but the copy of your tasks kept on this PC could not be deleted ({error}): {}",
+                self.cache_path.display()
+            )
+        });
+
+        emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+        emit(app, DATA_EVENT, data);
+        self.emit_status(app);
+        Ok(note)
+    }
+
     /// Writes the cache one last time before the app exits.
     pub fn flush(&self) {
         let snapshot = {
@@ -442,7 +488,8 @@ impl SyncEngine {
 
         let publish = {
             let mut inner = self.lock();
-            if inner.filter_query.as_deref() != Some(query.as_str()) {
+            // Another filter is showing by now, or the account was disconnected meanwhile.
+            if inner.filter_query.as_deref() != Some(query.as_str()) || inner.token.as_deref() != Some(token.as_str()) {
                 return;
             }
             inner.filter_fetched = Some(Instant::now());

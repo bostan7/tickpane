@@ -7,14 +7,14 @@ use std::ptr::null_mut;
 
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_NOT_FOUND, FILETIME};
 use windows_sys::Win32::Security::Credentials::{
-    CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
+    CredDeleteW, CredFree, CredReadW, CredWriteW, CREDENTIALW, CRED_PERSIST_LOCAL_MACHINE, CRED_TYPE_GENERIC,
 };
 
 use crate::todoist;
 use crate::win;
 
 /// The name the entry has in Credential Manager.
-fn target_name() -> &'static str {
+pub fn target_name() -> &'static str {
     if todoist::uses_mock_api() {
         // Test runs against a mock API never touch the real token.
         "Tickpane (mock API): Todoist API token"
@@ -66,6 +66,19 @@ pub fn save(token: &str) -> Result<(), String> {
     if unsafe { CredWriteW(&credential, 0) } == 0 {
         let code = unsafe { GetLastError() };
         return Err(format!("could not save the token to Credential Manager (error {code})"));
+    }
+    Ok(())
+}
+
+/// Removes the saved token, for when the account is disconnected. Having none
+/// to remove counts as done.
+pub fn delete() -> Result<(), String> {
+    let target = win::wide(target_name());
+    if unsafe { CredDeleteW(target.as_ptr(), CRED_TYPE_GENERIC, 0) } == 0 {
+        let code = unsafe { GetLastError() };
+        if code != ERROR_NOT_FOUND {
+            return Err(format!("could not remove the token from Credential Manager (error {code})"));
+        }
     }
     Ok(())
 }

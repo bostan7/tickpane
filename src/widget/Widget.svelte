@@ -4,6 +4,7 @@
   import {
     addTask,
     completeTask,
+    dismissSettingsProblem,
     getData,
     getUiState,
     onFilterResult,
@@ -11,23 +12,40 @@
     onSyncStatus,
     onTaskData,
     onUiState,
+    openSettings,
     refresh,
+    setCompact,
+    setDueCounts,
     setGroupCollapsed,
     setLocked,
     setView,
     undoComplete,
     updateTask,
+    updateTasks,
     widgetReady,
     type FilterResult,
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
-  import { rescheduleEdit } from "../lib/edits";
+  import { moveAllTo, rescheduleEdit } from "../lib/edits";
   import { EMPTY_DATA, type Task, type TaskData } from "../lib/todoist";
-  import { addedSummary, buildView, closeFailure, undoSummary, viewTitle, type View } from "../lib/views";
+  import {
+    addedSummary,
+    buildView,
+    closeFailure,
+    countLabel,
+    dueCounts,
+    moveFailure,
+    OVERDUE_GROUP,
+    overdueCount,
+    undoSummary,
+    viewTitle,
+    type View,
+  } from "../lib/views";
   import AddBox from "./AddBox.svelte";
   import ConnectPanel from "./ConnectPanel.svelte";
+  import MoveOverdue from "./MoveOverdue.svelte";
   import TaskRow from "./TaskRow.svelte";
   import ViewSwitcher from "./ViewSwitcher.svelte";
 
@@ -51,6 +69,8 @@
 
   // Until the backend answers, behave as locked so nothing can be dragged by accident.
   const locked = $derived(ui?.locked ?? true);
+  /** Folded down to the title and a task count. The backend sizes the window to match. */
+  const compact = $derived(ui?.compact ?? false);
   const view = $derived<View>(ui?.view ?? { kind: "today" });
   const connected = $derived(status?.auth === "ok");
   const collapsed = $derived(new Set(ui?.collapsedGroups ?? []));
@@ -108,6 +128,44 @@
     return { label, detail: `${hotkey.problem} You can still add a task from the tray menu.` };
   });
 
+  /** What the folded widget says next to its title: how many tasks the view holds, or why it holds none. */
+  const summary = $derived.by((): { text: string; overdue: number; warn: boolean } => {
+    const instead = (text: string, warn = false) => ({ text, overdue: 0, warn });
+    switch (body) {
+      case "starting":
+        return instead("Starting…");
+      case "connect":
+        return instead(status?.auth === "invalid" ? "Reconnect needed" : "Not connected", true);
+      case "loading":
+        return instead("Loading…");
+      case "unreachable":
+        return instead("Can't load tasks", true);
+      case "filter-loading":
+        return instead("Running filter…");
+      case "filter-error":
+        return instead("Filter problem", true);
+      default:
+        return { text: countLabel(model.total), overdue: overdueCount(model), warn: false };
+    }
+  });
+
+  /** Something the folded widget would otherwise keep to itself; shown as a dot with the text behind it. */
+  const foldedAlert = $derived(notice ?? ui?.settingsProblem ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? hotkeyProblem?.detail ?? null);
+
+  /**
+   * What the tray icon's tooltip is told: how many tasks are due today and how
+   * many are overdue, whichever view is showing. Nothing while there are no
+   * tasks to count.
+   */
+  const counts = $derived(connected && status?.hasSnapshot ? dueCounts(data, now) : null);
+  let reported: string | undefined;
+  $effect(() => {
+    const key = counts ? `${counts.today}/${counts.overdue}` : "none";
+    if (key === reported) return;
+    reported = key;
+    void setDueCounts(counts);
+  });
+
   onMount(() => {
     let disposed = false;
     const stops: (() => void)[] = [];
@@ -142,10 +200,11 @@
     };
   });
 
-  function say(text: string) {
+  /** Shows a problem for a while; one that has to be read, such as which tasks were not moved, until it is dismissed. */
+  function say(text: string, untilDismissed = false) {
     notice = text;
     clearTimeout(noticeTimer);
-    noticeTimer = setTimeout(() => (notice = null), NOTICE_MS);
+    if (!untilDismissed) noticeTimer = setTimeout(() => (notice = null), NOTICE_MS);
   }
 
   const messageOf = (reason: unknown) => (typeof reason === "string" ? reason : "Something went wrong. Try again.");
@@ -168,9 +227,39 @@
     if (edit) updateTask(edit).catch((reason) => say(messageOf(reason)));
   }
 
+  /**
+   * Moves every overdue task to today, once the user has confirmed it. Each
+   * goes the way the Today button sends one task, so its time of day and its
+   * repeat rule are kept. The ones that could not be moved are named, and
+   * stay under Overdue.
+   */
+  async function moveOverdue(tasks: Task[]) {
+    open = null;
+    const edits = moveAllTo(tasks, today);
+    if (edits.length === 0) return;
+    try {
+      const unchanged = await updateTasks(edits);
+      if (unchanged.length > 0) say(moveFailure(unchanged, edits.length), true);
+    } catch (reason) {
+      say(messageOf(reason), true);
+    }
+  }
+
   async function add(text: string): Promise<string> {
     const added = await addTask(text);
     return addedSummary(added, data, new Date());
+  }
+
+  function fold() {
+    adding = false;
+    open = null;
+    void setCompact(true);
+  }
+
+  /** A click anywhere on the folded widget opens it. While it is unlocked the bar is for dragging, and the button does it. */
+  function unfoldFromBar(event: MouseEvent) {
+    if (!locked || (event.target as HTMLElement).closest("button")) return;
+    void setCompact(false);
   }
 
   function expand(task: Task, what: "none" | "schedule" | "edit") {
@@ -205,7 +294,31 @@
 <svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={closeOnEscape} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<main class="card" class:unlocked={!locked} class:no-backdrop={ui?.backdrop === "none"} onpointerdown={refreshOnPress}>
+<main
+  class="card"
+  class:compact
+  class:unlocked={!locked}
+  class:no-backdrop={ui?.backdrop === "none"}
+  style:--glass-opacity={ui ? ui.opacity / 100 : null}
+  style:--text-scale={ui ? ui.textSize / 100 : null}
+  onpointerdown={refreshOnPress}
+>
+  {#if compact}
+    <!-- The button opens the widget from the keyboard; the click on the bar is the same thing for the mouse. -->
+    <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
+    <header class="bar" onmousedown={beginDrag} onclick={unfoldFromBar}>
+      <h1>{connected ? title : "Tickpane"}</h1>
+      <p class="bar-count" class:warn={summary.warn} aria-live="polite">
+        {summary.text}{#if summary.overdue > 0}<span class="bar-overdue">&nbsp;· {summary.overdue} overdue</span>{/if}
+      </p>
+      {#if foldedAlert}<span class="status-dot warn" role="img" aria-label={foldedAlert} title={foldedAlert}></span>{/if}
+      <button class="icon-button" type="button" title="Show the list" aria-label="Show the list" aria-expanded="false" onclick={() => void setCompact(false)}>
+        <svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 4.5 6 8l3.5-3.5" />
+        </svg>
+      </button>
+    </header>
+  {:else}
   <!-- svelte-ignore a11y_no_static_element_interactions -->
   <header class="header" onmousedown={beginDrag}>
     <div class="titles">
@@ -249,6 +362,11 @@
           {/if}
         </svg>
       </button>
+      <button class="icon-button" type="button" title="Fold away: show only the title and a task count" aria-label="Fold away" aria-expanded="true" onclick={fold}>
+        <svg width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M2.5 7.5 6 4l3.5 3.5" />
+        </svg>
+      </button>
     </div>
   </header>
 
@@ -279,9 +397,12 @@
                 <span class="count">{group.count}</span>
               </button>
             {:else}
-              <h2 class="group-head">
+              <h2 class="group-head" class:with-action={group.id === OVERDUE_GROUP}>
                 <span class="group-title">{group.title}</span>
                 <span class="count">{group.count}</span>
+                {#if group.id === OVERDUE_GROUP}
+                  <MoveOverdue count={group.count} onmove={() => moveOverdue(group.rows.map((each) => each.task))} />
+                {/if}
               </h2>
             {/if}
           {/if}
@@ -347,13 +468,31 @@
       </button>
     </div>
   {/if}
+  {#if ui?.settingsProblem}
+    <!-- Stays until it is dismissed: it says where the user's own settings file went. -->
+    <div class="toast problem settings-problem" role="alert">
+      <span class="toast-text">{ui.settingsProblem}</span>
+      <button class="toast-button quiet" type="button" aria-label="Dismiss" title="Dismiss" onclick={() => void dismissSettingsProblem()}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 3l6 6M9 3l-6 6" />
+        </svg>
+      </button>
+    </div>
+  {/if}
 
   <footer class="footer">
     <span class="status-dot {statusLine.tone}"></span>
     <span class="status" title={status?.error ?? undefined}>{statusLine.text}</span>
     {#if hotkeyProblem}<span class="hotkey-problem" title={hotkeyProblem.detail}>{hotkeyProblem.label}</span>{/if}
     {#if ui}<span class="version">v{ui.version}</span>{/if}
+    <button class="footer-button" type="button" title="Settings" aria-label="Settings" onclick={() => void openSettings()}>
+      <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <circle cx="8" cy="8" r="2.1" />
+        <path d="M8 1.8v1.7M8 12.5v1.7M1.8 8h1.7M12.5 8h1.7M3.6 3.6l1.2 1.2M11.2 11.2l1.2 1.2M12.4 3.6l-1.2 1.2M4.8 11.2l-1.2 1.2" />
+      </svg>
+    </button>
   </footer>
+  {/if}
 </main>
 
 <style>
@@ -368,9 +507,57 @@
     transition: box-shadow 160ms ease;
   }
 
-  /* No blur available: carry the darkness ourselves so text stays readable. */
+  /* No blur available: carry the darkness ourselves so text stays readable.
+     How much follows the opacity setting, squeezed towards solid because text
+     needs more darkness with nothing blurred behind it: the normal 0.6 gives
+     the 0.86 this has always been, and 1 gives 1. */
   .card.no-backdrop {
-    background-color: rgba(22, 22, 26, 0.86);
+    background-color: rgba(var(--solid), calc(1 - (1 - var(--glass-opacity)) * 0.35));
+  }
+
+  /* Folded: one line with the title, how much there is to do, and the way back. */
+  .bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    height: 100%;
+    padding: 0 9px 0 18px;
+  }
+
+  .bar h1 {
+    flex: none;
+    max-width: 55%;
+    overflow: hidden;
+    font-size: var(--text-size-heading);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .bar-count {
+    flex: 1;
+    min-width: 0;
+    margin: 0;
+    overflow: hidden;
+    font-size: var(--text-size-small);
+    color: var(--text-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .bar-count.warn {
+    color: var(--warn);
+  }
+
+  .bar-overdue {
+    color: var(--overdue);
+  }
+
+  .unlocked .bar {
+    cursor: grab;
+  }
+
+  .unlocked .bar:active {
+    cursor: grabbing;
   }
 
   .card.unlocked {
@@ -455,7 +642,8 @@
 
   .icon-button:focus-visible,
   .group-head:focus-visible,
-  .text-button:focus-visible {
+  .text-button:focus-visible,
+  .footer-button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }
@@ -506,6 +694,20 @@
 
   .overdue > .group-head {
     color: var(--overdue);
+  }
+
+  /* A heading with a control at its end: on a narrow widget the control goes to a line of its own. */
+  .group-head.with-action {
+    flex-wrap: wrap;
+    row-gap: 2px;
+  }
+
+  .with-action .group-title {
+    flex: none;
+  }
+
+  .with-action .count {
+    flex: 1;
   }
 
   .group-title {
@@ -723,6 +925,41 @@
 
   .version {
     flex: none;
+  }
+
+  .footer-button {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 20px;
+    height: 20px;
+    margin: -4px -5px -4px -2px;
+    padding: 0;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    color: var(--text-3);
+    cursor: default;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .footer-button:hover {
+    background: var(--fill-hover);
+    color: var(--text);
+  }
+
+  /* It names a file and a folder, which are worth copying. */
+  .settings-problem .toast-text {
+    overflow-wrap: anywhere;
+    color: var(--warn);
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .toast.settings-problem {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
   }
 
   @media (prefers-reduced-motion: reduce) {

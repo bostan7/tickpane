@@ -15,6 +15,9 @@
 //   hover:<name>        move the pointer over it
 //   fill:<name>=<text>  click the field and replace what it holds
 //   key:<Enter|Escape|Tab|Backspace>   press a key in whatever has focus
+//   press:<Ctrl+Alt+Y>  press a key together with modifier keys, in whatever has focus
+//   slide:<label>=<v1>,<v2>,…  move the slider with that label through the
+//                       values, as a drag does, and let go at the last one
 //   wait:<ms>           waitfor:<text> (until the page shows it, 10 s at most)
 //   gone:<text>         (until the page no longer shows it, 10 s at most)
 //   text                print what the page shows
@@ -24,7 +27,8 @@
 // An element is looked up by aria-label, then by data-day (calendar days), then
 // by exact text. The port can be changed with CDP_PORT.
 // The steps go to the widget's page; CDP_PAGE=quick-add sends them to the page
-// of the quick-add popup instead. CDP_FOCUS=off leaves out the pretence that
+// of the quick-add popup instead, and CDP_PAGE=settings to the settings
+// window's, which has to be open. CDP_FOCUS=off leaves out the pretence that
 // the page has the keyboard, for checking whether it really does.
 // Exits with 1 if a step fails or the page reported an error meanwhile.
 import { writeFile } from "node:fs/promises";
@@ -36,12 +40,21 @@ if (steps.length === 0) {
   process.exit(1);
 }
 
-// The app has two pages. Steps go to the widget unless CDP_PAGE=quick-add asks for the popup.
-const popupWanted = process.env.CDP_PAGE === "quick-add";
+// The app has three pages. Steps go to the widget unless CDP_PAGE asks for another.
+const pages = {
+  widget: (url) => !/quick-add|settings/.test(url),
+  "quick-add": (url) => url.includes("quick-add"),
+  settings: (url) => url.includes("settings"),
+};
+const wanted = process.env.CDP_PAGE ?? "widget";
+if (!pages[wanted]) {
+  console.error(`CDP_PAGE must be one of ${Object.keys(pages).join(", ")}`);
+  process.exit(1);
+}
 const targets = await fetch(`http://127.0.0.1:${port}/json/list`).then((answer) => answer.json());
-const page = targets.find((target) => target.type === "page" && target.url.includes("quick-add") === popupWanted);
+const page = targets.find((target) => target.type === "page" && pages[wanted](target.url));
 if (!page) {
-  console.error(`the ${popupWanted ? "popup" : "widget"}'s page was not found on the debugging port`);
+  console.error(`the ${wanted} page was not found on the debugging port`);
   process.exit(1);
 }
 
@@ -145,6 +158,55 @@ async function press(name) {
   await send("Input.dispatchKeyEvent", { type: "keyUp", ...plain });
 }
 
+// The bits the protocol uses for modifier keys, and the key codes Windows gives them.
+const MODIFIERS = { alt: { bit: 1, code: 18, key: "Alt" }, ctrl: { bit: 2, code: 17, key: "Control" }, win: { bit: 4, code: 91, key: "Meta" }, shift: { bit: 8, code: 16, key: "Shift" } };
+const NAMED = { space: 32, enter: 13, tab: 9, escape: 27, insert: 45, delete: 46, home: 36, end: 35, pageup: 33, pagedown: 34, up: 38, down: 40, left: 37, right: 39 };
+
+/** Presses a key with modifier keys held, each going down and coming up as on a keyboard. */
+async function pressCombination(text) {
+  const parts = text.split("+").map((part) => part.trim().toLowerCase());
+  const held = parts.filter((part) => MODIFIERS[part]).map((part) => MODIFIERS[part]);
+  const name = parts.find((part) => !MODIFIERS[part]);
+  const functionKey = /^f(\d{1,2})$/.exec(name ?? "");
+  const code = functionKey ? 111 + Number(functionKey[1]) : (NAMED[name] ?? (name?.length === 1 ? name.toUpperCase().charCodeAt(0) : undefined));
+  if (code === undefined) throw new Error(`cannot read the key in "${text}"`);
+
+  let modifiers = 0;
+  for (const each of held) {
+    modifiers |= each.bit;
+    await send("Input.dispatchKeyEvent", { type: "rawKeyDown", modifiers, windowsVirtualKeyCode: each.code, key: each.key });
+  }
+  const key = name.length === 1 ? name : name[0].toUpperCase() + name.slice(1);
+  await send("Input.dispatchKeyEvent", { type: "rawKeyDown", modifiers, windowsVirtualKeyCode: code, key });
+  await send("Input.dispatchKeyEvent", { type: "keyUp", modifiers, windowsVirtualKeyCode: code, key });
+  for (const each of held.reverse()) {
+    modifiers &= ~each.bit;
+    await send("Input.dispatchKeyEvent", { type: "keyUp", modifiers, windowsVirtualKeyCode: each.code, key: each.key });
+  }
+}
+
+/** Moves a slider through the values the way a drag does: "input" at each, "change" when let go. */
+async function slide(label, values) {
+  const found = await evaluate(`(() => {
+    const label = [...document.querySelectorAll("label")].find((each) => each.textContent.trim() === ${JSON.stringify(label)});
+    const slider = label ? document.getElementById(label.htmlFor) : document.querySelector('input[type=range][aria-label=${JSON.stringify(label)}]');
+    if (!slider) return false;
+    window.__slider = slider;
+    return true;
+  })()`);
+  if (!found) throw new Error(`no slider is labelled "${label}"`);
+  for (const value of values) {
+    // Through the element's own setter, which is what tells the page's framework that the value changed.
+    await evaluate(`(() => {
+      const setValue = Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, "value").set;
+      setValue.call(window.__slider, ${JSON.stringify(String(value))});
+      window.__slider.dispatchEvent(new Event("input", { bubbles: true }));
+    })()`);
+    await sleep(60);
+  }
+  await evaluate(`window.__slider.dispatchEvent(new Event("change", { bubbles: true }))`);
+}
+
 async function until(what, check) {
   for (let tries = 0; tries < 100; tries++) {
     if (await check()) return;
@@ -177,6 +239,12 @@ async function run(step) {
     }
     case "key":
       return press(rest);
+    case "press":
+      return pressCombination(rest);
+    case "slide": {
+      const equals = rest.indexOf("=");
+      return slide(rest.slice(0, equals), rest.slice(equals + 1).split(",").map(Number));
+    }
     case "wait":
       return sleep(Number(rest));
     case "waitfor":

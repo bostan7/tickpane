@@ -8,10 +8,12 @@ shows the tasks you keep in Todoist.
 
 ## Status
 
-Milestone 4 of 6. The widget is pinned to the desktop, shows your open Todoist
-tasks in five views, and lets you tick tasks off, add them and edit them. A
-hotkey, Ctrl+Alt+T, opens a small box for adding a task from anywhere in
-Windows. A settings screen arrives in milestone 5.
+Milestone 5. The widget is pinned to the desktop, shows your open Todoist tasks
+in five views, and lets you tick tasks off, add them and edit them. A hotkey,
+Ctrl+Alt+T, opens a small box for adding a task from anywhere in Windows. A
+settings screen changes the hotkey, the look and size of the widget and whether
+it starts with Windows, and disconnects the account. An installer comes in a
+later milestone; until then Tickpane is run from the built executable.
 
 ## Connecting your account
 
@@ -28,10 +30,14 @@ Where things are kept on your PC:
 | --- | --- |
 | API token | Windows Credential Manager, entry "Tickpane: Todoist API token" |
 | Last known tasks (plain text, for offline use) | `%LOCALAPPDATA%\com.bostan7.tickpane\cache.json` |
-| Position, lock state, last view, hotkey | `%APPDATA%\com.bostan7.tickpane\settings.json` |
+| Position, lock state, last view and the settings | `%APPDATA%\com.bostan7.tickpane\settings.json` |
+| "Start with Windows", while it is on | Registry, `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, value "Tickpane" |
 
-To disconnect for now, quit the widget and delete that entry in Credential
-Manager (Control Panel → Credential Manager → Windows Credentials).
+To disconnect, open **Settings…** from the tray menu and press **Disconnect…**
+under "Account". After you confirm, the token is removed from
+Credential Manager, the copy of your tasks is deleted from this PC, and the
+widget goes back to its connect screen. Nothing changes in Todoist. A task you
+ticked a moment before is still sent first.
 
 ## Views
 
@@ -48,6 +54,10 @@ Project views list top-level tasks and show how many open subtasks each has.
 When Todoist cannot be reached the widget keeps showing the last tasks it
 received, with "offline · last updated HH:MM" at the bottom.
 
+Resting the pointer on the tray icon shows how much is due, for example
+"Tickpane · 4 today, 1 overdue". It counts what the Today view lists, whichever
+view is showing, and follows your tasks as they change.
+
 ## Working with tasks
 
 Every change is sent to Todoist, which stays the only place your tasks live.
@@ -56,9 +66,10 @@ answer.
 
 - **Complete**: click the circle in front of a task. The task leaves the list
   straight away and an **Undo** bar shows for five seconds. Todoist is told
-  only when that time is up, or when you quit. A repeating task moves to its
-  next date instead of disappearing. If Todoist cannot be reached, the task
-  comes back with a short message.
+  only when that time is up, or when you quit, or when Windows shuts down or
+  you sign out. A repeating task moves to its next date instead of
+  disappearing. If Todoist cannot be reached, the task comes back with a
+  short message.
 - **Add**: press **+** at the top and type the task as you would in Todoist's
   Quick Add, for example `Call dentist tomorrow 9am #Personal p1 @phone`.
   Todoist reads the date, project, priority and labels out of the text, and
@@ -66,6 +77,14 @@ answer.
 - **Reschedule**: point at a task and press the calendar button, then
   **Today**, **Tomorrow**, **Next week** (the coming Monday), **Pick date** or
   **No date**. The time of day and any repeat rule are kept.
+- **Move everything overdue to today**: where overdue tasks are listed (the
+  Today and Upcoming views), press **Move to today** in the "Overdue" heading.
+  It asks first, "Move all 5 to today?", and nothing is sent until you press
+  **Move**; **Cancel**, Esc or eight seconds of doing nothing take the question
+  back. Each task moves the way the **Today** button moves one: its time of
+  day and its repeat rule are kept. If Todoist does not move some of them,
+  they stay under "Overdue" and a message that stays until you dismiss it
+  names them and says why.
 - **Edit**: point at a task and press the pencil, or double-click the task.
   You can change the name, date, time, priority and project. Nothing is sent
   until you press **Save** or Enter; Esc cancels. A time can be typed as
@@ -89,24 +108,92 @@ task shows in the widget straight away.
   without taking the keyboard away from what you are doing.
 - If no account is connected, the box says so and points you to the widget.
 - **Add a task…** in the tray menu opens the same box.
-- If another program already uses Ctrl+Alt+T, Tickpane keeps running and says
+- If another program already uses the hotkey, Tickpane keeps running and says
   so at the bottom of the widget and in the tray menu. It takes the hotkey
   over as soon as the other program lets go of it.
 
-A screen for choosing another hotkey arrives in milestone 5. Until then the
-combination is the `hotkey` value in `settings.json` (see the table above).
-Quit Tickpane, change the value to, say, `"Ctrl+Alt+Y"` or `"Ctrl+Shift+Space"`,
-and start Tickpane again. The file has to stay valid JSON: if it cannot be read,
-the widget starts with its default settings.
+### Changing the hotkey
+
+Open **Settings…** from the tray menu. Under "Quick add hotkey":
+
+- Click the field and **press the keys you want**, for example Ctrl+Alt+Y. The
+  field shows the combination; **Enter** or **Set** puts it to use, and Esc or
+  **Cancel** leaves the hotkey as it was. You can also **type** it, as
+  `Ctrl+Alt+Y` or `ctrl + alt + y`.
+- **Off** leaves Tickpane without a hotkey. **Default** goes back to Ctrl+Alt+T.
+
+The new hotkey works at once, and the old one is free for other programs
+again. If a combination cannot be used, the screen says why, for example
+"Ctrl+Alt+Y is in use by another program", and the hotkey you had keeps working.
 
 A combination is one key together with Ctrl, Alt, Shift or Win, of which at
 least one must be Ctrl, Alt or Win. The key is a letter, a digit, F1 to F24, or
 one of Space, Enter, Tab, Insert, Delete, Home, End, PageUp, PageDown, Up, Down,
-Left and Right. An empty value (`""`) means no hotkey.
+Left and Right.
 
-Windows treats the AltGr key as Ctrl+Alt. On a keyboard layout where AltGr+T
-types a character, the default hotkey takes that key combination away, so
-choose another one.
+The screen warns you about two kinds of combination that work but may get in
+your way:
+
+- Windows treats the AltGr key as Ctrl+Alt. If AltGr with the key types a
+  character on one of your keyboards, the hotkey takes that character away, and
+  the screen says which: "On your Romanian keyboard, AltGr+E types “€”".
+- A key with only Ctrl or only Alt, such as Ctrl+C, is a shortcut in most
+  programs. As Tickpane's hotkey it opens quick add everywhere, and those
+  programs no longer get it.
+
+## Settings
+
+**Settings…** in the tray menu opens the settings screen; so does the small
+gear at the bottom of the widget. It is an ordinary window with a button in the
+taskbar, because the widget itself lies behind every other window. It opens
+beside the widget, so that both can be seen together. Every setting takes
+effect at once and is remembered; there is no Save button and nothing needs a
+restart.
+
+The sliders change the widget on your desktop while you move them. If windows
+cover the widget, press Win+D to see the desktop, then click "Tickpane
+settings" in the taskbar.
+
+- **Quick add hotkey**: see "Changing the hotkey" above.
+- **Glass opacity**: how dense the widget's glass is, from 20% (most of the
+  desktop shows through) to 100% (a solid colour). 60% is how it starts.
+  Windows itself draws the glass as a solid colour while energy saver is on,
+  or while "Transparency effects" is off in its own settings; the screen says
+  so when that is the case.
+- **Width**: 280 to 800. The edge of the widget that is nearer the edge of
+  the screen stays where it is. To move the widget or change its height,
+  unlock it and drag, as before.
+- **Text size**: Small, Normal, Large or Larger. Everything in the widget
+  grows with the text, the buttons and the spacing too.
+- **Compact**: folds the widget down to one line with its title and a count of
+  the tasks in the view, such as "Today 6 tasks · 2 overdue". A click on the
+  folded widget opens it again, and so does the arrow at its right end; the
+  arrow at the top right of the open widget folds it. Whether it is folded is
+  remembered. A widget in the top half of the screen folds up to where its
+  title is, and one in the bottom half folds down towards the edge of the
+  screen. While it is unlocked the folded widget is dragged by its bar, so
+  then only the arrow opens it.
+- **Start with Windows**: starts Tickpane when you sign in. It is for your
+  Windows account only and needs no administrator rights. The switch shows
+  what Windows really has registered, not what Tickpane remembers: if you
+  switch Tickpane off in Task Manager's "Startup apps", the screen says so,
+  and turning the switch on here switches it on there too. The entry holds the
+  place of the program file that was running when you turned the switch on.
+  If you later run Tickpane from another folder, the screen says that Windows
+  starts another copy and offers **Start this copy instead**; if the old copy
+  is gone, Tickpane corrects the entry by itself the next time it starts.
+- **Account**: **Disconnect…**, described under "Connecting your
+  account". While no account is connected you can also connect here.
+
+Settings from an earlier version are kept: the widget looks and sits as it did
+until you change something.
+
+If `settings.json` cannot be read, for example after it was changed by hand,
+Tickpane does not throw it away. It starts with its default settings, moves the
+file aside as `settings.unreadable.json` in the same folder, and tells you so
+in the widget, in the settings screen and in the tray icon's tooltip, until you
+dismiss the message. To get your settings back, repair that file, quit
+Tickpane, and rename it to `settings.json`.
 
 ## Run from source
 
@@ -126,16 +213,19 @@ npm run tauri build -- --no-bundle
 
 The result is `src-tauri/target/release/tickpane.exe`.
 
-Tests: `npm test` (view, date and edit rules), `npm run check` (types) and
-`cargo test` in `src-tauri` (parsing, commands, snapshot, settings, the hotkey
-and where the quick-add box goes).
+Tests: `npm test` (view, date and edit rules, the hotkey field and the
+appearance settings), `npm run check` (types) and `cargo test` in `src-tauri`
+(parsing, commands, snapshot, settings and the unreadable-file handling, the
+hotkey, the startup entry, window placement and the tray tooltip).
 
 The `tools` folder holds what is needed to try the widget without a Todoist
 account: `mock-todoist.mjs` is a stand-in for the Todoist API that a debug build
 can be pointed at (see `TICKPANE_API_BASE` below), `widget-tests.ps1` drives the
-widget through UI Automation, `cdp.mjs` drives the pages through the DevTools
-port, and `hotkey-tests.ps1` presses the hotkey with real key input and reports
-what the quick-add box does. Each file explains its use at the top.
+widget through UI Automation and can play a Windows shutdown, `cdp.mjs` drives
+the pages (widget, quick-add box, settings window) through the DevTools port,
+`hotkey-tests.ps1` presses the hotkey with real key input and reports what the
+quick-add box does, and `verify-pinning.ps1` shows where the widget is in the
+window stack. Each file explains its use at the top.
 
 ## How the desktop pinning works
 
@@ -148,18 +238,23 @@ so it stays visible.
 If no Explorer desktop is found, the widget falls back to a plain
 always-on-bottom window and the tray menu says so.
 
+The settings window and the quick-add box are separate windows. Opening,
+moving or closing them does not change where the widget is in the stack.
+
 ## Troubleshooting switches
 
 Environment variables, read at start:
 
 - `TICKPANE_PIN=off` runs the widget as a normal window with no pinning.
-- `TICKPANE_BACKDROP=acrylic|blur|system|none` picks the blur technique.
+- `TICKPANE_BACKDROP=acrylic|blur|system|none` picks the blur technique. The
+  opacity setting changes the tint of `acrylic` and `blur`; with `none` it
+  changes how dark the widget paints itself, and `system` has no tint to change.
 - `TICKPANE_API_BASE=http://127.0.0.1:8787` points a **debug build** at a local
   stand-in for the Todoist API. Such a run keeps to itself: its token is a
   separate entry in Credential Manager ("Tickpane (mock API): Todoist API
-  token"), and its settings and cache are in a `mock` folder inside the two
-  folders named above. Release builds ignore the variable and always talk to
-  Todoist.
+  token"), its startup entry is called "Tickpane (mock API)", and its settings
+  and cache are in a `mock` folder inside the two folders named above. Release
+  builds ignore the variable and always talk to Todoist.
 
 Running `tickpane.exe --quit` closes the widget that is already running, the
 same as **Quit Tickpane** in the tray menu.

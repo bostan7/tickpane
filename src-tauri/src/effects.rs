@@ -6,8 +6,10 @@ use serde::Serialize;
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::Graphics::Dwm::{DwmExtendFrameIntoClientArea, DwmSetWindowAttribute};
 use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows_sys::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows_sys::Win32::UI::Controls::MARGINS;
 
+use crate::registry;
 use crate::win::{self, RawHwnd};
 
 // DWMWINDOWATTRIBUTE values and their arguments (dwmapi.h).
@@ -81,6 +83,47 @@ pub struct Tint {
 
 pub const DEFAULT_TINT: Tint = Tint { red: 20, green: 20, blue: 24, alpha: 0x99 };
 
+/// The widget's tint at an opacity given in percent: 100 is the solid colour,
+/// and 60 is the tint the widget has always had.
+pub fn tint_at(opacity: u8) -> Tint {
+    let alpha = (u32::from(opacity.min(100)) * 255 + 50) / 100;
+    Tint { alpha: alpha as u8, ..DEFAULT_TINT }
+}
+
+/// Changes the tint of a backdrop that is already in place. The backdrops
+/// that take no tint are left as they are.
+pub fn set_tint(raw: RawHwnd, backdrop: Backdrop, tint: Tint) {
+    let hwnd = win::hwnd(raw);
+    match backdrop {
+        Backdrop::Acrylic => {
+            set_accent(hwnd, ACCENT_ENABLE_ACRYLICBLURBEHIND, tint);
+        }
+        Backdrop::Blur => {
+            set_accent(hwnd, ACCENT_ENABLE_BLURBEHIND, tint);
+        }
+        Backdrop::System | Backdrop::None => {}
+    }
+}
+
+/// Why the glass is a solid colour for now although blur was asked for, when
+/// Windows is the reason: it draws no transparency while its own setting for
+/// it is off, and none while energy saver is on. `None` when neither holds.
+pub fn transparency_note() -> Option<&'static str> {
+    const PERSONALIZE: &str = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    if registry::read_number(PERSONALIZE, "EnableTransparency") == Ok(Some(0)) {
+        return Some(
+            "Transparency effects are switched off in Windows (Settings > Personalisation > Colours), \
+             so the glass is a solid colour for now.",
+        );
+    }
+    let mut power: SYSTEM_POWER_STATUS = unsafe { std::mem::zeroed() };
+    // The flag is 1 while energy saver (battery saver) is on.
+    if unsafe { GetSystemPowerStatus(&mut power) } != 0 && power.SystemStatusFlag == 1 {
+        return Some("Windows draws the glass as a solid colour while energy saver is on.");
+    }
+    None
+}
+
 /// Applies the window chrome and returns the backdrop that actually took effect.
 pub fn apply(raw: RawHwnd, wanted: Backdrop, tint: Tint) -> Backdrop {
     let hwnd = win::hwnd(raw);
@@ -150,4 +193,32 @@ fn set_system_backdrop(hwnd: HWND) -> bool {
 fn set_attribute<T>(hwnd: HWND, attribute: u32, value: &T) -> bool {
     let size = std::mem::size_of::<T>() as u32;
     unsafe { DwmSetWindowAttribute(hwnd, attribute, (value as *const T).cast::<c_void>(), size) >= 0 }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_default_opacity_is_the_glass_the_widget_has_always_had() {
+        let tint = tint_at(60);
+        assert_eq!(tint.alpha, DEFAULT_TINT.alpha);
+        assert_eq!((tint.red, tint.green, tint.blue), (DEFAULT_TINT.red, DEFAULT_TINT.green, DEFAULT_TINT.blue));
+    }
+
+    #[test]
+    fn opacity_runs_from_see_through_to_solid() {
+        assert_eq!(tint_at(100).alpha, 255);
+        assert_eq!(tint_at(20).alpha, 51);
+        assert_eq!(tint_at(0).alpha, 0);
+        // More than everything is still everything.
+        assert_eq!(tint_at(250).alpha, 255);
+        assert!((20..=100).map(|percent| tint_at(percent).alpha).is_sorted());
+    }
+
+    #[test]
+    fn asking_windows_about_transparency_does_not_fail() {
+        // What it answers depends on the PC: its setting, and whether energy saver is on.
+        let _ = transparency_note();
+    }
 }

@@ -96,6 +96,15 @@ export function rescheduleEdit(task: Pick<Task, "id" | "due">, day: Day | null):
   return parseDue(task.due)?.day === day ? null : { id: task.id, due: rescheduled(task, day) };
 }
 
+/**
+ * The changes that move every one of `tasks` to `day`, each keeping its time
+ * of day and its repeat rule, as a single quick reschedule does. A task that
+ * is due then already needs none.
+ */
+export function moveAllTo(tasks: Pick<Task, "id" | "due">[], day: Day): TaskEdit[] {
+  return tasks.flatMap((task) => rescheduleEdit(task, day) ?? []);
+}
+
 /** What the editor holds while the user is changing a task. */
 export interface Draft {
   content: string;

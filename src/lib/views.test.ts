@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { addDays, dayOf, daysBetween, formatDay, formatTime, parseDue } from "./dates";
 import { isCompletable, plainText, priorityLevel, storedPriority, type Project, type Section, type Task, type TaskData } from "./todoist";
-import { addedSummary, buildView, closeFailure, hiddenIds, projectTree, undoSummary, viewTitle } from "./views";
+import { addedSummary, buildView, closeFailure, countLabel, dueCounts, hiddenIds, moveFailure, overdueCount, projectTree, undoSummary, viewTitle } from "./views";
 
 // Monday 9 November 2026, noon, in whatever zone the tests run in.
 const NOW = new Date(2026, 10, 9, 12, 0, 0);
@@ -342,5 +342,82 @@ describe("task text and priority", () => {
     expect(plainText("**Urgent**: call _now_")).toBe("Urgent: call now");
     expect(plainText("rename my_var_name in `main.rs`")).toBe("rename my_var_name in main.rs");
     expect(plainText("5 * 3 * 2")).toBe("5 * 3 * 2");
+  });
+});
+
+describe("what is due, for the tray tooltip and the folded widget", () => {
+  const data = dataset([
+    task({ content: "today", on: TODAY }),
+    task({ content: "today, time passed", on: `${TODAY}T09:00:00` }),
+    task({ content: "old", on: addDays(TODAY, -3) }),
+    task({ content: "yesterday late", on: `${addDays(TODAY, -1)}T23:00:00` }),
+    task({ content: "tomorrow", on: addDays(TODAY, 1) }),
+    task({ content: "undated" }),
+    task({ content: "in an archived project", on: TODAY, project_id: "gone" }),
+  ]);
+
+  it("counts exactly what the Today view lists", () => {
+    const counts = dueCounts(data, NOW);
+    expect(counts).toEqual({ today: 2, overdue: 2 });
+    const view = buildView({ kind: "today" }, data, null, NONE, NOW);
+    expect(view.groups.map((each) => each.count)).toEqual([counts.overdue, counts.today]);
+    expect(overdueCount(view)).toBe(2);
+  });
+
+  it("leaves out a task that has just been ticked off", () => {
+    const [first, , old] = data.tasks;
+    expect(dueCounts(ticking(data, [first], [old]), NOW)).toEqual({ today: 1, overdue: 1 });
+  });
+
+  it("moves on with the clock", () => {
+    // The next morning, yesterday's tasks have become overdue.
+    const nextDay = new Date(2026, 10, 10, 8, 0, 0);
+    expect(dueCounts(data, nextDay)).toEqual({ today: 1, overdue: 4 });
+    expect(dueCounts(dataset([]), NOW)).toEqual({ today: 0, overdue: 0 });
+  });
+
+  it("knows which views list overdue tasks apart", () => {
+    expect(overdueCount(buildView({ kind: "upcoming" }, data, null, NONE, NOW))).toBe(2);
+    // A project view marks them in place; it has no overdue list.
+    expect(overdueCount(buildView({ kind: "projects" }, data, null, NONE, NOW))).toBe(0);
+    expect(overdueCount(buildView({ kind: "today" }, dataset([task({ on: TODAY })]), null, NONE, NOW))).toBe(0);
+  });
+
+  it("words a number of tasks", () => {
+    expect(countLabel(0)).toBe("No tasks");
+    expect(countLabel(1)).toBe("1 task");
+    expect(countLabel(12)).toBe("12 tasks");
+  });
+});
+
+describe("moving several tasks at once", () => {
+  const refused = (name: string) => ({ name, reason: "Item not found." });
+
+  it("says nothing when all of them moved", () => {
+    expect(moveFailure([], 5)).toBe("");
+  });
+
+  it("names the tasks that were not moved", () => {
+    expect(moveFailure([refused("Renew passport")], 5)).toBe("Could not move “Renew passport”. Item not found.");
+    expect(moveFailure([refused("Renew passport"), refused("Reply to **Maria**")], 5)).toBe(
+      "Could not move “Renew passport” and “Reply to Maria”. Item not found.",
+    );
+    expect(moveFailure([refused("A"), refused("B"), refused("C")], 5)).toBe("Could not move “A”, “B” and “C”. Item not found.");
+  });
+
+  it("stops listing after three and counts the rest", () => {
+    const five = ["A", "B", "C", "D", "E"].map(refused);
+    expect(moveFailure(five, 9)).toBe("Could not move “A”, “B”, “C” and 2 more. Item not found.");
+  });
+
+  it("says so plainly when none of them moved", () => {
+    const offline = [{ name: "A", reason: "Todoist could not be reached." }, { name: "B", reason: "Todoist could not be reached." }];
+    expect(moveFailure(offline, 2)).toBe("No tasks were moved. Todoist could not be reached.");
+  });
+
+  it("counts the tasks it cannot name", () => {
+    const gone = [{ name: "", reason: "It is no longer in Todoist." }];
+    expect(moveFailure(gone, 4)).toBe("Could not move 1 task. It is no longer in Todoist.");
+    expect(moveFailure([...gone, ...gone], 4)).toBe("Could not move 2 tasks. It is no longer in Todoist.");
   });
 });

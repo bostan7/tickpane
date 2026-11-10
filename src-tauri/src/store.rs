@@ -181,9 +181,35 @@ pub fn save(path: &Path, snapshot: &Snapshot) -> io::Result<()> {
     fs::rename(&temporary, path)
 }
 
+/// Deletes the cache, for when the account is disconnected. A cache that is
+/// not there counts as deleted.
+pub fn forget(path: &Path) -> io::Result<()> {
+    // A half-written copy would hold the same tasks.
+    let _ = fs::remove_file(path.with_extension("json.tmp"));
+    match fs::remove_file(path) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_forgotten_cache_is_gone_and_forgetting_twice_is_fine() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(SyncDelta { sync_token: "t1".into(), full_sync: true, ..SyncDelta::default() }, 100);
+        let path = std::env::temp_dir().join(format!("tickpane-forget-test-{}.json", std::process::id()));
+        save(&path, &snapshot).unwrap();
+        fs::write(path.with_extension("json.tmp"), "half a file").unwrap();
+
+        forget(&path).unwrap();
+        assert!(!path.exists());
+        assert!(!path.with_extension("json.tmp").exists());
+        assert!(!load(&path).is_loaded());
+        forget(&path).unwrap();
+    }
 
     fn task(id: &str, content: &str) -> Task {
         serde_json::from_value(serde_json::json!({ "id": id, "content": content, "project_id": "p1" })).unwrap()

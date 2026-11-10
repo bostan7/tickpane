@@ -4,7 +4,8 @@ use std::ptr::null;
 
 use windows_sys::Win32::Foundation::{HWND, RECT};
 use windows_sys::Win32::Globalization::{GetLocaleInfoEx, LOCALE_IFIRSTDAYOFWEEK};
-use windows_sys::Win32::UI::WindowsAndMessaging::GetWindowRect;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{SendInput, INPUT, INPUT_0, INPUT_MOUSE, MOUSEINPUT};
+use windows_sys::Win32::UI::WindowsAndMessaging::{GetForegroundWindow, GetWindowRect, SetForegroundWindow};
 
 /// Window handle in the integer form used for atomics and for Tauri glue.
 pub type RawHwnd = isize;
@@ -58,6 +59,31 @@ impl Rect {
 impl From<RECT> for Rect {
     fn from(rect: RECT) -> Self {
         Rect { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+    }
+}
+
+/// Puts a window in the foreground, with the keyboard, and says whether
+/// Windows went along.
+///
+/// Windows only lets the program the user last used do this. When the plain
+/// request is refused, an input that does nothing is produced first (a mouse
+/// movement of no distance), which makes this that program, and the request
+/// is made once more. The quick-add popup does the same in `take_keyboard`,
+/// where the measurements that led to it are written down.
+pub fn take_foreground(raw: RawHwnd) -> bool {
+    let window = hwnd(raw);
+    unsafe {
+        SetForegroundWindow(window);
+        if GetForegroundWindow() == window {
+            return true;
+        }
+        let nothing = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 { mi: MOUSEINPUT { dx: 0, dy: 0, mouseData: 0, dwFlags: 0, time: 0, dwExtraInfo: 0 } },
+        };
+        SendInput(1, &nothing, std::mem::size_of::<INPUT>() as i32);
+        SetForegroundWindow(window);
+        GetForegroundWindow() == window
     }
 }
 

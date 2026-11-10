@@ -21,6 +21,11 @@
 //                      a write with "full_sync": true and nothing else, the way
 //                      Todoist answers commands sent on their own; on=1 restores
 //   /control/slow?ms=N delays every answer to a write by N milliseconds
+//   /control/refuse?id=T   Todoist refuses every change to the task with that
+//                      id from now on, and carries out the others in the same
+//                      request; id= alone lifts all such refusals
+//   /control/overdue   three more overdue tasks: one with a time of day, one
+//                      that repeats, one fixed to a time zone
 //   /control/state     the open tasks as the mock holds them
 //   /control/log       the writes received so far, with their bodies
 //   /control/reset     back to the starting tasks
@@ -103,6 +108,8 @@ const faults = [];
 // "bare" as if the commands had been sent on their own.
 let echo = "on";
 let slowMs = 0;
+// Ids of the tasks every change to which is refused.
+const refusing = new Set();
 
 /** Queues a task's present state for the next incremental sync. */
 function changed(task) {
@@ -151,6 +158,7 @@ function dueFrom(input) {
 function execute({ type, args = {} }) {
   const task = find(args.id);
   if (!task) throw refusal("ITEM_NOT_FOUND", "Item not found");
+  if (refusing.has(args.id)) throw refusal("FORBIDDEN", "You are not allowed to change this task");
 
   if (type === "item_close") {
     if (task.due?.is_recurring) {
@@ -278,6 +286,23 @@ function control(path, url, res) {
   } else if (path === "/control/slow") {
     slowMs = Number(url.searchParams.get("ms") ?? 0);
     console.log(`control: writes are answered after ${slowMs} ms`);
+  } else if (path === "/control/refuse") {
+    const id = url.searchParams.get("id") ?? "";
+    if (id === "") refusing.clear();
+    else refusing.add(id);
+    console.log(`control: refusing changes to ${[...refusing].join(", ") || "no task"}`);
+  } else if (path === "/control/overdue") {
+    const more = [
+      item("o1", "Pay the electricity bill", "home", { due: due(`${day(-1)}T18:00:00`), child_order: 7 }),
+      item("o2", "Take vitamins", "personal", { due: due(day(-2), { string: "every day", is_recurring: true }), child_order: 1 }),
+      item("o3", "Send the invoice", "work", { priority: 3, due: due(`${day(-3)}T14:00:00Z`, { timezone: "Europe/Madrid" }), child_order: 5 }),
+    ];
+    for (const each of more) {
+      if (find(each.id)) continue;
+      items.push(each);
+      changed(each);
+    }
+    console.log("control: queued three more overdue tasks");
   } else if (path === "/control/state") {
     return send(res, 200, { items: items.filter((each) => each.id), pending: pending.length });
   } else if (path === "/control/log") {
@@ -288,6 +313,7 @@ function control(path, url, res) {
     faults.length = 0;
     log.length = 0;
     done.clear();
+    refusing.clear();
     echo = "on";
     slowMs = 0;
     console.log("control: reset");

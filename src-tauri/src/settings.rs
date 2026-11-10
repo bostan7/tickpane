@@ -1,14 +1,28 @@
 //! User settings, stored as JSON in the app's config folder
 //! (`%APPDATA%\com.bostan7.tickpane\settings.json`).
+//!
+//! Every field has a default, so a file written by an older version, which
+//! lacks the newer fields, loads with the widget looking and sitting exactly
+//! as that version left it.
 
 use std::fs;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::geometry::SavedGeometry;
 use crate::hotkey;
+
+/// The glass the widget has always had: 60% of the way to a solid colour.
+pub const DEFAULT_OPACITY: u8 = 60;
+/// Much below this, text on the glass stops being readable over most wallpapers.
+pub const MIN_OPACITY: u8 = 20;
+pub const MAX_OPACITY: u8 = 100;
+// Text sizes are in percent of the normal size.
+pub const DEFAULT_TEXT_SIZE: u16 = 100;
+pub const MIN_TEXT_SIZE: u16 = 80;
+pub const MAX_TEXT_SIZE: u16 = 150;
 
 /// Which list the widget shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -58,6 +72,15 @@ pub struct Settings {
     /// The key combination that opens quick add from anywhere, written like
     /// "Ctrl+Alt+T" (see `hotkey::parse`). Empty for no hotkey.
     pub hotkey: String,
+    /// How dense the widget's glass is, in percent: 100 is a solid colour, and
+    /// less lets more of the desktop show through.
+    #[serde(deserialize_with = "opacity_or_default")]
+    pub opacity: u8,
+    /// The size of everything the widget shows, in percent of the normal size.
+    #[serde(deserialize_with = "text_size_or_default")]
+    pub text_size: u16,
+    /// The widget is folded down to its title and a count of its tasks.
+    pub compact: bool,
 }
 
 impl Default for Settings {
@@ -70,8 +93,19 @@ impl Default for Settings {
             view: View::default(),
             collapsed_groups: Vec::new(),
             hotkey: hotkey::DEFAULT.to_string(),
+            opacity: DEFAULT_OPACITY,
+            text_size: DEFAULT_TEXT_SIZE,
+            compact: false,
         }
     }
+}
+
+pub fn clamp_opacity(percent: u8) -> u8 {
+    percent.clamp(MIN_OPACITY, MAX_OPACITY)
+}
+
+pub fn clamp_text_size(percent: u16) -> u16 {
+    percent.clamp(MIN_TEXT_SIZE, MAX_TEXT_SIZE)
 }
 
 /// A view this version does not know falls back to Today instead of discarding every setting.
@@ -80,21 +114,89 @@ fn view_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<View, D
     Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
 }
 
-/// Reads the settings, falling back to defaults when the file is missing or unreadable.
-pub fn load(path: &Path) -> Settings {
-    match fs::read_to_string(path) {
-        // The file may have been changed by hand, and some editors on Windows
-        // put a byte-order mark first, which is not JSON.
-        Ok(text) => serde_json::from_str(text.trim_start_matches('\u{feff}')).unwrap_or_else(|error| {
-            eprintln!("settings: {} is not valid, using defaults: {error}", path.display());
-            Settings::default()
-        }),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => Settings::default(),
+/// A number outside the range is brought into it, and anything that is not a
+/// number gives the default: one odd value must not cost every other setting.
+fn opacity_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
+    let (lowest, highest) = (f64::from(MIN_OPACITY), f64::from(MAX_OPACITY));
+    Ok(number(deserializer)?.map_or(DEFAULT_OPACITY, |percent| percent.clamp(lowest, highest) as u8))
+}
+
+fn text_size_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let (lowest, highest) = (f64::from(MIN_TEXT_SIZE), f64::from(MAX_TEXT_SIZE));
+    Ok(number(deserializer)?.map_or(DEFAULT_TEXT_SIZE, |percent| percent.clamp(lowest, highest) as u16))
+}
+
+fn number<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<f64>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| value.as_f64()).filter(|number| number.is_finite()).map(f64::round))
+}
+
+/// What `load` found.
+#[derive(Debug)]
+pub struct Loaded {
+    pub settings: Settings,
+    /// Set when there was a settings file that could not be used: what
+    /// happened to it, as sentences for the user.
+    pub problem: Option<String>,
+    /// False when that file is still in place. Nothing may be saved then, or
+    /// the file, which the user may want to repair, would be written over.
+    pub writable: bool,
+}
+
+/// Reads the settings. With no file yet, these are the defaults.
+///
+/// A file that cannot be read is never replaced by defaults behind the user's
+/// back: it is moved aside under another name, where it stays, and `problem`
+/// says so. The user may have changed it by hand and will want it back.
+pub fn load(path: &Path) -> Loaded {
+    let text = match fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Loaded { settings: Settings::default(), problem: None, writable: true };
+        }
+        Err(error) => return set_aside(path, &error.to_string()),
+    };
+    // Some editors on Windows put a byte-order mark first, which is not JSON.
+    match serde_json::from_str(text.trim_start_matches('\u{feff}')) {
+        Ok(settings) => Loaded { settings, problem: None, writable: true },
+        Err(error) => set_aside(path, &error.to_string()),
+    }
+}
+
+/// Starts from the defaults and keeps the unreadable file under another name.
+fn set_aside(path: &Path, why: &str) -> Loaded {
+    let folder = path.parent().unwrap_or(Path::new(".")).display();
+    let start = format!("The settings file could not be read ({why}), so Tickpane started with its default settings.");
+    let (problem, writable) = match keep_aside(path) {
+        Ok(kept) => {
+            let name = kept.file_name().unwrap_or_default().to_string_lossy();
+            (format!("{start} The file was kept as {name} in {folder}."), true)
+        }
         Err(error) => {
-            eprintln!("settings: could not read {}: {error}", path.display());
-            Settings::default()
+            let rest = format!(
+                "It could not be moved aside either ({error}), so it stays where it is, and changes to the settings \
+                 are not saved until it is repaired or deleted: {}.",
+                path.display()
+            );
+            (format!("{start} {rest}"), false)
+        }
+    };
+    Loaded { settings: Settings::default(), problem: Some(problem), writable }
+}
+
+/// Renames the file to the first name of this kind that is free:
+/// `settings.unreadable.json`, `settings.unreadable-2.json`, and so on.
+fn keep_aside(path: &Path) -> io::Result<PathBuf> {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    for number in 1..=99 {
+        let suffix = if number == 1 { String::new() } else { format!("-{number}") };
+        let aside = path.with_file_name(format!("{stem}.unreadable{suffix}.json"));
+        if !aside.exists() {
+            fs::rename(path, &aside)?;
+            return Ok(aside);
         }
     }
+    Err(io::Error::other("too many unreadable settings files have been kept already"))
 }
 
 /// Writes the settings through a temporary file, so a crash cannot leave half a file behind.
@@ -111,6 +213,14 @@ pub fn save(path: &Path, settings: &Settings) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// An empty folder of the test's own, under the temporary folder.
+    fn scratch(name: &str) -> PathBuf {
+        let folder = std::env::temp_dir().join(format!("tickpane-settings-{}-{name}", std::process::id()));
+        let _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        folder
+    }
 
     #[test]
     fn views_use_the_shape_the_page_sends() {
@@ -134,6 +244,49 @@ mod tests {
     }
 
     #[test]
+    fn a_file_from_before_the_settings_screen_keeps_the_widget_as_it_was() {
+        // What milestone 4 wrote: none of the fields the settings screen added.
+        let text = r#"{
+            "locked": true, "visible": true,
+            "geometry": { "monitor": "\\\\.\\DISPLAY1", "anchorRight": true, "anchorBottom": false, "dx": 24.0, "dy": 24.0, "width": 360.0, "height": 520.0 },
+            "view": { "kind": "upcoming" }, "collapsedGroups": ["undated"], "hotkey": "Ctrl+Alt+T"
+        }"#;
+        let old: Settings = serde_json::from_str(text).unwrap();
+        assert_eq!(old.opacity, 60);
+        assert_eq!(old.text_size, 100);
+        assert!(!old.compact);
+        // And what it did hold is untouched.
+        let geometry = old.geometry.unwrap();
+        assert_eq!((geometry.width, geometry.height, geometry.dx), (360.0, 520.0, 24.0));
+        assert_eq!(old.view, View::Upcoming);
+        assert_eq!(old.collapsed_groups, ["undated"]);
+    }
+
+    #[test]
+    fn the_new_settings_are_written_and_read_back() {
+        let changed = Settings { opacity: 85, text_size: 115, compact: true, ..Settings::default() };
+        let text = serde_json::to_string(&changed).unwrap();
+        assert!(text.contains(r#""opacity":85,"textSize":115,"compact":true"#), "{text}");
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.opacity, back.text_size, back.compact), (85, 115, true));
+    }
+
+    #[test]
+    fn odd_values_are_brought_into_range_without_losing_the_rest() {
+        let low: Settings = serde_json::from_str(r#"{"locked":true,"opacity":3,"textSize":10}"#).unwrap();
+        assert_eq!((low.opacity, low.text_size), (MIN_OPACITY, MIN_TEXT_SIZE));
+        let high: Settings = serde_json::from_str(r#"{"opacity":500,"textSize":900.5}"#).unwrap();
+        assert_eq!((high.opacity, high.text_size), (MAX_OPACITY, MAX_TEXT_SIZE));
+        let fraction: Settings = serde_json::from_str(r#"{"opacity":72.6}"#).unwrap();
+        assert_eq!(fraction.opacity, 73);
+        // Not numbers at all: the defaults, and the other settings stay.
+        let wrong: Settings = serde_json::from_str(r#"{"locked":true,"opacity":"dense","textSize":null}"#).unwrap();
+        assert_eq!((wrong.opacity, wrong.text_size), (DEFAULT_OPACITY, DEFAULT_TEXT_SIZE));
+        assert!(wrong.locked);
+        assert_eq!((clamp_opacity(0), clamp_opacity(255), clamp_text_size(0), clamp_text_size(999)), (20, 100, 80, 150));
+    }
+
+    #[test]
     fn the_hotkey_is_kept_as_the_user_set_it() {
         let changed: Settings = serde_json::from_str(r#"{"hotkey":"Win+Shift+A"}"#).unwrap();
         assert_eq!(changed.hotkey, "Win+Shift+A");
@@ -144,13 +297,75 @@ mod tests {
     }
 
     #[test]
+    fn with_no_file_yet_the_defaults_are_used_and_nothing_is_wrong() {
+        let path = scratch("fresh").join("settings.json");
+        let loaded = load(&path);
+        assert!(loaded.problem.is_none());
+        assert!(loaded.writable);
+        assert_eq!(loaded.settings.hotkey, hotkey::DEFAULT);
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
     fn a_file_saved_by_an_editor_with_a_byte_order_mark_still_loads() {
-        let path = std::env::temp_dir().join(format!("tickpane-settings-test-{}.json", std::process::id()));
+        let path = scratch("bom").join("settings.json");
         fs::write(&path, "\u{feff}{\"locked\":true,\"hotkey\":\"Ctrl+Alt+Y\"}").unwrap();
         let loaded = load(&path);
-        let _ = fs::remove_file(&path);
         // Had the mark made the file unreadable, every setting would have gone back to its default.
-        assert!(loaded.locked);
-        assert_eq!(loaded.hotkey, "Ctrl+Alt+Y");
+        assert!(loaded.problem.is_none());
+        assert!(loaded.settings.locked);
+        assert_eq!(loaded.settings.hotkey, "Ctrl+Alt+Y");
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_kept_aside_and_the_user_is_told() {
+        let folder = scratch("broken");
+        let path = folder.join("settings.json");
+        // A comma too few, as happens when a value is changed by hand.
+        let by_hand = "{\n  \"locked\": true\n  \"hotkey\": \"Ctrl+Alt+Y\"\n}";
+        fs::write(&path, by_hand).unwrap();
+
+        let loaded = load(&path);
+        assert_eq!(loaded.settings.hotkey, hotkey::DEFAULT);
+        assert!(!loaded.settings.locked);
+        assert!(loaded.writable);
+        let problem = loaded.problem.unwrap();
+        assert!(problem.contains("could not be read"), "{problem}");
+        assert!(problem.contains("line 3"), "{problem}");
+        assert!(problem.contains("kept as settings.unreadable.json"), "{problem}");
+        assert!(problem.contains(&folder.display().to_string()), "{problem}");
+
+        // The user's file is whole under its new name, and its old name is free for a fresh one.
+        assert_eq!(fs::read_to_string(folder.join("settings.unreadable.json")).unwrap(), by_hand);
+        assert!(!path.exists());
+        save(&path, &loaded.settings).unwrap();
+        assert!(load(&path).problem.is_none());
+        assert_eq!(fs::read_to_string(folder.join("settings.unreadable.json")).unwrap(), by_hand);
+
+        // A second accident does not write over what was kept from the first.
+        fs::write(&path, "not json at all").unwrap();
+        let again = load(&path).problem.unwrap();
+        assert!(again.contains("kept as settings.unreadable-2.json"), "{again}");
+        assert_eq!(fs::read_to_string(folder.join("settings.unreadable.json")).unwrap(), by_hand);
+        assert_eq!(fs::read_to_string(folder.join("settings.unreadable-2.json")).unwrap(), "not json at all");
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn text_that_is_not_text_and_json_that_is_not_settings_are_kept_aside_too() {
+        let folder = scratch("odd");
+        let path = folder.join("settings.json");
+        // Not valid UTF-8, so it cannot even be read as text.
+        fs::write(&path, [0xFFu8, 0xFE, 0x00, 0x7B]).unwrap();
+        assert!(load(&path).problem.is_some());
+        assert!(folder.join("settings.unreadable.json").exists());
+        // Valid JSON of the wrong shape, and an empty file.
+        fs::write(&path, "[1, 2, 3]").unwrap();
+        assert!(load(&path).problem.is_some());
+        fs::write(&path, "").unwrap();
+        assert!(load(&path).problem.is_some());
+        assert!(folder.join("settings.unreadable-3.json").exists());
+        let _ = fs::remove_dir_all(&folder);
     }
 }

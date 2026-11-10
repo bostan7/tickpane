@@ -21,6 +21,9 @@ const RETRY_DELAY: Duration = Duration::from_secs(2);
 /// How long quitting may wait for the last ticked tasks to reach Todoist.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(4);
 const NOTICE_EVENT: &str = "task-notice";
+/// How many changes go into one request when several tasks are changed at
+/// once. Todoist takes up to 100 commands, and a change can need two.
+const BATCH: usize = 50;
 
 /// A change to one task, as the page sends it. Fields that are left out stay as they are.
 #[derive(Debug, Deserialize)]
@@ -38,6 +41,38 @@ pub struct TaskEdit {
     /// Moves the task to the top level of this project.
     #[serde(default)]
     pub project_id: Option<String>,
+}
+
+/// A task that one of several changes did not reach, for the page to name.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct Unchanged {
+    pub id: String,
+    /// The task's name, as Todoist holds it. Empty if the task is not known any more.
+    pub name: String,
+    /// Why, as a sentence for the user.
+    pub reason: String,
+}
+
+/// One of several changes on its way to Todoist.
+struct Planned {
+    id: String,
+    /// The task's name, for the message if the change does not go through.
+    name: String,
+    commands: Vec<Command>,
+    /// Each task the change touched, as it was and as it shows now.
+    changed: Vec<(Task, Task)>,
+}
+
+impl Planned {
+    fn unchanged(&self, reason: String) -> Unchanged {
+        Unchanged { id: self.id.clone(), name: self.name.clone(), reason }
+    }
+
+    /// Set if Todoist refused any part of this change.
+    fn refusal(&self, refused: &Refusals) -> Option<Unchanged> {
+        let reason = self.commands.iter().find_map(|command| refused.get(command.id()))?;
+        Some(self.unchanged(sentence(reason)))
+    }
 }
 
 /// A ticked task as the page sees it.
@@ -300,6 +335,61 @@ impl SyncEngine {
         }
     }
 
+    /// Changes several tasks in one go, such as moving every overdue task to
+    /// today. Each change shows at once and they are sent together. Those that
+    /// do not go through are put back and returned with the reason, so the
+    /// page can name them. The error is for when nothing could be tried.
+    pub async fn update_many(&self, app: &AppHandle, edits: Vec<TaskEdit>) -> Result<Vec<Unchanged>, String> {
+        let mut unchanged: Vec<Unchanged> = Vec::new();
+        let (planned, data) = {
+            let mut inner = self.lock();
+            connected(&inner)?;
+            let mut planned: Vec<Planned> = Vec::new();
+            for edit in &edits {
+                match plan(&mut inner, edit) {
+                    Ok(Some(change)) => planned.push(change),
+                    Ok(None) => {}
+                    Err(stopped) => unchanged.push(stopped),
+                }
+            }
+            (planned, task_data(&inner))
+        };
+        if planned.is_empty() {
+            return Ok(unchanged);
+        }
+        emit(app, DATA_EVENT, data);
+
+        let mut batches = planned.chunks(BATCH);
+        while let Some(batch) = batches.next() {
+            let commands: Vec<Command> = batch.iter().flat_map(|each| each.commands.iter().cloned()).collect();
+            let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
+                settle_edits(inner, batch, refused, mentioned)
+            };
+            match self.run(app, &commands, settle).await {
+                Ok(refused) => unchanged.extend(batch.iter().filter_map(|each| each.refusal(&refused))),
+                Err(error) => {
+                    // Nothing in this request is known to have taken effect,
+                    // and the rest is not tried over a connection that has just failed.
+                    let rest: Vec<&Planned> = batch.iter().chain(batches.by_ref().flatten()).collect();
+                    let data = {
+                        let mut inner = self.lock();
+                        let mut any = false;
+                        for each in &rest {
+                            any |= put_back(&mut inner.snapshot, &each.changed, &HashSet::new());
+                        }
+                        any.then(|| task_data(&inner))
+                    };
+                    if let Some(data) = data {
+                        emit(app, DATA_EVENT, data);
+                    }
+                    let reason = why(&error);
+                    unchanged.extend(rest.iter().map(|each| each.unchanged(reason.clone())));
+                }
+            }
+        }
+        Ok(unchanged)
+    }
+
     /// Adds a task from one line of text; Todoist reads the date, project,
     /// priority and labels out of it. Returns the task as Todoist made it, when
     /// it says. The error is a message for the user.
@@ -342,7 +432,18 @@ impl SyncEngine {
 
     /// Before the app closes: tells Todoist about every ticked task it has not
     /// confirmed, without the Undo wait. Blocks for a few seconds at most.
+    ///
+    /// This is also what stands between a task ticked a moment ago and
+    /// Windows shutting down: Windows waits for the app's answer to its
+    /// end-of-session message for about five seconds, and `EXIT_TIMEOUT`
+    /// keeps this inside that.
     pub fn finish_closes(&self) {
+        tauri::async_runtime::block_on(self.send_waiting_closes());
+    }
+
+    /// Tells Todoist at once about every ticked task it has not confirmed,
+    /// and gives up after a few seconds.
+    pub(super) async fn send_waiting_closes(&self) {
         let (token, pending) = {
             let inner = self.lock();
             let Some(token) = inner.token.clone() else {
@@ -355,8 +456,7 @@ impl SyncEngine {
         }
         // Commands already on their way go out again under the same ids, which is harmless.
         let commands: Vec<Command> = pending.iter().map(|(_, command)| command.clone()).collect();
-        let sending = async { tokio::time::timeout(EXIT_TIMEOUT, self.client.send(&token, &commands)).await };
-        match tauri::async_runtime::block_on(sending) {
+        match tokio::time::timeout(EXIT_TIMEOUT, self.client.send(&token, &commands)).await {
             Ok(Ok(refused)) => {
                 let mut inner = self.lock();
                 for (task_id, command) in &pending {
@@ -465,6 +565,38 @@ fn settle_closes(inner: &mut Inner, sent: &[Sent], refused: &Refusals, mentioned
             let before = tasks.len();
             tasks.retain(|task| !each.tree.contains(&task.id) || inner.snapshot.tasks.contains_key(&task.id));
             touched.filter |= tasks.len() != before;
+        }
+    }
+    touched
+}
+
+/// Works out one of several changes and shows it at once. `Ok(None)` when the
+/// task is already as asked; `Err` says why the change cannot be made at all.
+fn plan(inner: &mut Inner, edit: &TaskEdit) -> Result<Option<Planned>, Unchanged> {
+    let Some(task) = find_task(inner, &edit.id).cloned() else {
+        let reason = "It is no longer in Todoist.".to_string();
+        return Err(Unchanged { id: edit.id.clone(), name: String::new(), reason });
+    };
+    let commands = match commands_for(&task, edit) {
+        Ok(commands) if commands.is_empty() => return Ok(None),
+        Ok(commands) => commands,
+        Err(reason) => return Err(Unchanged { id: task.id, name: task.content, reason }),
+    };
+    let changed = preview_edit(&mut inner.snapshot, edit);
+    Ok(Some(Planned { id: task.id, name: task.content, commands, changed }))
+}
+
+/// With Todoist's answer to several changes in: the refused ones are put back,
+/// and a sync is asked for if the answer left out a task that was changed.
+fn settle_edits(inner: &mut Inner, batch: &[Planned], refused: &Refusals, mentioned: &HashSet<String>) -> Touched {
+    let mut touched = Touched::default();
+    for each in batch {
+        if each.commands.iter().any(|command| refused.contains_key(command.id())) {
+            // Todoist's answer already holds the truth for the tasks it mentions.
+            put_back(&mut inner.snapshot, &each.changed, mentioned);
+        } else if !mentioned.contains(&each.id) {
+            // The guess stays on show until a sync brings the real thing.
+            touched.stale = true;
         }
     }
     touched
@@ -709,6 +841,62 @@ mod tests {
 
         assert!(put_back(&mut snapshot, &changed, &HashSet::new()));
         assert_eq!(snapshot.tasks["2"].project_id.as_deref(), Some("home"));
+    }
+
+    #[test]
+    fn of_several_changes_the_refused_ones_are_put_back_and_named() {
+        let overdue = snapshot_of(vec![
+            task(json!({ "id": "1", "content": "Renew passport", "due": { "date": "2026-11-08" } })),
+            task(json!({ "id": "2", "content": "Reply to Maria", "due": { "date": "2026-11-09T09:00:00" } })),
+            task(json!({ "id": "3", "content": "Water the plants", "due": { "date": "2026-11-07", "string": "every day", "is_recurring": true } })),
+            task(json!({ "id": "4", "content": "Due today already", "due": { "date": "2026-11-10" } })),
+        ]);
+        let mut inner = Inner::new(Some("token".into()), overdue, None);
+        let edits = [
+            edit(json!({ "id": "1", "due": { "date": "2026-11-10" } })),
+            edit(json!({ "id": "2", "due": { "date": "2026-11-10T09:00:00" } })),
+            edit(json!({ "id": "3", "due": { "date": "2026-11-10", "string": "every day", "is_recurring": true } })),
+        ];
+        let planned: Vec<Planned> = edits.iter().map(|edit| plan(&mut inner, edit).unwrap().unwrap()).collect();
+        // All three show as moved before Todoist has answered.
+        assert!(inner.snapshot.tasks.values().all(|task| task.due.as_ref().unwrap().date.starts_with("2026-11-10")));
+        // One command each, and the repeating task is sent with its rule, so it goes on repeating.
+        assert!(planned.iter().all(|each| each.commands.len() == 1));
+        let repeating = sent_as(&planned[2].commands);
+        assert_eq!(repeating[0]["args"]["due"], json!({ "date": "2026-11-10", "string": "every day", "is_recurring": true }));
+
+        // Todoist refuses the second, describes the first in its answer and leaves the third out.
+        let refused = Refusals::from([(planned[1].commands[0].id().to_string(), "Item not found".to_string())]);
+        let touched = settle_edits(&mut inner, &planned, &refused, &HashSet::from(["1".to_string()]));
+
+        assert_eq!(inner.snapshot.tasks["2"].due.as_ref().unwrap().date, "2026-11-09T09:00:00");
+        assert_eq!(inner.snapshot.tasks["1"].due.as_ref().unwrap().date, "2026-11-10");
+        // The third keeps its guess until a sync brings the real thing.
+        assert!(touched.stale);
+        assert!(inner.snapshot.tasks["3"].due.as_ref().unwrap().is_recurring);
+
+        let failed: Vec<Unchanged> = planned.iter().filter_map(|each| each.refusal(&refused)).collect();
+        assert_eq!(failed, [Unchanged { id: "2".into(), name: "Reply to Maria".into(), reason: "Item not found.".into() }]);
+    }
+
+    #[test]
+    fn a_change_that_cannot_be_made_is_named_and_one_that_is_not_needed_is_skipped() {
+        let mut inner = Inner::new(
+            Some("token".into()),
+            snapshot_of(vec![task(json!({ "id": "4", "content": "Due today already", "due": { "date": "2026-11-10" } }))]),
+            None,
+        );
+        // Already as asked: nothing to send, and nothing to report.
+        assert!(plan(&mut inner, &edit(json!({ "id": "4", "content": "Due today already" }))).unwrap().is_none());
+
+        let gone = plan(&mut inner, &edit(json!({ "id": "9", "due": { "date": "2026-11-10" } }))).err().unwrap();
+        assert_eq!(gone, Unchanged { id: "9".into(), name: String::new(), reason: "It is no longer in Todoist.".into() });
+
+        let unreadable = plan(&mut inner, &edit(json!({ "id": "4", "due": { "date": "soon" } }))).err().unwrap();
+        assert_eq!(unreadable.name, "Due today already");
+        assert_eq!(unreadable.reason, "That date could not be read.");
+        // Neither left a mark on the snapshot.
+        assert_eq!(inner.snapshot.tasks["4"].due.as_ref().unwrap().date, "2026-11-10");
     }
 
     #[test]

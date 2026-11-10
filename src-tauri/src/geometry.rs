@@ -25,6 +25,12 @@ pub const DEFAULT_WIDTH: f64 = 360.0;
 pub const DEFAULT_HEIGHT: f64 = 520.0;
 pub const MIN_WIDTH: f64 = 280.0;
 pub const MIN_HEIGHT: f64 = 220.0;
+/// As wide as the settings screen makes the widget. Dragging an edge can go further.
+pub const MAX_WIDTH: f64 = 800.0;
+/// How tall the widget is when it is folded down to its title, at normal text size.
+pub const COMPACT_HEIGHT: f64 = 46.0;
+/// Stands for "no limit" where the window layer wants a largest width.
+pub const UNLIMITED: f64 = 100_000.0;
 const DEFAULT_MARGIN: f64 = 24.0;
 
 const MONITORINFOF_PRIMARY: u32 = 1;
@@ -147,7 +153,13 @@ pub fn capture(raw: RawHwnd) -> Option<SavedGeometry> {
 
 /// Moves the window to its saved placement, or to the default one (top-right of
 /// the primary monitor) when nothing is saved.
-pub fn place(raw: RawHwnd, saved: Option<&SavedGeometry>) {
+///
+/// `folded` is the height in logical pixels of a widget that is folded down to
+/// its title. It takes the place of the saved height, which stays saved for
+/// when the widget is opened again. The edges the placement is anchored to do
+/// not move, so a widget in the top half of the screen folds up towards its
+/// title and one in the bottom half folds down towards the edge of the screen.
+pub fn place(raw: RawHwnd, saved: Option<&SavedGeometry>, folded: Option<f64>) {
     let all = monitors();
     let Some(primary) = all.iter().find(|monitor| monitor.primary).or(all.first()) else {
         return;
@@ -157,7 +169,7 @@ pub fn place(raw: RawHwnd, saved: Option<&SavedGeometry>) {
     let wanted = saved.unwrap_or(&fallback);
     // A monitor that is gone falls back to the primary one, keeping the corner and gaps.
     let monitor = all.iter().find(|monitor| monitor.name == wanted.monitor).unwrap_or(primary);
-    move_to(raw, resolve(wanted, monitor));
+    move_to(raw, resolve(wanted, monitor, folded));
 }
 
 /// Moves and sizes a window, in physical pixels, without activating it or
@@ -180,15 +192,20 @@ pub fn move_to(raw: RawHwnd, target: Rect) {
     }
 }
 
-/// Turns a saved placement into physical pixels on `monitor`, kept inside its work area.
-fn resolve(geometry: &SavedGeometry, monitor: &Monitor) -> Rect {
+/// Turns a saved placement into physical pixels on `monitor`, kept inside its
+/// work area. With `folded`, that height is used as it is: a folded widget is
+/// lower than the smallest size an open one may have.
+fn resolve(geometry: &SavedGeometry, monitor: &Monitor, folded: Option<f64>) -> Rect {
     let physical = |logical: f64| (logical * monitor.scale).round() as i32;
     let (bounds, work) = (monitor.bounds, monitor.work);
 
     let min_width = physical(MIN_WIDTH).min(work.width());
     let min_height = physical(MIN_HEIGHT).min(work.height());
     let width = physical(geometry.width).clamp(min_width, work.width().max(min_width));
-    let height = physical(geometry.height).clamp(min_height, work.height().max(min_height));
+    let height = match folded {
+        Some(folded) => physical(folded).clamp(1, work.height().max(1)),
+        None => physical(geometry.height).clamp(min_height, work.height().max(min_height)),
+    };
 
     let left = if geometry.anchor_right {
         bounds.right - physical(geometry.dx) - width
@@ -215,5 +232,72 @@ fn default_geometry(monitor: &Monitor) -> SavedGeometry {
         dy: DEFAULT_MARGIN,
         width: DEFAULT_WIDTH,
         height: DEFAULT_HEIGHT,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 2560x1440 at 150% with a 72-pixel taskbar at the bottom.
+    fn monitor() -> Monitor {
+        let bounds = Rect { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let work = Rect { left: 0, top: 0, right: 2560, bottom: 1368 };
+        Monitor { name: "TEST".into(), bounds, work, scale: 1.5, primary: true }
+    }
+
+    fn saved(anchor_right: bool, anchor_bottom: bool, width: f64) -> SavedGeometry {
+        SavedGeometry { monitor: "TEST".into(), anchor_right, anchor_bottom, dx: 24.0, dy: 60.0, width, height: 520.0 }
+    }
+
+    #[test]
+    fn a_new_installation_sits_in_the_top_right_corner() {
+        let rect = resolve(&default_geometry(&monitor()), &monitor(), None);
+        assert_eq!((rect.width(), rect.height()), (540, 780));
+        assert_eq!((rect.right, rect.top), (2560 - 36, 36));
+    }
+
+    #[test]
+    fn a_wider_widget_grows_away_from_the_edge_it_is_anchored_to() {
+        let narrow = resolve(&saved(true, false, 360.0), &monitor(), None);
+        let wide = resolve(&saved(true, false, 500.0), &monitor(), None);
+        assert_eq!(narrow.right, wide.right);
+        assert_eq!((narrow.width(), wide.width()), (540, 750));
+        // Anchored to the left, it is the left edge that stays.
+        let left_narrow = resolve(&saved(false, false, 360.0), &monitor(), None);
+        let left_wide = resolve(&saved(false, false, 500.0), &monitor(), None);
+        assert_eq!((left_narrow.left, left_wide.left), (36, 36));
+        assert_eq!(left_wide.width(), 750);
+    }
+
+    #[test]
+    fn the_width_stays_between_the_smallest_size_and_the_screen() {
+        assert_eq!(resolve(&saved(true, false, 100.0), &monitor(), None).width(), 420);
+        let huge = resolve(&saved(true, false, 5000.0), &monitor(), None);
+        assert_eq!((huge.left, huge.right), (0, 2560));
+    }
+
+    #[test]
+    fn a_folded_widget_keeps_the_edge_it_is_anchored_to() {
+        // In the top half it folds up to where its title is.
+        let open = resolve(&saved(true, false, 360.0), &monitor(), None);
+        let folded = resolve(&saved(true, false, 360.0), &monitor(), Some(COMPACT_HEIGHT));
+        assert_eq!((folded.top, folded.left, folded.right), (open.top, open.left, open.right));
+        assert_eq!(folded.height(), 69);
+        // In the bottom half it folds down, towards the edge of the screen.
+        let low_open = resolve(&saved(true, true, 360.0), &monitor(), None);
+        let low_folded = resolve(&saved(true, true, 360.0), &monitor(), Some(COMPACT_HEIGHT));
+        assert_eq!(low_folded.bottom, low_open.bottom);
+        assert_eq!(low_folded.height(), 69);
+    }
+
+    #[test]
+    fn folding_leaves_the_saved_size_alone_and_follows_the_text_size() {
+        let geometry = saved(true, false, 360.0);
+        let larger_text = resolve(&geometry, &monitor(), Some((COMPACT_HEIGHT * 1.3).round()));
+        assert_eq!(larger_text.height(), 90);
+        // The placement itself still holds the height to open to.
+        assert_eq!(geometry.height, 520.0);
+        assert_eq!(resolve(&geometry, &monitor(), None).height(), 780);
     }
 }

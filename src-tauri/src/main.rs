@@ -5,13 +5,16 @@
 compile_error!("Tickpane only runs on Windows.");
 
 mod app;
+mod autostart;
 mod credentials;
 mod desktop_pin;
 mod effects;
 mod geometry;
 mod hotkey;
 mod quick_add;
+mod registry;
 mod settings;
+mod settings_window;
 mod store;
 mod sync;
 mod todoist;
@@ -57,6 +60,19 @@ async fn connect_todoist(app: AppHandle, token: String) -> Result<(), String> {
     engine.connect(&app, token).await
 }
 
+/// Forgets the Todoist account: the token leaves Credential Manager, the tasks
+/// leave memory and the cache, and the widget goes back to its connect screen.
+/// The error is a message for the user, and then nothing has changed. `Ok` may
+/// carry a note about something that did not go cleanly.
+#[tauri::command]
+async fn disconnect(app: AppHandle) -> Result<Option<String>, String> {
+    let note = app.state::<SyncEngine>().disconnect(&app).await?;
+    // The settings and the widget window belong to the main thread.
+    let handle = app.clone();
+    app.run_on_main_thread(move || app::after_disconnect(&handle)).map_err(|error| error.to_string())?;
+    Ok(note)
+}
+
 #[tauri::command]
 fn refresh(app: AppHandle) {
     app.state::<SyncEngine>().refresh();
@@ -79,6 +95,14 @@ fn undo_complete(app: AppHandle) {
 async fn update_task(app: AppHandle, edit: sync::TaskEdit) -> Result<(), String> {
     let engine = app.state::<SyncEngine>();
     engine.update(&app, edit).await
+}
+
+/// Changes several tasks in one go. Returns the ones that were not changed,
+/// each with the reason; the error is for when nothing could be tried at all.
+#[tauri::command]
+async fn update_tasks(app: AppHandle, edits: Vec<sync::TaskEdit>) -> Result<Vec<sync::Unchanged>, String> {
+    let engine = app.state::<SyncEngine>();
+    engine.update_many(&app, edits).await
 }
 
 /// Adds a task from one line of text, which Todoist's Quick Add reads for the
@@ -115,6 +139,13 @@ fn set_hotkey(app: AppHandle, combination: String) -> Result<(), String> {
     app::set_hotkey(&app, &combination)
 }
 
+/// A warning to show with a combination that works but may get in the way,
+/// such as one that types a character on one of the user's keyboards.
+#[tauri::command]
+fn hotkey_caution(combination: String) -> Option<String> {
+    hotkey::caution(&combination)
+}
+
 #[tauri::command]
 fn set_view(app: AppHandle, view: settings::View) {
     app::set_view(&app, view);
@@ -123,6 +154,78 @@ fn set_view(app: AppHandle, view: settings::View) {
 #[tauri::command]
 fn set_group_collapsed(app: AppHandle, group: String, collapsed: bool) {
     app::set_group_collapsed(&app, group, collapsed);
+}
+
+/// How dense the widget's glass is, in percent. `keep` is false while the
+/// slider is still moving: the change shows at once and is saved where it ends.
+#[tauri::command]
+fn set_opacity(app: AppHandle, opacity: u8, keep: bool) {
+    app::set_opacity(&app, opacity, keep);
+}
+
+/// The widget's width in logical pixels; `keep` as for `set_opacity`.
+#[tauri::command]
+fn set_width(app: AppHandle, width: f64, keep: bool) {
+    app::set_width(&app, width, keep);
+}
+
+/// The size of what the widget shows, in percent of the normal size.
+#[tauri::command]
+fn set_text_size(app: AppHandle, percent: u16) {
+    app::set_text_size(&app, percent);
+}
+
+/// Folds the widget down to its title and a task count, or opens it again.
+#[tauri::command]
+fn set_compact(app: AppHandle, compact: bool) {
+    app::set_compact(&app, compact);
+}
+
+/// The widget's page says how many tasks are due, for the tray tooltip;
+/// nothing while it has no tasks to count.
+#[tauri::command]
+fn set_due_counts(app: AppHandle, counts: Option<app::DueCounts>) {
+    app::set_due_counts(&app, counts);
+}
+
+/// Whether Windows starts Tickpane when the user signs in, read from the registry.
+#[tauri::command]
+fn get_autostart() -> autostart::Autostart {
+    autostart::status()
+}
+
+/// Returns what is registered afterwards. The error is a message for the user.
+#[tauri::command]
+fn set_autostart(enabled: bool) -> Result<autostart::Autostart, String> {
+    autostart::set(enabled)
+}
+
+/// Why the glass is a solid colour for now, when Windows is the reason.
+#[tauri::command]
+fn glass_note() -> Option<&'static str> {
+    effects::transparency_note()
+}
+
+#[tauri::command]
+fn open_settings(app: AppHandle) {
+    app::open_settings(&app);
+}
+
+/// The settings page has drawn its first frame.
+#[tauri::command]
+fn settings_ready(app: AppHandle) {
+    settings_window::ready(&app);
+}
+
+#[tauri::command]
+fn settings_close(app: AppHandle) {
+    settings_window::close(&app);
+}
+
+/// The user has read that the settings file could not be used.
+#[tauri::command]
+fn dismiss_settings_problem(app: AppHandle) {
+    app::dismiss_settings_problem(&app);
 }
 
 fn main() {
@@ -140,22 +243,38 @@ fn main() {
             widget_ready,
             get_data,
             connect_todoist,
+            disconnect,
             refresh,
             complete_task,
             undo_complete,
             update_task,
+            update_tasks,
             add_task,
             quick_add_close,
             quick_add_reveal,
             quick_add_resize,
             set_hotkey,
+            hotkey_caution,
             set_view,
-            set_group_collapsed
+            set_group_collapsed,
+            set_opacity,
+            set_width,
+            set_text_size,
+            set_compact,
+            set_due_counts,
+            get_autostart,
+            set_autostart,
+            glass_note,
+            open_settings,
+            settings_ready,
+            settings_close,
+            dismiss_settings_problem
         ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {
-            // Alt+F4 must not close either window; quitting is done from the tray.
-            // The quick-add popup it hides, the way a click elsewhere does.
+            // Alt+F4 must not close the widget or the popup; quitting is done
+            // from the tray. The popup it hides, the way a click elsewhere
+            // does. The settings window is an ordinary one and simply closes.
             if let WindowEvent::CloseRequested { api, .. } = event {
                 if window.label() == app::WIDGET_LABEL {
                     api.prevent_close();
@@ -175,12 +294,24 @@ fn main() {
                     api.prevent_exit();
                 }
             }
+            // Reached on Quit and `--quit`, and also when Windows shuts down
+            // or the user signs out: the window layer turns the end-of-session
+            // message (WM_ENDSESSION) into this event, and Windows waits for
+            // it to return before it ends the program.
             RunEvent::Exit => {
                 if let Some(engine) = app.try_state::<SyncEngine>() {
                     // Tasks ticked in the last few seconds are still waiting out their Undo window.
                     engine.finish_closes();
                     engine.flush();
                 }
+                // At the end of a Windows session this event comes from inside
+                // the message that announces it, and the event loop is left
+                // unable to go on: its next event would stop the program with
+                // a panic, which Windows would record as a crash at every
+                // shutdown. So the program leaves here, which on an ordinary
+                // quit is what would happen next anyway.
+                app.cleanup_before_exit();
+                std::process::exit(0);
             }
             _ => {}
         });
@@ -202,13 +333,16 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let settings_path = config_dir.join("settings.json");
-    let settings = settings::load(&settings_path);
-    let locked = settings.locked;
-    let saved_geometry = settings.geometry.clone();
+    let loaded = settings::load(&settings_path);
+    if let Some(problem) = &loaded.problem {
+        eprintln!("settings: {problem}");
+    }
+    let locked = loaded.settings.locked;
+    let opacity = loaded.settings.opacity;
 
     let cache_path = cache_dir.join("cache.json");
-    app.manage(SyncEngine::new(cache_path, settings.view.filter_query())?);
-    app.manage(app::AppState::new(settings, settings_path));
+    app.manage(SyncEngine::new(cache_path, loaded.settings.view.filter_query())?);
+    app.manage(app::AppState::new(loaded, settings_path));
 
     // Created hidden; `desktop_pin` shows it once it is styled, placed and painted.
     let window = WebviewWindowBuilder::new(app, app::WIDGET_LABEL, WebviewUrl::App("index.html".into()))
@@ -227,9 +361,10 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let hwnd = window.hwnd()?.0 as isize;
 
-    let backdrop = effects::apply(hwnd, effects::Backdrop::from_env(), effects::DEFAULT_TINT);
-    geometry::place(hwnd, saved_geometry.as_ref());
+    let backdrop = effects::apply(hwnd, effects::Backdrop::from_env(), effects::tint_at(opacity));
     app.state::<app::AppState>().attach_widget(hwnd, backdrop);
+    app::apply_text_size(app);
+    app::lay_out(app);
 
     // TICKPANE_PIN=off leaves the widget a normal window, for troubleshooting.
     let pin_enabled = std::env::var("TICKPANE_PIN").map(|value| value != "off").unwrap_or(true);
@@ -243,6 +378,9 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
     let tray = tray::build(app, &app::ui_state(app))?;
     app.state::<app::AppState>().attach_tray(tray);
+
+    // A startup entry left pointing at a copy of the program that is gone.
+    autostart::repair();
 
     sync::start(app);
     app::reveal_after(app, REVEAL_TIMEOUT);

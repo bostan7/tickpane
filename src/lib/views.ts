@@ -51,6 +51,8 @@ export interface ViewModel {
 
 /** Today plus the six days after it. */
 export const UPCOMING_DAYS = 7;
+/** The id of the group that lists overdue tasks, in the views that have one. */
+export const OVERDUE_GROUP = "overdue";
 
 interface Context {
   today: Day;
@@ -214,14 +216,30 @@ function topLevel(context: Context): Task[] {
   return context.visible.filter((task) => !task.parent_id || !context.visibleIds.has(task.parent_id));
 }
 
-function todayView(context: Context, collapsed: ReadonlySet<string>): ViewModel {
+/** The tasks that are overdue and the ones due today, each in the order they are listed. */
+function dueNow(context: Context): { overdue: Task[]; dueToday: Task[] } {
   const dated = context.visible.filter((task) => dueOf(context, task) !== null).sort(byDue(context));
-  const overdue = dated.filter((task) => dueOf(context, task)!.day < context.today);
-  const dueToday = dated.filter((task) => dueOf(context, task)!.day === context.today);
+  return {
+    overdue: dated.filter((task) => dueOf(context, task)!.day < context.today),
+    dueToday: dated.filter((task) => dueOf(context, task)!.day === context.today),
+  };
+}
+
+/**
+ * How many tasks are due today and how many are overdue: the two lists of the
+ * Today view, counted the same way, for the tray icon's tooltip.
+ */
+export function dueCounts(data: TaskData, now: Date): { today: number; overdue: number } {
+  const { overdue, dueToday } = dueNow(createContext(data, now));
+  return { today: dueToday.length, overdue: overdue.length };
+}
+
+function todayView(context: Context, collapsed: ReadonlySet<string>): ViewModel {
+  const { overdue, dueToday } = dueNow(context);
 
   const groups: Group[] = [];
   if (overdue.length > 0) {
-    groups.push(group("overdue", "Overdue", overdue.map((task) => row(context, task, "full", true)), collapsed, { tone: "overdue" }));
+    groups.push(group(OVERDUE_GROUP, "Overdue", overdue.map((task) => row(context, task, "full", true)), collapsed, { tone: "overdue" }));
   }
   if (dueToday.length > 0) {
     // "Today" only needs saying when there is an Overdue list above it.
@@ -236,7 +254,7 @@ function upcomingView(context: Context, data: TaskData, collapsed: ReadonlySet<s
 
   const overdue = dated.filter((task) => dueOf(context, task)!.day < context.today);
   if (overdue.length > 0) {
-    groups.push(group("overdue", "Overdue", overdue.map((task) => row(context, task, "full", true)), collapsed, { tone: "overdue" }));
+    groups.push(group(OVERDUE_GROUP, "Overdue", overdue.map((task) => row(context, task, "full", true)), collapsed, { tone: "overdue" }));
   }
   for (let offset = 0; offset < UPCOMING_DAYS; offset++) {
     const day = addDays(context.today, offset);
@@ -334,6 +352,37 @@ export function undoSummary(data: TaskData): string | null {
   if (waiting.length > 1) return `${waiting.length} tasks completed`;
   const task = data.tasks.find((each) => each.id === waiting[0].id);
   return task ? `Completed “${plainText(task.content)}”` : "1 task completed";
+}
+
+/** "No tasks", "1 task", "12 tasks". */
+export function countLabel(total: number): string {
+  if (total === 0) return "No tasks";
+  return total === 1 ? "1 task" : `${total} tasks`;
+}
+
+/** How many tasks the view lists as overdue; zero for a view that has no such list. */
+export function overdueCount(model: ViewModel): number {
+  return model.groups.find((each) => each.id === OVERDUE_GROUP)?.count ?? 0;
+}
+
+/**
+ * What to say when moving several tasks at once did not work for all of them:
+ * which ones, and why. `attempted` is how many were to be moved. The tasks
+ * that were not moved also stay where they were in the list.
+ */
+export function moveFailure(unchanged: { name: string; reason: string }[], attempted: number): string {
+  if (unchanged.length === 0) return "";
+  const reason = unchanged[0].reason;
+  if (unchanged.length >= attempted) return `No tasks were moved. ${reason}`.trim();
+
+  const names = unchanged.filter((each) => each.name !== "").map((each) => `“${plainText(each.name)}”`);
+  const shown = names.slice(0, 3);
+  const rest = unchanged.length - shown.length;
+  let which: string;
+  if (shown.length === 0) which = countLabel(rest).toLowerCase();
+  else if (rest > 0) which = `${shown.join(", ")} and ${rest} more`;
+  else which = shown.length === 1 ? shown[0] : `${shown.slice(0, -1).join(", ")} and ${shown.at(-1)}`;
+  return `Could not move ${which}. ${reason}`.trim();
 }
 
 /** What to say when tasks that were ticked off come back because Todoist was not told. */
