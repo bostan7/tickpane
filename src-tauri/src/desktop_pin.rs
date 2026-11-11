@@ -20,6 +20,20 @@
 //! use) the widget falls back to a plain always-on-bottom window.
 //!
 //! Everything here runs on the UI thread that owns the widget window.
+//!
+//! Peeking
+//! -------
+//! The one exception to the rule is a peek: the user asks to see the widget
+//! in front of their windows (the peek hotkey), and it comes to the front with
+//! the keyboard for as long as it keeps the keyboard. The peek is over the
+//! moment anything else gets the keyboard, and then the rule applies again.
+//! Losing the keyboard ends it, so whatever the way out (Esc, a click
+//! elsewhere, Win+D, locking the screen, another window of the app opening),
+//! the widget cannot stay in front of the user's work. Four things watch for
+//! that, each enough on its own: the widget's own `WM_ACTIVATE`, the foreground
+//! hook, the timer, and Windows' notice that the session is being locked. An
+//! Explorer restart, which leaves the keyboard where it was, ends a peek too,
+//! because the place to go back to has changed.
 
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU8, Ordering::Relaxed};
@@ -27,20 +41,23 @@ use std::sync::OnceLock;
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+use windows_sys::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_CLOAKED};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, NOTIFY_FOR_THIS_SESSION};
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, FindWindowExW, GetForegroundWindow, GetShellWindow, GetWindow,
-    GetWindowLongPtrW, IsWindow, KillTimer, PostMessageW, RegisterClassW, RegisterWindowMessageW, SetTimer,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND,
-    EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE, GW_HWNDNEXT, GW_HWNDPREV, HWND_BOTTOM, HWND_NOTOPMOST,
-    HWND_TOP, SC_MAXIMIZE, SC_MINIMIZE, SIZE_MAXIMIZED, SIZE_MINIMIZED, SPI_SETWORKAREA, STYLESTRUCT,
-    SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA,
-    SW_SHOWNOACTIVATE, WINDOWPOS, WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_DISPLAYCHANGE,
-    WM_EXITSIZEMOVE, WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_TIMER,
-    WM_WINDOWPOSCHANGING, WNDCLASSW, WS_DISABLED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE,
+    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
+    RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE,
+    GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, SC_MAXIMIZE, SC_MINIMIZE,
+    SIZE_MAXIMIZED, SIZE_MINIMIZED, SPI_SETWORKAREA, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPOS,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_NCDESTROY,
+    WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WM_WTSSESSION_CHANGE, WNDCLASSW, WS_DISABLED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
 use crate::win::{self, RawHwnd};
@@ -94,6 +111,9 @@ pub enum PinEvent {
     MovedByUser,
     /// Monitors or the work area changed and things have settled.
     DisplayChanged,
+    /// A peek began or ended; `is_peeking()` says which. Sent at the start
+    /// before the widget comes to the front, so that it can be unfolded unseen.
+    PeekChanged,
 }
 
 type Listener = Box<dyn Fn(PinEvent) + Send + Sync>;
@@ -111,7 +131,34 @@ static RAISED: AtomicBool = AtomicBool::new(false);
 static MODE: AtomicU8 = AtomicU8::new(MODE_DISABLED);
 static BURST_LEFT: AtomicU32 = AtomicU32::new(0);
 static RESTORE_MESSAGE: AtomicU32 = AtomicU32::new(0);
+/// Posted to the widget when it loses the keyboard during a peek, so that the
+/// peek ends once Windows has finished handing the keyboard over.
+static END_PEEK_MESSAGE: AtomicU32 = AtomicU32::new(0);
 static LISTENER: OnceLock<Listener> = OnceLock::new();
+
+/// The widget is in front of the windows, with the keyboard, for a look.
+static PEEKING: AtomicBool = AtomicBool::new(false);
+/// The window that had the keyboard when the peek began, which gets it back.
+/// The widget itself when it had the keyboard already.
+static PEEK_PREVIOUS: AtomicIsize = AtomicIsize::new(0);
+/// The desktop icon host when the peek began. Another one, or none, means
+/// Explorer has restarted or gone.
+static PEEK_HOST: AtomicIsize = AtomicIsize::new(0);
+/// Whether "Show desktop" was on when the peek began. Turning it on or off
+/// ends the peek, even when Explorer does not take the keyboard with it, as
+/// when the desktop is shown by another program rather than by Win+D itself.
+static PEEK_RAISED: AtomicBool = AtomicBool::new(false);
+
+/// Where the keyboard goes when a peek ends.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum KeyboardTo {
+    /// Wherever it is: it has gone where the user sent it.
+    Stays,
+    /// The window that had it before the peek.
+    Previous,
+    /// The desktop, which the user has just asked to see.
+    Desktop,
+}
 
 /// Takes over the widget window: tool-window styles, z-order rule, and the
 /// timers and hooks that maintain it. With `enabled` false only the style and
@@ -135,6 +182,8 @@ pub fn install(
     unsafe {
         let restore_name = win::wide("Tickpane.RestoreWidget");
         RESTORE_MESSAGE.store(RegisterWindowMessageW(restore_name.as_ptr()), Relaxed);
+        let end_peek_name = win::wide("Tickpane.EndPeek");
+        END_PEEK_MESSAGE.store(RegisterWindowMessageW(end_peek_name.as_ptr()), Relaxed);
 
         if SetWindowSubclass(hwnd, Some(widget_proc), SUBCLASS_ID, 0) == 0 {
             return Err("could not hook the widget window".into());
@@ -162,6 +211,11 @@ pub fn install(
             return Err("could not create the helper window".into());
         }
         SENTINEL.store(sentinel as isize, Relaxed);
+        // Locking the screen ends a peek. Without the notice, the lock screen
+        // taking the keyboard ends it all the same, a moment later.
+        if WTSRegisterSessionNotification(sentinel, NOTIFY_FOR_THIS_SESSION) == 0 {
+            eprintln!("desktop pinning: Windows will not say when the screen is locked");
+        }
 
         if enabled {
             // Start at the bottom so the widget is never shown above other windows,
@@ -197,11 +251,20 @@ pub fn status() -> PinStatus {
     PinStatus { mode, show_desktop: RAISED.load(Relaxed) }
 }
 
-/// Shows or hides the widget without giving it focus.
+/// The widget is in front of the windows for a look.
+pub fn is_peeking() -> bool {
+    PEEKING.load(Relaxed)
+}
+
+/// Shows or hides the widget without giving it focus. Hiding ends a peek
+/// first, and the keyboard goes back to the window that had it.
 pub fn set_visible(visible: bool) {
     let hwnd = win::hwnd(WIDGET.load(Relaxed));
     if hwnd.is_null() {
         return;
+    }
+    if !visible {
+        end_peek(true);
     }
     HIDDEN.store(!visible, Relaxed);
     unsafe {
@@ -212,14 +275,116 @@ pub fn set_visible(visible: bool) {
     }
 }
 
+/// Brings the widget in front of every window and gives it the keyboard,
+/// until `end_peek` or until anything else takes the keyboard. A widget the
+/// user hid shows for as long. Returns whether the peek began: Windows may
+/// refuse the keyboard, and without it there is no peek, because nothing
+/// would then tell when to end it.
+pub fn peek() -> bool {
+    let widget = win::hwnd(WIDGET.load(Relaxed));
+    if widget.is_null() || unsafe { IsWindow(widget) } == 0 {
+        return false;
+    }
+    if PEEKING.load(Relaxed) {
+        return true;
+    }
+    let had_keyboard = unsafe { GetForegroundWindow() };
+    // The keyboard first, as for the quick-add popup: until the widget has it,
+    // what the user types goes to the window they were in. Becoming the
+    // foreground window does not raise the widget, since the subclass strips
+    // every change of place that is not ours.
+    if !win::take_foreground(widget as RawHwnd) {
+        eprintln!("peek: Windows did not give the widget the keyboard");
+        return false;
+    }
+    let host = find_icon_host();
+    PEEK_PREVIOUS.store(had_keyboard as RawHwnd, Relaxed);
+    PEEK_HOST.store(host as RawHwnd, Relaxed);
+    PEEK_RAISED.store(desktop_raised(host), Relaxed);
+    PEEKING.store(true, Relaxed);
+    // A folded widget opens out before it is seen.
+    notify(PinEvent::PeekChanged);
+    unsafe {
+        if HIDDEN.load(Relaxed) {
+            ShowWindow(widget, SW_SHOWNA);
+        }
+    }
+    // The top of the ordinary windows, not above windows that are kept on top:
+    // should a peek ever outlive its end, the next window the user activates
+    // still comes over it.
+    set_z(widget, HWND_TOP);
+    if is_topmost(widget) {
+        set_z(widget, HWND_NOTOPMOST);
+    }
+    true
+}
+
+/// Ends a peek: the widget goes back directly above the desktop, and one the
+/// user hid goes again. With `hand_back`, the window that had the keyboard
+/// before the peek gets it back, if the widget still has it; after a click
+/// elsewhere it is already where the user wants it. Does nothing when there
+/// is no peek.
+pub fn end_peek(hand_back: bool) {
+    finish_peek(if hand_back { KeyboardTo::Previous } else { KeyboardTo::Stays });
+}
+
+fn finish_peek(keyboard: KeyboardTo) {
+    if !PEEKING.swap(false, Relaxed) {
+        return;
+    }
+    let previous = win::hwnd(PEEK_PREVIOUS.swap(0, Relaxed));
+    PEEK_HOST.store(0, Relaxed);
+    let widget = win::hwnd(WIDGET.load(Relaxed));
+    if !widget.is_null() && unsafe { IsWindow(widget) } != 0 {
+        if HIDDEN.load(Relaxed) {
+            unsafe {
+                ShowWindow(widget, SW_HIDE);
+            }
+        }
+        // Back above the desktop host, by the rule that holds the rest of the time.
+        sync();
+        if keyboard != KeyboardTo::Stays && unsafe { GetForegroundWindow() } == widget {
+            let target = if keyboard == KeyboardTo::Desktop { find_icon_host() } else { previous };
+            give_keyboard_back(widget, target);
+        }
+    }
+    notify(PinEvent::PeekChanged);
+    start_burst();
+}
+
+/// Hands the keyboard to the window that had it before the peek. If that
+/// window has gone, the desktop gets it, as after a click on the wallpaper.
+fn give_keyboard_back(widget: HWND, previous: HWND) {
+    if previous == widget {
+        // The widget had it before the peek, and keeps it.
+        return;
+    }
+    let target = if is_on_screen(previous) { previous } else { find_icon_host() };
+    if target.is_null() {
+        eprintln!("peek: there is no window to give the keyboard back to");
+        return;
+    }
+    let given = unsafe {
+        SetForegroundWindow(target);
+        GetForegroundWindow() == target
+    };
+    if !given {
+        eprintln!("peek: Windows did not give the keyboard back");
+    }
+}
+
 /// Re-evaluates the desktop state and restores the z-order rule. Cheap enough to
 /// run on every timer tick and foreground change.
 fn sync() {
-    if !ENABLED.load(Relaxed) {
-        return;
-    }
     let widget = win::hwnd(WIDGET.load(Relaxed));
     if widget.is_null() || unsafe { IsWindow(widget) } == 0 {
+        return;
+    }
+    // During a peek the widget stays in front, until the peek no longer holds.
+    if hold_peek(widget) {
+        return;
+    }
+    if !ENABLED.load(Relaxed) {
         return;
     }
     let sentinel = win::hwnd(SENTINEL.load(Relaxed));
@@ -233,8 +398,7 @@ fn sync() {
         }
         (MODE_FALLBACK, false)
     } else {
-        // The sentinel never moves, so a host that is no longer below it has been raised.
-        let raised = !sentinel.is_null() && !is_below(sentinel, host);
+        let raised = desktop_raised(host);
         follow_host(widget, host, raised);
         (MODE_DESKTOP, raised)
     };
@@ -250,6 +414,74 @@ fn sync() {
     if mode_changed || raised_changed {
         notify(PinEvent::StatusChanged);
     }
+}
+
+/// While a peek lasts: keeps the widget in front of the other windows, or
+/// ends the peek once it no longer holds, which puts the widget back. Returns
+/// false when there is no peek.
+fn hold_peek(widget: HWND) -> bool {
+    if !PEEKING.load(Relaxed) {
+        return false;
+    }
+    let host = find_icon_host();
+    if host as RawHwnd != PEEK_HOST.load(Relaxed) {
+        // Explorer restarted, or its desktop went away. The keyboard has not
+        // moved, so it is handed back as after Esc.
+        finish_peek(KeyboardTo::Previous);
+    } else if unsafe { GetForegroundWindow() } != widget {
+        // Something else has the keyboard: a click elsewhere, Alt+Tab, Win+D,
+        // the lock screen, another window of this app.
+        finish_peek(KeyboardTo::Stays);
+    } else if desktop_raised(host) != PEEK_RAISED.load(Relaxed) {
+        // "Show desktop" came or went, and the keyboard did not go with it.
+        // The user wants the desktop: giving the keyboard back to their window
+        // would bring the windows back over it.
+        finish_peek(KeyboardTo::Desktop);
+    } else {
+        keep_in_front(widget);
+    }
+    true
+}
+
+/// "Show desktop" is on: the desktop host has been raised from the bottom of
+/// the z-order. The sentinel never moves, so a host that is no longer below
+/// it has been raised.
+fn desktop_raised(host: HWND) -> bool {
+    let sentinel = win::hwnd(SENTINEL.load(Relaxed));
+    !host.is_null() && !sentinel.is_null() && !is_below(sentinel, host)
+}
+
+/// Puts the widget back on top if an ordinary window has come over it during
+/// a peek without taking the keyboard, such as one that opened by itself.
+fn keep_in_front(widget: HWND) {
+    let mut above = unsafe { GetWindow(widget, GW_HWNDPREV) };
+    for _ in 0..WALK_LIMIT {
+        if above.is_null() {
+            return;
+        }
+        // Windows that are kept on top stay there; the widget's own, such as a
+        // tooltip of its page, stay over it anyway.
+        let owned = unsafe { GetWindow(above, GW_OWNER) } == widget;
+        if !owned && !is_topmost(above) && is_shown(above) {
+            set_z(widget, HWND_TOP);
+            return;
+        }
+        above = unsafe { GetWindow(above, GW_HWNDPREV) };
+    }
+}
+
+/// Visible on screen: shown, not minimized, and not hidden by the window
+/// manager (a window of another virtual desktop, or an app being suspended).
+fn is_shown(hwnd: HWND) -> bool {
+    let mut cloaked: u32 = 0;
+    let cloaked = unsafe {
+        DwmGetWindowAttribute(hwnd, DWMWA_CLOAKED as u32, &mut cloaked as *mut u32 as *mut _, 4) == 0 && cloaked != 0
+    };
+    !cloaked && unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
+}
+
+fn is_on_screen(hwnd: HWND) -> bool {
+    !hwnd.is_null() && unsafe { IsWindow(hwnd) != 0 && IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 }
 }
 
 /// Finds the top-level window that hosts the desktop icons, or null.
@@ -371,6 +603,11 @@ fn notify(event: PinEvent) {
     }
 }
 
+/// Whether the widget may be on screen: the user has not hidden it, or a peek is showing it.
+fn may_show() -> bool {
+    !HIDDEN.load(Relaxed) || PEEKING.load(Relaxed)
+}
+
 unsafe fn create_sentinel() -> HWND {
     let class_name = win::wide("TickpaneDesktopSentinel");
     let title = win::wide("Tickpane helper");
@@ -447,6 +684,17 @@ unsafe extern "system" fn sentinel_proc(hwnd: HWND, message: u32, wparam: WPARAM
         WM_SETTINGCHANGE if wparam as u32 == SPI_SETWORKAREA => {
             SetTimer(hwnd, TIMER_DISPLAY, DISPLAY_SETTLE_MS, None);
         }
+        WM_WTSSESSION_CHANGE => match wparam as u32 {
+            // The lock screen is coming. Whatever it does with the keyboard, the
+            // widget is back above the desktop before it shows.
+            WTS_SESSION_LOCK => end_peek(true),
+            // Windows puts the windows back as they were; make sure of the widget's place.
+            WTS_SESSION_UNLOCK => {
+                sync();
+                start_burst();
+            }
+            _ => {}
+        },
         WM_WINDOWPOSCHANGING => {
             // The sentinel is only useful if nothing but us moves it.
             if !SELF_Z.load(Relaxed) {
@@ -474,6 +722,13 @@ unsafe extern "system" fn widget_proc(
                 (*(lparam as *mut WINDOWPOS)).flags |= SWP_NOZORDER;
             }
         }
+        WM_ACTIVATE => {
+            if (wparam & 0xFFFF) as u32 == WA_INACTIVE && PEEKING.load(Relaxed) {
+                // Another window has the keyboard. The peek ends once Windows has
+                // finished the switch, not in the middle of it.
+                PostMessageW(hwnd, END_PEEK_MESSAGE.load(Relaxed), 0, 0);
+            }
+        }
         WM_STYLECHANGING => {
             // The windowing layer rewrites both style words whenever a flag such as
             // "resizable" changes. Put our requirements back before they apply.
@@ -482,11 +737,11 @@ unsafe extern "system" fn widget_proc(
                 styles.styleNew = (styles.styleNew | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
             } else if wparam as i32 == GWL_STYLE {
                 styles.styleNew &= !(WS_MINIMIZEBOX | WS_MAXIMIZEBOX);
-                // Visibility is ours alone (see `set_visible`).
-                if HIDDEN.load(Relaxed) {
-                    styles.styleNew &= !WS_VISIBLE;
-                } else {
+                // Visibility is ours alone (see `set_visible` and `peek`).
+                if may_show() {
                     styles.styleNew |= WS_VISIBLE;
+                } else {
+                    styles.styleNew &= !WS_VISIBLE;
                 }
             }
         }
@@ -508,8 +763,15 @@ unsafe extern "system" fn widget_proc(
             RemoveWindowSubclass(hwnd, Some(widget_proc), SUBCLASS_ID);
         }
         other if other != 0 && other == RESTORE_MESSAGE.load(Relaxed) => {
-            if !HIDDEN.load(Relaxed) {
+            if may_show() {
                 ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            return 0;
+        }
+        other if other != 0 && other == END_PEEK_MESSAGE.load(Relaxed) => {
+            // Unless the widget has the keyboard again by now.
+            if PEEKING.load(Relaxed) && GetForegroundWindow() != hwnd {
+                end_peek(false);
             }
             return 0;
         }

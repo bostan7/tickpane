@@ -13,7 +13,7 @@ use crate::credentials;
 use crate::desktop_pin::{self, PinEvent, PinStatus};
 use crate::effects::{self, Backdrop};
 use crate::geometry::{self, SavedGeometry};
-use crate::hotkey::{self, HotkeyEvent, HotkeyStatus};
+use crate::hotkey::{self, Action, HotkeyEvent, HotkeyStatus};
 use crate::quick_add;
 use crate::settings::{self, Loaded, Settings, View};
 use crate::settings_window;
@@ -102,6 +102,10 @@ pub struct UiState {
     pub first_weekday: u8,
     /// The hotkey that opens quick add, and whether it works.
     pub hotkey: HotkeyStatus,
+    /// The hotkey that brings the widget in front of the windows, and whether it works.
+    pub peek_hotkey: HotkeyStatus,
+    /// The widget is in front of the windows for a look, until Esc or a click elsewhere.
+    pub peeking: bool,
     /// How dense the widget's glass is, in percent.
     pub opacity: u8,
     /// The size of what the widget shows, in percent of the normal size.
@@ -142,7 +146,9 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         view: settings.view,
         collapsed_groups: settings.collapsed_groups,
         first_weekday: win::first_weekday(),
-        hotkey: hotkey::status(),
+        hotkey: hotkey::status(Action::QuickAdd),
+        peek_hotkey: hotkey::status(Action::Peek),
+        peeking: desktop_pin::is_peeking(),
         opacity: settings.opacity,
         text_size: settings.text_size,
         compact: settings.compact,
@@ -266,7 +272,8 @@ pub fn set_compact(app: &AppHandle, compact: bool) {
 }
 
 /// Puts the widget where the settings say, at the size they say: its saved
-/// placement, or only as tall as its title in compact mode.
+/// placement, or only as tall as its title in compact mode. A peek opens a
+/// folded widget out for as long as it lasts, since it is for looking at the list.
 pub fn lay_out(app: &AppHandle) {
     let state = app.state::<AppState>();
     let settings = state.settings();
@@ -279,7 +286,8 @@ pub fn lay_out(app: &AppHandle) {
     };
 
     // Whole logical pixels, so that this and the window layer round alike.
-    let folded = settings.compact.then(|| (geometry::COMPACT_HEIGHT * f64::from(settings.text_size) / 100.0).round());
+    let folded = folded(&settings)
+        .then(|| (geometry::COMPACT_HEIGHT * f64::from(settings.text_size) / 100.0).round());
     // The window layer holds the window between its smallest and largest size
     // whoever resizes it, so a limit that is in the way moves before the
     // window does, and the other one after.
@@ -306,6 +314,11 @@ pub fn lay_out(app: &AppHandle) {
     }
 }
 
+/// The widget is only as tall as its title: compact mode, and no peek opening it out.
+fn folded(settings: &Settings) -> bool {
+    settings.compact && !desktop_pin::is_peeking()
+}
+
 /// Where the widget is, in the form that is saved: the saved placement, or the
 /// window's own if the user has never moved it.
 fn placement(app: &AppHandle) -> Option<SavedGeometry> {
@@ -315,7 +328,7 @@ fn placement(app: &AppHandle) -> Option<SavedGeometry> {
         return settings.geometry;
     }
     let mut captured = geometry::capture(state.widget.load(Relaxed))?;
-    if settings.compact {
+    if folded(&settings) {
         // Folded, the window is only as tall as its title, which is not the height to open to.
         captured.height = geometry::DEFAULT_HEIGHT;
     }
@@ -340,7 +353,46 @@ pub fn dismiss_settings_problem(app: &AppHandle) {
 }
 
 pub fn open_settings(app: &AppHandle) {
+    // An ordinary window, which a peeking widget would lie over. The peek ends
+    // first, and the settings window takes the keyboard from the window the
+    // user was in; closing it gives the keyboard back there.
+    desktop_pin::end_peek(true);
     settings_window::open(app, app.state::<AppState>().widget.load(Relaxed));
+}
+
+/// Opens quick add, over the window the user is working in. During a peek
+/// that is the window they were in before it: the peek ends first, so that
+/// the popup gives the keyboard back there when it closes, and not to the
+/// widget, which is back behind the windows by then.
+pub fn open_quick_add(app: &AppHandle) {
+    desktop_pin::end_peek(true);
+    quick_add::open(app);
+}
+
+/// The peek hotkey and the tray item: brings the widget in front of the
+/// windows for a look, or sends it back if it is there already.
+pub fn toggle_peek(app: &AppHandle) {
+    if desktop_pin::is_peeking() {
+        end_peek();
+    } else {
+        start_peek(app);
+    }
+}
+
+fn start_peek(app: &AppHandle) {
+    // An open popup gives the keyboard back to the window it came over, from
+    // which the widget then takes it, so that it goes back there after the peek.
+    quick_add::close(app);
+    if desktop_pin::peek() {
+        // The list is being looked at: worth asking Todoist for what changed.
+        app.state::<SyncEngine>().refresh();
+    }
+}
+
+/// Esc in the widget, the peek hotkey again: the widget goes back above the
+/// desktop and the keyboard to the window that had it.
+pub fn end_peek() {
+    desktop_pin::end_peek(true);
 }
 
 /// The account has been disconnected. The widget shows its connect screen, so
@@ -360,33 +412,41 @@ pub fn after_disconnect(app: &AppHandle) {
     broadcast(app);
 }
 
-/// Registers the hotkey kept in the settings. One that cannot be registered
+/// Registers the hotkeys kept in the settings. One that cannot be registered
 /// leaves the app running, and the widget footer and the tray say why.
 pub fn start_hotkey(app: &AppHandle) {
     let listener_app = app.clone();
     if let Err(error) = hotkey::install(move |event| handle_hotkey_event(&listener_app, event)) {
         eprintln!("hotkey: {error}");
     }
-    let status = hotkey::apply(&app.state::<AppState>().settings().hotkey);
-    if let Some(problem) = status.problem {
-        eprintln!("hotkey: {problem}");
+    let settings = app.state::<AppState>().settings();
+    // Quick add first: a settings file changed by hand to give both the same
+    // combination keeps the hotkey that came first.
+    for (action, setting) in [(Action::QuickAdd, &settings.hotkey), (Action::Peek, &settings.peek_hotkey)] {
+        if let Some(problem) = hotkey::apply(action, setting).problem {
+            eprintln!("hotkey: {problem}");
+        }
     }
 }
 
-/// Changes the hotkey, for the settings screen. The new combination is
+/// Changes a hotkey, for the settings screen. The new combination is
 /// registered first and stored only if Windows accepts it; if it does not, the
 /// hotkey in use stays and the error says why, in words for the user. An empty
 /// text switches the hotkey off.
-pub fn set_hotkey(app: &AppHandle, combination: &str) -> Result<(), String> {
-    let status = hotkey::switch_to(combination)?;
-    update(app, |settings| settings.hotkey = status.combination.clone());
+pub fn set_hotkey(app: &AppHandle, action: Action, combination: &str) -> Result<(), String> {
+    let status = hotkey::switch_to(action, combination)?;
+    update(app, |settings| match action {
+        Action::QuickAdd => settings.hotkey = status.combination.clone(),
+        Action::Peek => settings.peek_hotkey = status.combination.clone(),
+    });
     broadcast(app);
     Ok(())
 }
 
 fn handle_hotkey_event(app: &AppHandle, event: HotkeyEvent) {
     match event {
-        HotkeyEvent::Pressed => quick_add::open(app),
+        HotkeyEvent::Pressed(Action::QuickAdd) => open_quick_add(app),
+        HotkeyEvent::Pressed(Action::Peek) => toggle_peek(app),
         // A combination another program was holding has come free.
         HotkeyEvent::StatusChanged => broadcast(app),
     }
@@ -430,10 +490,16 @@ pub fn handle_pin_event(app: &AppHandle, event: PinEvent) {
     };
     match event {
         PinEvent::StatusChanged => {}
+        PinEvent::PeekChanged => {
+            // A folded widget opens out for the peek, and folds again after it.
+            if state.settings().compact {
+                lay_out(app);
+            }
+        }
         PinEvent::MovedByUser => {
             if let Some(mut placement) = geometry::capture(state.widget.load(Relaxed)) {
                 let settings = state.settings();
-                if settings.compact {
+                if folded(&settings) {
                     // Folded, the window is only as tall as its title. The
                     // height to open to again is the one from before.
                     placement.height = settings.geometry.map_or(geometry::DEFAULT_HEIGHT, |saved| saved.height);

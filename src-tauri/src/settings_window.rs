@@ -27,7 +27,9 @@ pub const LABEL: &str = "settings";
 
 // Sizes are in logical pixels (what they would be at 100% scaling).
 const WIDTH: f64 = 440.0;
-const HEIGHT: f64 = 690.0;
+/// Room for every section without scrolling, the two hotkey fields and a
+/// warning under one of them included. Smaller screens scroll.
+const HEIGHT: f64 = 840.0;
 /// Room kept between this window and the widget, and to the edges of the screen.
 const GAP: f64 = 16.0;
 /// How long to wait for the page before showing the window regardless.
@@ -190,7 +192,7 @@ mod tests {
         // The widget where a new installation puts it: top right, 360 by 520 logical pixels.
         let widget = Rect { left: 1984, top: 36, right: 2524, bottom: 816 };
         let rect = beside(Some(widget), &monitor());
-        assert_eq!((rect.width(), rect.height()), (660, 1035));
+        assert_eq!((rect.width(), rect.height()), (660, 1260));
         assert_eq!(rect.right, widget.left - 24);
         assert_eq!(rect.top, widget.top);
         assert!(!overlaps(rect, widget));
@@ -213,7 +215,7 @@ mod tests {
         assert_eq!(rect.left, (2560 - 660) / 2);
         // And with no widget to go by, it is centred both ways.
         let alone = beside(None, &monitor());
-        assert_eq!((alone.left, alone.top), ((2560 - 660) / 2, (1368 - 1035) / 2));
+        assert_eq!((alone.left, alone.top), ((2560 - 660) / 2, (1368 - 1260) / 2));
     }
 
     #[test]

@@ -192,8 +192,11 @@
   <div class="body">
     {#if ui}
       <section aria-labelledby="hotkey-heading">
-        <h2 id="hotkey-heading">Quick add hotkey</h2>
-        <HotkeyField hotkey={ui.hotkey} />
+        <h2 id="hotkey-heading">Hotkeys</h2>
+        <p class="name field-name" id="quick-add-hotkey">Quick add</p>
+        <HotkeyField action="quickAdd" label="Quick add hotkey" hotkey={ui.hotkey} />
+        <p class="name field-name second" id="peek-hotkey">Peek</p>
+        <HotkeyField action="peek" label="Peek hotkey" hotkey={ui.peekHotkey} />
       </section>
 
       <section aria-labelledby="widget-heading">
@@ -502,6 +505,15 @@
     margin-top: 2px;
     font-size: var(--text-size-small);
     color: var(--text-2);
+  }
+
+  /* The name over each hotkey field. */
+  .field-name {
+    margin-bottom: 5px;
+  }
+
+  .field-name.second {
+    margin-top: 14px;
   }
 
   .note.quiet {

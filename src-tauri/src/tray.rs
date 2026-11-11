@@ -1,4 +1,8 @@
 //! The notification-area icon and its menu.
+//!
+//! muda numbers the menu items in the order they are made here, from 1000,
+//! which the test tools use to run an item without the mouse. New items are
+//! made after the old ones, so the old numbers stay as they were.
 
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -8,8 +12,7 @@ use tauri::{AppHandle, Manager, Wry};
 
 use crate::app::{self, DueCounts, UiState};
 use crate::desktop_pin::PinMode;
-use crate::hotkey::HotkeyState;
-use crate::quick_add;
+use crate::hotkey::{HotkeyState, HotkeyStatus};
 use crate::sync::SyncEngine;
 
 const TRAY_ID: &str = "tickpane";
@@ -20,10 +23,17 @@ pub struct TrayHandles {
     toggle: MenuItem<Wry>,
     lock: CheckMenuItem<Wry>,
     add: MenuItem<Wry>,
+    peek: MenuItem<Wry>,
     status: MenuItem<Wry>,
-    /// Says why the hotkey does not work. In the menu only while it does not.
-    hotkey_problem: MenuItem<Wry>,
-    hotkey_problem_shown: AtomicBool,
+    /// Say why a hotkey does not work. Each is in the menu only while it does not.
+    hotkey_problem: ProblemLine,
+    peek_problem: ProblemLine,
+}
+
+/// A line under the status line that comes and goes.
+struct ProblemLine {
+    item: MenuItem<Wry>,
+    shown: AtomicBool,
 }
 
 pub fn build(app: &AppHandle, ui: &UiState) -> tauri::Result<TrayHandles> {
@@ -35,6 +45,9 @@ pub fn build(app: &AppHandle, ui: &UiState) -> tauri::Result<TrayHandles> {
     let status = MenuItem::with_id(app, "status", status_label(ui), false, None::<&str>)?;
     let hotkey_problem = MenuItem::with_id(app, "hotkey-problem", "", false, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Tickpane", true, None::<&str>)?;
+    // Made after the others, so that theirs keep the numbers they had (see the top of this file).
+    let peek = MenuItem::with_id(app, "peek", peek_label(ui), true, None::<&str>)?;
+    let peek_problem = MenuItem::with_id(app, "peek-problem", "", false, None::<&str>)?;
 
     let menu = Menu::with_items(
         app,
@@ -43,6 +56,7 @@ pub fn build(app: &AppHandle, ui: &UiState) -> tauri::Result<TrayHandles> {
             &lock,
             &PredefinedMenuItem::separator(app)?,
             &add,
+            &peek,
             &refresh,
             &settings,
             &PredefinedMenuItem::separator(app)?,
@@ -59,8 +73,9 @@ pub fn build(app: &AppHandle, ui: &UiState) -> tauri::Result<TrayHandles> {
         .on_menu_event(|app, event| match event.id.as_ref() {
             "toggle" => app::toggle_visible(app),
             "lock" => app::toggle_locked(app),
-            // Works whether or not the hotkey does.
-            "add" => quick_add::open(app),
+            // These two work whether or not their hotkeys do.
+            "add" => app::open_quick_add(app),
+            "peek" => app::toggle_peek(app),
             "refresh" => app.state::<SyncEngine>().refresh(),
             "settings" => app::open_settings(app),
             "quit" => app::quit(app),
@@ -76,9 +91,17 @@ pub fn build(app: &AppHandle, ui: &UiState) -> tauri::Result<TrayHandles> {
     }
     builder.build(app)?;
 
-    let handles =
-        TrayHandles { menu, toggle, lock, add, status, hotkey_problem, hotkey_problem_shown: AtomicBool::new(false) };
-    handles.show_hotkey_problem(ui);
+    let handles = TrayHandles {
+        menu,
+        toggle,
+        lock,
+        add,
+        peek,
+        status,
+        hotkey_problem: ProblemLine { item: hotkey_problem, shown: AtomicBool::new(false) },
+        peek_problem: ProblemLine { item: peek_problem, shown: AtomicBool::new(false) },
+    };
+    handles.show_problems(ui);
     Ok(handles)
 }
 
@@ -88,31 +111,38 @@ impl TrayHandles {
         let _ = self.toggle.set_text(toggle_label(ui));
         let _ = self.lock.set_checked(ui.locked);
         let _ = self.add.set_text(add_label(ui));
+        let _ = self.peek.set_text(peek_label(ui));
         let _ = self.status.set_text(status_label(ui));
-        self.show_hotkey_problem(ui);
+        self.show_problems(ui);
         if let Some(tray) = app.tray_by_id(TRAY_ID) {
             let _ = tray.set_tooltip(Some(tooltip(ui)));
         }
     }
 
-    /// Puts the line about the hotkey under the status line, or takes it away.
-    fn show_hotkey_problem(&self, ui: &UiState) {
-        let problem = hotkey_problem_label(ui);
+    /// The lines about hotkeys that do not work, under the status line in this order.
+    fn show_problems(&self, ui: &UiState) {
+        self.show_problem(&self.hotkey_problem, problem_label("Quick add hotkey", &ui.hotkey), &self.status);
+        let above = if self.hotkey_problem.shown.load(Relaxed) { &self.hotkey_problem.item } else { &self.status };
+        self.show_problem(&self.peek_problem, problem_label("Peek hotkey", &ui.peek_hotkey), above);
+    }
+
+    /// Puts a problem line under `above`, or takes it away.
+    fn show_problem(&self, line: &ProblemLine, problem: Option<String>, above: &MenuItem<Wry>) {
         if let Some(text) = &problem {
-            let _ = self.hotkey_problem.set_text(text);
+            let _ = line.item.set_text(text);
         }
         let wanted = problem.is_some();
-        if self.hotkey_problem_shown.load(Relaxed) == wanted {
+        if line.shown.load(Relaxed) == wanted {
             return;
         }
         let changed = if wanted {
-            let below_status = self.menu.items().ok().and_then(|items| items.iter().position(|item| item.id() == self.status.id()));
-            below_status.is_some_and(|index| self.menu.insert(&self.hotkey_problem, index + 1).is_ok())
+            let below = self.menu.items().ok().and_then(|items| items.iter().position(|item| item.id() == above.id()));
+            below.is_some_and(|index| self.menu.insert(&line.item, index + 1).is_ok())
         } else {
-            self.menu.remove(&self.hotkey_problem).is_ok()
+            self.menu.remove(&line.item).is_ok()
         };
         if changed {
-            self.hotkey_problem_shown.store(wanted, Relaxed);
+            line.shown.store(wanted, Relaxed);
         }
     }
 }
@@ -126,10 +156,19 @@ fn toggle_label(ui: &UiState) -> &'static str {
 }
 
 fn add_label(ui: &UiState) -> String {
-    match ui.hotkey.state {
+    with_shortcut("Add a task…", &ui.hotkey)
+}
+
+/// The item that brings the widget in front of the windows, or sends it back.
+fn peek_label(ui: &UiState) -> String {
+    with_shortcut("Show in front", &ui.peek_hotkey)
+}
+
+fn with_shortcut(label: &str, hotkey: &HotkeyStatus) -> String {
+    match hotkey.state {
         // After a tab the hotkey sits at the right edge, the way menus show shortcuts.
-        HotkeyState::Active => format!("Add a task…\t{}", ui.hotkey.combination),
-        _ => "Add a task…".to_string(),
+        HotkeyState::Active => format!("{label}\t{}", hotkey.combination),
+        _ => label.to_string(),
     }
 }
 
@@ -141,14 +180,15 @@ fn status_label(ui: &UiState) -> &'static str {
     }
 }
 
-/// One line on why the hotkey does not work; `None` while it does or is switched off.
-fn hotkey_problem_label(ui: &UiState) -> Option<String> {
-    let combination = &ui.hotkey.combination;
-    match ui.hotkey.state {
+/// One line on why a hotkey does not work, beginning with what it is called;
+/// `None` while it works or is switched off.
+fn problem_label(name: &str, hotkey: &HotkeyStatus) -> Option<String> {
+    let combination = &hotkey.combination;
+    match hotkey.state {
         HotkeyState::Active | HotkeyState::Off => None,
-        HotkeyState::Taken => Some(format!("Hotkey {combination} is in use by another program")),
-        HotkeyState::Invalid => Some(format!("Hotkey “{combination}” in the settings cannot be used")),
-        HotkeyState::Failed => Some(format!("Hotkey {combination} was not accepted by Windows")),
+        HotkeyState::Taken => Some(format!("{name} {combination} is in use by another program")),
+        HotkeyState::Invalid => Some(format!("{name} “{combination}” in the settings cannot be used")),
+        HotkeyState::Failed => Some(format!("{name} {combination} was not accepted by Windows")),
     }
 }
 
@@ -166,8 +206,10 @@ fn tooltip(ui: &UiState) -> String {
     if ui.pin.mode == PinMode::Fallback {
         notes.push("fallback mode");
     }
-    if ui.hotkey.problem.is_some() {
-        notes.push("hotkey not working");
+    match (ui.hotkey.problem.is_some(), ui.peek_hotkey.problem.is_some()) {
+        (true, true) => notes.push("hotkeys not working"),
+        (true, false) | (false, true) => notes.push("hotkey not working"),
+        (false, false) => {}
     }
     if ui.settings_problem.is_some() {
         notes.push("settings file not read");
@@ -206,6 +248,8 @@ mod tests {
             collapsed_groups: Vec::new(),
             first_weekday: 1,
             hotkey: HotkeyStatus { combination: combination.into(), state, problem: problem.map(str::to_string) },
+            peek_hotkey: HotkeyStatus { combination: "Ctrl+Alt+W".into(), state: HotkeyState::Active, problem: None },
+            peeking: false,
             opacity: 60,
             text_size: 100,
             compact: false,
@@ -253,7 +297,9 @@ mod tests {
     fn a_working_hotkey_shows_next_to_the_menu_item_and_nowhere_else() {
         let working = ui(HotkeyState::Active, "Ctrl+Alt+T", None);
         assert_eq!(add_label(&working), "Add a task…\tCtrl+Alt+T");
-        assert_eq!(hotkey_problem_label(&working), None);
+        assert_eq!(peek_label(&working), "Show in front\tCtrl+Alt+W");
+        assert_eq!(problem_label("Quick add hotkey", &working.hotkey), None);
+        assert_eq!(problem_label("Peek hotkey", &working.peek_hotkey), None);
         assert_eq!(tooltip(&working), "Tickpane");
     }
 
@@ -262,18 +308,47 @@ mod tests {
         let taken = ui(HotkeyState::Taken, "Ctrl+Alt+T", Some("Ctrl+Alt+T is in use by another program."));
         // The item still opens quick add; it just no longer promises a hotkey.
         assert_eq!(add_label(&taken), "Add a task…");
-        assert_eq!(hotkey_problem_label(&taken).unwrap(), "Hotkey Ctrl+Alt+T is in use by another program");
+        assert_eq!(
+            problem_label("Quick add hotkey", &taken.hotkey).unwrap(),
+            "Quick add hotkey Ctrl+Alt+T is in use by another program"
+        );
         assert_eq!(tooltip(&taken), "Tickpane (hotkey not working)");
 
         let invalid = ui(HotkeyState::Invalid, "Ctrl+Nope", Some("The hotkey cannot be used."));
-        assert_eq!(hotkey_problem_label(&invalid).unwrap(), "Hotkey “Ctrl+Nope” in the settings cannot be used");
+        assert_eq!(
+            problem_label("Quick add hotkey", &invalid.hotkey).unwrap(),
+            "Quick add hotkey “Ctrl+Nope” in the settings cannot be used"
+        );
+    }
+
+    #[test]
+    fn the_peek_hotkey_is_named_apart_from_the_quick_add_one() {
+        let mut both = ui(HotkeyState::Taken, "Ctrl+Alt+T", Some("Ctrl+Alt+T is in use by another program."));
+        both.peek_hotkey = HotkeyStatus {
+            combination: "Ctrl+Alt+W".into(),
+            state: HotkeyState::Taken,
+            problem: Some("Ctrl+Alt+W is in use by another program.".into()),
+        };
+        // The item still brings the widget to the front; it no longer promises a hotkey.
+        assert_eq!(peek_label(&both), "Show in front");
+        assert_eq!(
+            problem_label("Peek hotkey", &both.peek_hotkey).unwrap(),
+            "Peek hotkey Ctrl+Alt+W is in use by another program"
+        );
+        assert_eq!(tooltip(&both), "Tickpane (hotkeys not working)");
+
+        let only_peek = UiState { hotkey: ui(HotkeyState::Active, "Ctrl+Alt+T", None).hotkey, ..both };
+        assert_eq!(tooltip(&only_peek), "Tickpane (hotkey not working)");
     }
 
     #[test]
     fn a_hotkey_that_is_switched_off_is_not_a_problem() {
-        let off = ui(HotkeyState::Off, "", None);
+        let mut off = ui(HotkeyState::Off, "", None);
+        off.peek_hotkey = HotkeyStatus { combination: String::new(), state: HotkeyState::Off, problem: None };
         assert_eq!(add_label(&off), "Add a task…");
-        assert_eq!(hotkey_problem_label(&off), None);
+        assert_eq!(peek_label(&off), "Show in front");
+        assert_eq!(problem_label("Quick add hotkey", &off.hotkey), None);
+        assert_eq!(problem_label("Peek hotkey", &off.peek_hotkey), None);
         assert_eq!(tooltip(&off), "Tickpane");
     }
 }

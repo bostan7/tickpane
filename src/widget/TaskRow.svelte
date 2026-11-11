@@ -2,10 +2,12 @@
   import { slide } from "svelte/transition";
   import type { TaskEdit } from "../lib/backend";
   import { parseDue, type Day } from "../lib/dates";
-  import { colorOf, isCompletable, plainText, priorityLevel, type Project } from "../lib/todoist";
-  import type { Row } from "../lib/views";
+  import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task } from "../lib/todoist";
+  import { hasDescription, type Row, type SubtaskRow } from "../lib/views";
   import DuePicker from "./DuePicker.svelte";
+  import TaskDetails from "./TaskDetails.svelte";
   import TaskEditor from "./TaskEditor.svelte";
+  import Tick from "./Tick.svelte";
 
   let {
     row,
@@ -13,10 +15,16 @@
     weekStart,
     projects,
     expanded,
+    details,
+    subtasks,
     oncomplete,
     onexpand,
     onreschedule,
     onsave,
+    ontoggledetails,
+    oncompletesubtask,
+    onopenlink,
+    onopentask,
   }: {
     row: Row;
     today: Day;
@@ -25,18 +33,27 @@
     projects: Project[];
     /** What the row has opened under it, if anything. */
     expanded: "none" | "schedule" | "edit";
+    /** The task is open: its description, subtasks and link show under the row. */
+    details: boolean;
+    /** Its open subtasks, while it is open. */
+    subtasks: SubtaskRow[];
     oncomplete: () => void;
     onexpand: (what: "none" | "schedule" | "edit") => void;
     /** Called with the day picked from the quick buttons, or null for no date. */
     onreschedule: (day: Day | null) => void;
     onsave: (edit: TaskEdit) => Promise<void>;
+    ontoggledetails: () => void;
+    oncompletesubtask: (task: Task) => void;
+    onopenlink: (url: string) => void;
+    onopentask: () => void;
   } = $props();
 
   const level = $derived(priorityLevel(row.task));
   const text = $derived(plainText(row.task.content));
   const completable = $derived(isCompletable(row.task));
+  const described = $derived(hasDescription(row.task));
   const hasMeta = $derived(
-    row.due !== null || row.project !== null || row.task.labels.length > 0 || row.subtasks > 0,
+    row.due !== null || row.project !== null || row.task.labels.length > 0 || row.subtasks > 0 || described,
   );
 
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
@@ -47,31 +64,31 @@
 
   // What opens under a row near the bottom of the list would open out of sight.
   $effect(() => {
-    if (expanded !== "none") element?.scrollIntoView({ block: "nearest", behavior: calm ? "auto" : "smooth" });
+    if (expanded !== "none" || details) element?.scrollIntoView({ block: "nearest", behavior: calm ? "auto" : "smooth" });
   });
 </script>
 
-<li class="task" class:editing={expanded === "edit"} bind:this={element} out:slide={{ duration: leave }}>
+<!-- The row itself takes the keyboard from the arrow keys (see Widget.svelte); Tab goes to its buttons. -->
+<li
+  class="task"
+  class:editing={expanded === "edit"}
+  class:open={details}
+  data-row
+  data-depth="0"
+  data-task-id={row.task.id}
+  tabindex="-1"
+  bind:this={element}
+  out:slide={{ duration: leave }}
+>
   {#if expanded === "edit"}
     <TaskEditor task={row.task} {today} {weekStart} {projects} {onsave} onclose={() => onexpand("none")} />
   {:else}
     <div class="line">
-      {#if completable}
-        <button class="tick p{level}" type="button" aria-label="Complete {text}" title="Complete · priority {level}" onclick={oncomplete}>
-          <span class="ring">
-            <svg class="check" width="9" height="9" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-              <path d="M2.6 6.4 5 8.7l4.4-5" />
-            </svg>
-          </span>
-        </button>
-      {:else}
-        <!-- Todoist does not let this one be completed; it serves as a heading. -->
-        <span class="tick" aria-hidden="true"><span class="bullet"></span></span>
-      {/if}
+      <Tick {level} label={text} {completable} {oncomplete} />
 
       <!-- svelte-ignore a11y_no_static_element_interactions -->
       <div class="text" ondblclick={() => onexpand("edit")}>
-        <p class="content" title={text}>{text}</p>
+        <p class="content" title={details ? undefined : text}>{text}</p>
         {#if hasMeta}
           <p class="meta">
             {#if row.due}
@@ -95,13 +112,29 @@
             {#each row.task.labels as label (label)}
               <span class="label">{label}</span>
             {/each}
-            {#if row.subtasks > 0}
-              <span class="subtasks" title="{row.subtasks} open {row.subtasks === 1 ? 'subtask' : 'subtasks'}">
-                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <path d="M4 2.5v7a2 2 0 0 0 2 2h6.5" />
-                  <path d="M4 5.5h8.5" />
-                </svg>
-                {row.subtasks}
+            {#if described || row.subtasks > 0}
+              <!-- What there is to see when the task is opened. A click opens it, as the Open button and the right arrow do. -->
+              <!-- svelte-ignore a11y_click_events_have_key_events -->
+              <span
+                class="more"
+                class:open={details}
+                role="presentation"
+                title={[described ? "Has a description" : "", row.subtasks > 0 ? `${row.subtasks} open ${row.subtasks === 1 ? "subtask" : "subtasks"}` : ""].filter(Boolean).join(" · ")}
+                onclick={ontoggledetails}
+                ondblclick={(event) => event.stopPropagation()}
+              >
+                {#if described}
+                  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" role="img" aria-label="Description">
+                    <path d="M3 4.5h10M3 8h10M3 11.5h6" />
+                  </svg>
+                {/if}
+                {#if row.subtasks > 0}
+                  <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 2.5v7a2 2 0 0 0 2 2h6.5" />
+                    <path d="M4 5.5h8.5" />
+                  </svg>
+                  {row.subtasks}
+                {/if}
               </span>
             {/if}
           </p>
@@ -109,6 +142,19 @@
       </div>
 
       <div class="actions" class:pinned={expanded === "schedule"}>
+        <button
+          class="action"
+          type="button"
+          aria-label="{details ? 'Close' : 'Open'} {text}"
+          title={details ? "Close" : "Open: description, subtasks, link"}
+          aria-expanded={details}
+          aria-controls={details ? `details-${row.task.id}` : undefined}
+          onclick={ontoggledetails}
+        >
+          <svg class="chevron" class:flipped={details} width="14" height="14" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M2.5 4.5 6 8l3.5-3.5" />
+          </svg>
+        </button>
         <button class="action" type="button" aria-label="Reschedule {text}" title="Reschedule" aria-expanded={expanded === "schedule"} onclick={() => onexpand(expanded === "schedule" ? "none" : "schedule")}>
           <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <rect x="2.5" y="3.5" width="11" height="10" rx="2" />
@@ -125,8 +171,15 @@
     </div>
 
     {#if expanded === "schedule"}
-      <div class="schedule">
+      <!-- The calendar has its own use for the arrow keys. -->
+      <div class="schedule" data-keys="own">
         <DuePicker day={parseDue(row.task.due)?.day ?? null} {today} {weekStart} onpick={onreschedule} />
+      </div>
+    {/if}
+
+    {#if details}
+      <div transition:slide={{ duration: leave }}>
+        <TaskDetails task={row.task} {subtasks} oncomplete={oncompletesubtask} {onopenlink} {onopentask} />
       </div>
     {/if}
   {/if}
@@ -144,6 +197,13 @@
     background: var(--fill-hover);
   }
 
+  /* Where the keyboard is: the arrow keys move this, and Space or Enter completes the task. */
+  .task:focus {
+    outline: none;
+    background: var(--fill-hover);
+    box-shadow: inset 0 0 0 1.5px var(--row-focus);
+  }
+
   .task.editing,
   .task.editing:hover {
     margin-top: 3px;
@@ -159,83 +219,6 @@
     gap: 10px;
   }
 
-  /* The ring is 15px; the button around it is larger so it is easy to hit. */
-  .tick {
-    display: grid;
-    flex: none;
-    place-items: center;
-    width: 22px;
-    height: 22px;
-    margin: -2px -3.5px 0;
-    padding: 0;
-    border: 0;
-    border-radius: 50%;
-    background: transparent;
-    color: var(--priority);
-    cursor: default;
-  }
-
-  .tick.p1 {
-    --priority: var(--p1);
-  }
-
-  .tick.p2 {
-    --priority: var(--p2);
-  }
-
-  .tick.p3 {
-    --priority: var(--p3);
-  }
-
-  .tick.p4 {
-    --priority: var(--text-3);
-  }
-
-  .ring {
-    display: grid;
-    place-items: center;
-    width: 15px;
-    height: 15px;
-    border: 1.5px solid var(--priority);
-    border-radius: 50%;
-    background: color-mix(in srgb, var(--priority) 14%, transparent);
-    transition: background-color 120ms ease;
-  }
-
-  .p4 .ring {
-    background: transparent;
-  }
-
-  .check {
-    opacity: 0;
-    transition: opacity 120ms ease;
-  }
-
-  .tick:hover .ring,
-  .tick:focus-visible .ring {
-    background: color-mix(in srgb, var(--priority) 30%, transparent);
-  }
-
-  .tick:hover .check,
-  .tick:focus-visible .check {
-    opacity: 1;
-  }
-
-  .tick:active .ring {
-    background: var(--priority);
-  }
-
-  .tick:active .check {
-    color: #101014;
-  }
-
-  .bullet {
-    width: 5px;
-    height: 5px;
-    border-radius: 50%;
-    background: var(--text-3);
-  }
-
   .text {
     flex: 1;
     min-width: 0;
@@ -249,6 +232,11 @@
     -webkit-box-orient: vertical;
     -webkit-line-clamp: 2;
     line-clamp: 2;
+  }
+
+  /* Opened, the whole name shows. */
+  .open .content {
+    display: block;
   }
 
   .meta {
@@ -289,6 +277,21 @@
     padding: 0 6px;
     border-radius: 999px;
     background: var(--fill-hover);
+  }
+
+  .more {
+    margin: 0 -4px;
+    padding: 0 4px;
+    border-radius: 999px;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .more:hover,
+  .more.open {
+    background: var(--fill-hover);
+    color: var(--text);
   }
 
   /* Shown over the end of the row on hover or keyboard focus, so the text keeps its full width. */
@@ -338,13 +341,26 @@
     color: var(--accent);
   }
 
-  .schedule {
-    margin: 7px 0 2px 25px;
+  .chevron {
+    transition: transform 140ms ease;
   }
 
-  .tick:focus-visible,
+  .chevron.flipped {
+    transform: rotate(180deg);
+  }
+
+  .schedule {
+    margin: 7px 0 2px var(--details-indent);
+  }
+
   .action:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
+  }
+
+  @media (prefers-reduced-motion: reduce) {
+    .chevron {
+      transition: none;
+    }
   }
 </style>

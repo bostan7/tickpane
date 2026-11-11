@@ -1,7 +1,21 @@
 import { describe, expect, it } from "vitest";
 import { addDays, dayOf, daysBetween, formatDay, formatTime, parseDue } from "./dates";
 import { isCompletable, plainText, priorityLevel, storedPriority, type Project, type Section, type Task, type TaskData } from "./todoist";
-import { addedSummary, buildView, closeFailure, countLabel, dueCounts, hiddenIds, moveFailure, overdueCount, projectTree, undoSummary, viewTitle } from "./views";
+import {
+  addedSummary,
+  buildView,
+  closeFailure,
+  countLabel,
+  dueCounts,
+  hasDescription,
+  hiddenIds,
+  moveFailure,
+  overdueCount,
+  projectTree,
+  subtaskRows,
+  undoSummary,
+  viewTitle,
+} from "./views";
 
 // Monday 9 November 2026, noon, in whatever zone the tests run in.
 const NOW = new Date(2026, 10, 9, 12, 0, 0);
@@ -419,5 +433,49 @@ describe("moving several tasks at once", () => {
     const gone = [{ name: "", reason: "It is no longer in Todoist." }];
     expect(moveFailure(gone, 4)).toBe("Could not move 1 task. It is no longer in Todoist.");
     expect(moveFailure([...gone, ...gone], 4)).toBe("Could not move 2 tasks. It is no longer in Todoist.");
+  });
+});
+
+describe("an opened task's subtasks", () => {
+  const depths = (rows: { task: Task; depth: number }[]) => rows.map((each) => `${each.depth}:${each.task.content}`);
+
+  it("lists every level, each subtask right after its parent, in Todoist's order", () => {
+    const parent = task({ content: "Launch" });
+    const second = task({ content: "Book photographer", parent_id: parent.id, child_order: 2 });
+    const first = task({ content: "Draft announcement", parent_id: parent.id, child_order: 1 });
+    const deeper = task({ content: "Ask for a quote", parent_id: second.id, child_order: 1 });
+    const elsewhere = task({ content: "Someone else's" });
+    const data = dataset([deeper, second, parent, first, elsewhere]);
+    expect(depths(subtaskRows(data, parent.id, NOW))).toEqual(["0:Draft announcement", "0:Book photographer", "1:Ask for a quote"]);
+    expect(subtaskRows(data, elsewhere.id, NOW)).toEqual([]);
+  });
+
+  it("says when each is due, the way the lists do", () => {
+    const parent = task({ content: "Launch" });
+    const soon = task({ content: "Draft", parent_id: parent.id, on: addDays(TODAY, 1) });
+    const rows = subtaskRows(dataset([parent, soon]), parent.id, NOW);
+    expect(rows[0].due?.text).toBe("Tomorrow");
+    expect(rows[0].due?.overdue).toBe(false);
+  });
+
+  it("leaves out a ticked subtask and, under a one-off one, what goes with it", () => {
+    const parent = task({ content: "Launch" });
+    const ticked = task({ content: "Ticked", parent_id: parent.id, child_order: 1 });
+    const under = task({ content: "Under the ticked one", parent_id: ticked.id });
+    const kept = task({ content: "Kept", parent_id: parent.id, child_order: 2 });
+    const data = ticking(dataset([parent, ticked, under, kept]), [ticked]);
+    expect(depths(subtaskRows(data, parent.id, NOW))).toEqual(["0:Kept"]);
+  });
+
+  it("does not go round in circles over bad data", () => {
+    const a = task({ id: "loop-a", content: "A", parent_id: "loop-b" });
+    const b = task({ id: "loop-b", content: "B", parent_id: "loop-a" });
+    expect(depths(subtaskRows(dataset([a, b]), "loop-a", NOW))).toEqual(["0:B"]);
+  });
+
+  it("tells a task with something to read from one without", () => {
+    expect(hasDescription(task({ description: "Bring two photos." }))).toBe(true);
+    expect(hasDescription(task({ description: "  \n " }))).toBe(false);
+    expect(hasDescription(task())).toBe(false);
   });
 });

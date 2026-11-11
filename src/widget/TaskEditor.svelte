@@ -76,7 +76,10 @@
   }
 
   function closeOnEscape(event: KeyboardEvent) {
-    if (event.key === "Escape" && !saving) onclose();
+    if (event.key !== "Escape") return;
+    // Esc belongs to the editor, even while it is saving: it does not also end a peek.
+    event.preventDefault();
+    if (!saving) onclose();
   }
 </script>
 

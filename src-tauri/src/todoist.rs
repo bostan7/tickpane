@@ -15,6 +15,11 @@ use serde_json::{json, Map, Value};
 use uuid::Uuid;
 
 const API_BASE: &str = "https://api.todoist.com";
+/// Where a task opens in the web app: this, then the task's id. The form
+/// Todoist's own SDK falls back to (`getTaskUrl` in `@doist/todoist-sdk`).
+const WEB_TASK_BASE: &str = "https://app.todoist.com/app/task/";
+/// The scheme the Todoist desktop app registers with Windows, when installed.
+pub const APP_SCHEME: &str = "todoist";
 const RESOURCE_TYPES: [&str; 5] = ["items", "projects", "sections", "labels", "filters"];
 /// Passing this as the sync token asks for everything.
 pub const FULL_SYNC_TOKEN: &str = "*";
@@ -166,6 +171,22 @@ impl Command {
 /// The commands Todoist refused, by command id, each with the reason it gave.
 /// A command that is not in here took effect.
 pub type Refusals = HashMap<String, String>;
+
+/// Where a task opens: in the Todoist desktop app when it is installed, which
+/// Todoist's own link library reads as `todoist://task?id=…`, otherwise in
+/// the web app. The error is a message for the user.
+pub fn task_link(id: &str, app_installed: bool) -> Result<String, String> {
+    if !is_id(id) {
+        return Err("That is not a Todoist task.".to_string());
+    }
+    Ok(if app_installed { format!("{APP_SCHEME}://task?id={id}") } else { format!("{WEB_TASK_BASE}{id}") })
+}
+
+/// Todoist's ids are letters and digits, older ones digits only; nothing that
+/// could change the address an id is put into.
+fn is_id(id: &str) -> bool {
+    (1..=64).contains(&id.len()) && id.chars().all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-')
+}
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Project {
@@ -641,6 +662,19 @@ mod tests {
         let raw: RawSync = serde_json::from_value(json!({ "sync_status": { "abc": "ok" } })).unwrap();
         assert_eq!(raw.sync_token, "");
         assert_eq!(raw.sync_status.len(), 1);
+    }
+
+    #[test]
+    fn a_task_opens_in_the_app_when_it_is_installed_and_in_the_browser_otherwise() {
+        assert_eq!(task_link("6X7rM8997g3RQmvh", false).unwrap(), "https://app.todoist.com/app/task/6X7rM8997g3RQmvh");
+        assert_eq!(task_link("6X7rM8997g3RQmvh", true).unwrap(), "todoist://task?id=6X7rM8997g3RQmvh");
+        // The numeric ids of older tasks and the mock's short ones are ids too.
+        assert_eq!(task_link("2995104339", false).unwrap(), "https://app.todoist.com/app/task/2995104339");
+        assert!(task_link("t6", true).is_ok());
+        // What could turn the address into another one is no id.
+        for odd in ["", "a/b", "a?b", "a&b", "a b", "../x", "a#b", "é", "a%2Fb", &"7".repeat(65)] {
+            assert!(task_link(odd, false).is_err(), "{odd:?}");
+        }
     }
 
     #[test]

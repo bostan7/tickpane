@@ -77,7 +77,20 @@ function baseItems() {
     item("t3", "Stand-up call", "work", { priority: 2, due: due(`${day(0)}T09:30:00`, { string: "every weekday 9:30", is_recurring: true }), labels: ["phone"], child_order: 2 }),
     item("t4", "Call dentist", "home", { priority: 4, due: due(`${day(0)}T23:30:00`), labels: ["phone"], child_order: 2 }),
     item("t5", "Water the plants", "home", { due: due(day(0), { string: "every day", is_recurring: true }), child_order: 3 }),
-    item("t6", "Plan the launch checklist, with a deliberately long title that should wrap onto a second line and then be cut off cleanly", "launch", { section_id: "s-now", due: due(day(0)), child_order: 1 }),
+    item("t6", "Plan the launch checklist, with a deliberately long title that should wrap onto a second line and then be cut off cleanly", "launch", {
+      section_id: "s-now",
+      due: due(day(0)),
+      child_order: 1,
+      // Markdown as people write it, with what must never turn into a link or into HTML.
+      description: [
+        "## Before launch",
+        "Check the **press kit** and the [brief](https://example.com/brief) with _Maria_.",
+        "- Photos: https://example.com/photos/launch_2026 (shared folder).",
+        "- Keep snake_case_names and a_b_c as they are.",
+        "Not links: [run me](javascript:alert(1)), file:///C:/Windows/win.ini and <b>not bold</b>.",
+        "Unicode: https://ro.wikipedia.org/wiki/Bucureşti",
+      ].join("\n"),
+    }),
     item("t7", "Draft announcement", "launch", { section_id: "s-now", parent_id: "t6", due: due(day(1)), child_order: 1 }),
     item("t8", "Book photographer", "launch", { section_id: "s-now", parent_id: "t6", child_order: 2 }),
     item("t9", "Buy birthday present", "home", { due: due(day(1)), labels: ["errand", "gift"], child_order: 4 }),

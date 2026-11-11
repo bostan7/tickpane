@@ -13,6 +13,8 @@ export type Backdrop = "acrylic" | "blur" | "system" | "none";
  * Windows for another reason.
  */
 export type HotkeyState = "active" | "off" | "taken" | "invalid" | "failed";
+/** What a hotkey does: opens quick add, or brings the widget in front of the windows. Mirrors `Action` in src-tauri/src/hotkey.rs. */
+export type HotkeyAction = "quickAdd" | "peek";
 
 /** Mirrors `HotkeyStatus` in src-tauri/src/hotkey.rs. */
 export interface HotkeyStatus {
@@ -50,6 +52,10 @@ export interface UiState {
   firstWeekday: number;
   /** The hotkey that opens quick add from anywhere, and whether it works. */
   hotkey: HotkeyStatus;
+  /** The hotkey that brings the widget in front of the windows, and whether it works. */
+  peekHotkey: HotkeyStatus;
+  /** The widget is in front of the windows for a look, with the keyboard, until Esc or a click elsewhere. */
+  peeking: boolean;
   /** How dense the widget's glass is, in percent: 100 is a solid colour. */
   opacity: number;
   /** The size of what the widget shows, in percent of the normal size. */
@@ -180,16 +186,28 @@ export const setGroupCollapsed = (group: string, collapsed: boolean) =>
   invoke<void>("set_group_collapsed", { group, collapsed });
 
 /**
- * Changes the hotkey that opens quick add, written like "Ctrl+Alt+T"; an empty
- * text switches it off. Rejects with a message for the user if the combination
- * cannot be used or another program holds it, and then the hotkey in use stays.
+ * Changes the hotkey for quick add or for peeking, written like "Ctrl+Alt+T";
+ * an empty text switches it off. Rejects with a message for the user if the
+ * combination cannot be used, another program holds it or the other hotkey
+ * has it, and then the hotkey in use stays.
  */
-export const setHotkey = (combination: string) => invoke<void>("set_hotkey", { combination });
+export const setHotkey = (action: HotkeyAction, combination: string) => invoke<void>("set_hotkey", { action, combination });
 /**
  * A warning to show with a combination that works but may get in the way,
  * such as one that types a character on one of the user's keyboards.
  */
-export const hotkeyCaution = (combination: string) => invoke<string | null>("hotkey_caution", { combination });
+export const hotkeyCaution = (action: HotkeyAction, combination: string) =>
+  invoke<string | null>("hotkey_caution", { action, combination });
+
+/** Ends a peek: the widget goes back above the desktop, the keyboard to the window that had it. */
+export const endPeek = () => invoke<void>("end_peek");
+/**
+ * Opens a task in the task source's desktop app if it is installed, otherwise
+ * in the browser. Rejects with a message for the user.
+ */
+export const openTask = (id: string) => invoke<void>("open_task", { id });
+/** Opens a web address (http or https only) in the default browser. Rejects with a message for the user. */
+export const openLink = (url: string) => invoke<void>("open_link", { url });
 
 // The settings. Each applies at once. `keep` is false while a slider is still
 // moving: the change shows, and is written to disk where the slider stops.

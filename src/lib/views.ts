@@ -1,5 +1,6 @@
 // Turns the synced tasks into what a view shows: groups of rows, already
-// filtered, ordered and worded. Pure functions, so the rules can be tested.
+// filtered, ordered and worded, and the subtasks an opened task shows. Pure
+// functions, so the rules can be tested.
 
 import { addDays, dayOf, formatDay, formatDayHeading, formatTime, parseDue, type Day, type DueMoment } from "./dates";
 import { colorOf, plainText, priorityLevel, type Project, type Task, type TaskData } from "./todoist";
@@ -148,6 +149,47 @@ function row(context: Context, task: Task, style: "full" | "time" | "none", show
     project: showProject && task.project_id ? (context.projects.get(task.project_id) ?? null) : null,
     subtasks: context.subtasks.get(task.id) ?? 0,
   };
+}
+
+/** A subtask as an opened task lists it. */
+export interface SubtaskRow {
+  task: Task;
+  /** 0 directly under the opened task, 1 under one of those, and so on. */
+  depth: number;
+  due: DueChip | null;
+}
+
+/**
+ * The open subtasks under a task, at any depth, each right after its parent
+ * and in Todoist's order. Those being completed are left out, and, under a
+ * one-off one, the subtasks Todoist completes along with it.
+ */
+export function subtaskRows(data: TaskData, parentId: string, now: Date): SubtaskRow[] {
+  const context = createContext(data, now);
+  const children = new Map<string, Task[]>();
+  for (const task of context.visible) {
+    if (task.parent_id) children.set(task.parent_id, [...(children.get(task.parent_id) ?? []), task]);
+  }
+  const rows: SubtaskRow[] = [];
+  // The depth limit and the record of what was listed only guard against a loop in bad data.
+  const listed = new Set<string>([parentId]);
+  const walk = (id: string, depth: number) => {
+    if (depth > 20) return;
+    const under = [...(children.get(id) ?? [])].sort((a, b) => a.child_order - b.child_order || (a.id < b.id ? -1 : 1));
+    for (const task of under) {
+      if (listed.has(task.id)) continue;
+      listed.add(task.id);
+      rows.push({ task, depth, due: dueChip(context, task, "full") });
+      walk(task.id, depth + 1);
+    }
+  };
+  walk(parentId, 0);
+  return rows;
+}
+
+/** Whether a task has a description worth opening it for. */
+export function hasDescription(task: Pick<Task, "description">): boolean {
+  return (task.description ?? "").trim() !== "";
 }
 
 function group(id: string, title: string | null, rows: Row[], collapsed: ReadonlySet<string>, options: Partial<Pick<Group, "tone" | "color" | "depth" | "collapsible">> = {}): Group {

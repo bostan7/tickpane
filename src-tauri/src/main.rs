@@ -11,6 +11,7 @@ mod desktop_pin;
 mod effects;
 mod geometry;
 mod hotkey;
+mod links;
 mod quick_add;
 mod registry;
 mod settings;
@@ -132,18 +133,43 @@ fn quick_add_resize(height: f64) {
     quick_add::set_height(height);
 }
 
-/// Changes the hotkey that opens quick add; an empty text switches it off. The
-/// error is a message for the user, and then the hotkey in use stays as it is.
+/// Changes the hotkey for quick add or for peeking; an empty text switches it
+/// off. The error is a message for the user, and then the hotkey in use stays.
 #[tauri::command]
-fn set_hotkey(app: AppHandle, combination: String) -> Result<(), String> {
-    app::set_hotkey(&app, &combination)
+fn set_hotkey(app: AppHandle, action: hotkey::Action, combination: String) -> Result<(), String> {
+    app::set_hotkey(&app, action, &combination)
 }
 
 /// A warning to show with a combination that works but may get in the way,
 /// such as one that types a character on one of the user's keyboards.
 #[tauri::command]
-fn hotkey_caution(combination: String) -> Option<String> {
-    hotkey::caution(&combination)
+fn hotkey_caution(action: hotkey::Action, combination: String) -> Option<String> {
+    hotkey::caution(action, &combination)
+}
+
+/// Esc in the widget during a peek: it goes back above the desktop, and the
+/// keyboard to the window that had it.
+#[tauri::command]
+fn end_peek() {
+    app::end_peek();
+}
+
+/// Opens a task in the Todoist desktop app if it is installed, otherwise in
+/// the browser. Only a task the widget holds: its id goes into an address.
+#[tauri::command]
+async fn open_task(app: AppHandle, id: String) -> Result<(), String> {
+    if !app.state::<SyncEngine>().has_task(&id) {
+        return Err("That task is no longer in Todoist.".to_string());
+    }
+    links::open_preferring_app(todoist::APP_SCHEME, move |app_installed| todoist::task_link(&id, app_installed)).await
+}
+
+/// Opens a web address from a task's description in the default browser.
+/// Anything but http and https is refused.
+#[tauri::command]
+async fn open_link(url: String) -> Result<(), String> {
+    let link = links::checked(&url, None)?;
+    links::open(link).await
 }
 
 #[tauri::command]
@@ -255,6 +281,9 @@ fn main() {
             quick_add_resize,
             set_hotkey,
             hotkey_caution,
+            end_peek,
+            open_task,
+            open_link,
             set_view,
             set_group_collapsed,
             set_opacity,

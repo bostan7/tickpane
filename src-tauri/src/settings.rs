@@ -72,6 +72,9 @@ pub struct Settings {
     /// The key combination that opens quick add from anywhere, written like
     /// "Ctrl+Alt+T" (see `hotkey::parse`). Empty for no hotkey.
     pub hotkey: String,
+    /// The key combination that brings the widget in front of the windows
+    /// until Esc or a click elsewhere, written the same way. Empty for none.
+    pub peek_hotkey: String,
     /// How dense the widget's glass is, in percent: 100 is a solid colour, and
     /// less lets more of the desktop show through.
     #[serde(deserialize_with = "opacity_or_default")]
@@ -93,6 +96,7 @@ impl Default for Settings {
             view: View::default(),
             collapsed_groups: Vec::new(),
             hotkey: hotkey::DEFAULT.to_string(),
+            peek_hotkey: hotkey::PEEK_DEFAULT.to_string(),
             opacity: DEFAULT_OPACITY,
             text_size: DEFAULT_TEXT_SIZE,
             compact: false,
@@ -294,6 +298,22 @@ mod tests {
         let off: Settings = serde_json::from_str(r#"{"hotkey":""}"#).unwrap();
         assert_eq!(off.hotkey, "");
         assert!(serde_json::to_string(&Settings::default()).unwrap().contains(r#""hotkey":"Ctrl+Alt+T""#));
+    }
+
+    #[test]
+    fn a_file_from_before_peeking_gets_the_peek_hotkey_and_keeps_its_own() {
+        // What milestone 5 wrote: a quick add hotkey the user changed, no peek hotkey.
+        let old: Settings = serde_json::from_str(r#"{"locked":true,"hotkey":"Ctrl+Alt+Y","compact":true}"#).unwrap();
+        assert_eq!(old.peek_hotkey, hotkey::PEEK_DEFAULT);
+        assert_eq!(old.hotkey, "Ctrl+Alt+Y");
+        assert!(old.compact);
+
+        let changed: Settings = serde_json::from_str(r#"{"peekHotkey":"Win+Shift+L"}"#).unwrap();
+        assert_eq!(changed.peek_hotkey, "Win+Shift+L");
+        let off: Settings = serde_json::from_str(r#"{"peekHotkey":""}"#).unwrap();
+        assert_eq!(off.peek_hotkey, "");
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(written.contains(r#""peekHotkey":"Ctrl+Alt+W""#), "{written}");
     }
 
     #[test]

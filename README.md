@@ -8,12 +8,15 @@ shows the tasks you keep in Todoist.
 
 ## Status
 
-Milestone 5. The widget is pinned to the desktop, shows your open Todoist tasks
+Milestone 6. The widget is pinned to the desktop, shows your open Todoist tasks
 in five views, and lets you tick tasks off, add them and edit them. A hotkey,
-Ctrl+Alt+T, opens a small box for adding a task from anywhere in Windows. A
-settings screen changes the hotkey, the look and size of the widget and whether
-it starts with Windows, and disconnects the account. An installer comes in a
-later milestone; until then Tickpane is run from the built executable.
+Ctrl+Alt+T, opens a small box for adding a task from anywhere in Windows, and a
+second one, Ctrl+Alt+W, brings the widget in front of your windows for a look,
+with the keyboard on your list. A task opens in place to show its description,
+its subtasks, which you can tick off there, and a link to it in Todoist. A
+settings screen changes both hotkeys, the look and size of the widget and
+whether it starts with Windows, and disconnects the account. An installer comes
+in a later milestone; until then Tickpane is run from the built executable.
 
 ## Connecting your account
 
@@ -49,7 +52,8 @@ Click the title at the top of the widget to switch. The last view is remembered.
 - **A project**: one project, split by its sections.
 - **A filter**: any saved filter, or a Todoist filter query you type (for example `p1 & today`).
 
-Project views list top-level tasks and show how many open subtasks each has.
+Project views list top-level tasks and show how many open subtasks each has;
+open a task to see them (see "Opening a task" below).
 
 When Todoist cannot be reached the widget keeps showing the last tasks it
 received, with "offline · last updated HH:MM" at the bottom.
@@ -92,6 +96,28 @@ answer.
 
 The buttons that appear when you point at a task can also be reached with Tab.
 
+### Opening a task
+
+A task opens in place, under its row: point at it and press the arrow (the
+first of the buttons that appear), or click the small marks under its name
+that say it has a description (three lines) or subtasks (a hook and a count).
+The same arrow, or another click on the marks, closes it. Double-click still
+edits the task, as before. One task is open at a time.
+
+- **The description**, as you wrote it in Todoist. It is shown as text: the
+  common Markdown marks (bold, italics, headings, list marks) are taken off,
+  and web addresses and Markdown links that lead to one (`http` or `https`)
+  can be clicked and open in your default browser. Pointing at a link shows
+  where it goes. Nothing else becomes a link, and nothing in a description
+  can change how the widget looks or behaves. A long description shows its
+  first lines until you press **Show all**.
+- **Repeats …**: the rule of a repeating task, such as "every weekday 9:30".
+- **The subtasks**, at every level, in Todoist's order, each with its date.
+  Tick one off with its circle: it goes the way any task goes, with the same
+  **Undo** bar. To add or change subtasks, open the task in Todoist.
+- **Open in Todoist** opens the task in the Todoist desktop app if it is
+  installed, and otherwise in your browser at `app.todoist.com`.
+
 ## Adding a task from anywhere
 
 Press **Ctrl+Alt+T** in any program. A small box opens above your windows, on
@@ -112,19 +138,51 @@ task shows in the widget straight away.
   so at the bottom of the widget and in the tray menu. It takes the hotkey
   over as soon as the other program lets go of it.
 
-### Changing the hotkey
+## Peeking at your list
 
-Open **Settings…** from the tray menu. Under "Quick add hotkey":
+Press **Ctrl+Alt+W** in any program. The widget comes in front of your windows,
+with the keyboard on your list, so you can look without pressing Win+D. A
+folded (compact) widget opens out for as long as it is in front, and a widget
+you hid from the tray shows for as long too. Tickpane asks Todoist for what
+changed at the same time.
+
+While it is in front, the keyboard works the list:
+
+- **Up** and **Down** move between the tasks, and through the subtasks of an
+  opened task; **Home** and **End** go to the first and the last.
+- **Space** or **Enter** completes the task the keyboard is on. The **Undo**
+  bar shows as usual, and **Ctrl+Z** brings the task back while it does.
+- **Right** opens the task, **Left** closes it, or goes back up to the task a
+  subtask belongs to.
+- **Tab** reaches the buttons of the tasks, and everything else in the widget,
+  as always.
+
+It goes back behind your windows, and the keyboard back to the window you were
+in, when you press **Esc** (an open editor, add box, menu or question closes
+first), click anywhere else, or press **Ctrl+Alt+W** again. It also goes back
+when you press Win+D (it then stays on the desktop, where Win+D shows it),
+lock the screen, open quick add (which then opens over the window you were in),
+open the settings, or when Explorer restarts. It never stays in front of your
+work: the moment anything else has the keyboard, it goes back.
+
+**Show in front** in the tray menu does the same as the hotkey.
+
+### Changing the hotkeys
+
+Open **Settings…** from the tray menu. Under "Hotkeys" there is a field for
+each: **Quick add** and **Peek**.
 
 - Click the field and **press the keys you want**, for example Ctrl+Alt+Y. The
   field shows the combination; **Enter** or **Set** puts it to use, and Esc or
   **Cancel** leaves the hotkey as it was. You can also **type** it, as
   `Ctrl+Alt+Y` or `ctrl + alt + y`.
-- **Off** leaves Tickpane without a hotkey. **Default** goes back to Ctrl+Alt+T.
+- **Off** leaves Tickpane without that hotkey; the tray menu items still work.
+  **Default** goes back to Ctrl+Alt+T for quick add and Ctrl+Alt+W for peeking.
 
 The new hotkey works at once, and the old one is free for other programs
 again. If a combination cannot be used, the screen says why, for example
-"Ctrl+Alt+Y is in use by another program", and the hotkey you had keeps working.
+"Ctrl+Alt+Y is in use by another program" or "Ctrl+Alt+T is the quick add
+hotkey already", and the hotkey you had keeps working.
 
 A combination is one key together with Ctrl, Alt, Shift or Win, of which at
 least one must be Ctrl, Alt or Win. The key is a letter, a digit, F1 to F24, or
@@ -138,8 +196,12 @@ your way:
   character on one of your keyboards, the hotkey takes that character away, and
   the screen says which: "On your Romanian keyboard, AltGr+E types “€”".
 - A key with only Ctrl or only Alt, such as Ctrl+C, is a shortcut in most
-  programs. As Tickpane's hotkey it opens quick add everywhere, and those
+  programs. As one of Tickpane's hotkeys it works everywhere, and those
   programs no longer get it.
+
+Ctrl+Alt+W was chosen for peeking because AltGr+W types nothing on the
+Romanian (Standard) and the UK English keyboards, where AltGr+L types "ł" and
+AltGr+D "đ".
 
 ## Settings
 
@@ -154,7 +216,7 @@ The sliders change the widget on your desktop while you move them. If windows
 cover the widget, press Win+D to see the desktop, then click "Tickpane
 settings" in the taskbar.
 
-- **Quick add hotkey**: see "Changing the hotkey" above.
+- **Hotkeys**: see "Changing the hotkeys" above.
 - **Glass opacity**: how dense the widget's glass is, from 20% (most of the
   desktop shows through) to 100% (a solid colour). 60% is how it starts.
   Windows itself draws the glass as a solid colour while energy saver is on,
@@ -213,10 +275,12 @@ npm run tauri build -- --no-bundle
 
 The result is `src-tauri/target/release/tickpane.exe`.
 
-Tests: `npm test` (view, date and edit rules, the hotkey field and the
-appearance settings), `npm run check` (types) and `cargo test` in `src-tauri`
-(parsing, commands, snapshot, settings and the unreadable-file handling, the
-hotkey, the startup entry, window placement and the tray tooltip).
+Tests: `npm test` (view, date and edit rules, the subtasks of an opened task,
+how a description is shown, what the keys do in the list, the hotkey fields and
+the appearance settings), `npm run check` (types) and `cargo test` in
+`src-tauri` (parsing, commands, snapshot, settings and the unreadable-file
+handling, both hotkeys, which addresses may be opened and how, the startup
+entry, window placement and the tray menu and tooltip).
 
 The `tools` folder holds what is needed to try the widget without a Todoist
 account: `mock-todoist.mjs` is a stand-in for the Todoist API that a debug build
@@ -224,8 +288,9 @@ can be pointed at (see `TICKPANE_API_BASE` below), `widget-tests.ps1` drives the
 widget through UI Automation and can play a Windows shutdown, `cdp.mjs` drives
 the pages (widget, quick-add box, settings window) through the DevTools port,
 `hotkey-tests.ps1` presses the hotkey with real key input and reports what the
-quick-add box does, and `verify-pinning.ps1` shows where the widget is in the
-window stack. Each file explains its use at the top.
+quick-add box does, `peek-tests.ps1` tries each way into and out of a peek and
+says where the widget ends up, and `verify-pinning.ps1` shows where the widget
+is in the window stack. Each file explains its use at the top.
 
 ## How the desktop pinning works
 
@@ -237,6 +302,12 @@ so it stays visible.
 
 If no Explorer desktop is found, the widget falls back to a plain
 always-on-bottom window and the tray menu says so.
+
+A peek is the one time the widget leaves that place: it comes to the top of
+your ordinary windows (not above windows that are kept on top, such as the
+taskbar) and takes the keyboard. It holds the place only for as long as it
+has the keyboard. Whatever takes the keyboard from it, or locks the screen, or
+restarts Explorer, sends it straight back above the desktop.
 
 The settings window and the quick-add box are separate windows. Opening,
 moving or closing them does not change where the widget is in the stack.

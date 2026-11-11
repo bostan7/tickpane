@@ -1,10 +1,11 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  import { onMount, tick } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     addTask,
     completeTask,
     dismissSettingsProblem,
+    endPeek,
     getData,
     getUiState,
     onFilterResult,
@@ -12,7 +13,9 @@
     onSyncStatus,
     onTaskData,
     onUiState,
+    openLink,
     openSettings,
+    openTask,
     refresh,
     setCompact,
     setDueCounts,
@@ -29,7 +32,9 @@
   } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
-  import { EMPTY_DATA, type Task, type TaskData } from "../lib/todoist";
+  import { hotkeyWarning } from "../lib/hotkeys";
+  import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
+  import { EMPTY_DATA, isCompletable, type Task, type TaskData } from "../lib/todoist";
   import {
     addedSummary,
     buildView,
@@ -39,6 +44,7 @@
     moveFailure,
     OVERDUE_GROUP,
     overdueCount,
+    subtaskRows,
     undoSummary,
     viewTitle,
     type View,
@@ -60,17 +66,34 @@
   let adding = $state(false);
   /** The one row that has something open under it: the reschedule buttons or the editor. */
   let open = $state<{ id: string; what: "schedule" | "edit" } | null>(null);
+  /** The task that is opened, showing its description, subtasks and link. One at a time. */
+  let detailsFor = $state<string | null>(null);
+  /** The list, for finding the rows the arrow keys move between. */
+  let list = $state<HTMLElement>();
+  /** The task the keyboard was last on, to come back to at the next peek. */
+  let keyboardTask: string | null = null;
   /** Something that went wrong with a change, said once and then cleared. */
   let notice = $state<string | null>(null);
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   const NOTICE_MS = 10_000;
 
+  /** What the footer says during a peek; the whole of it is in its tooltip. */
+  const PEEK_HINT = "↑↓ Space → · Esc puts it back";
+  const PEEK_KEYS =
+    "Up and Down move between the tasks, Space or Enter completes one, Right opens it and Left closes it, Ctrl+Z undoes. " +
+    "Esc, a click elsewhere or the peek hotkey puts the widget back behind your windows.";
+
   const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
 
   // Until the backend answers, behave as locked so nothing can be dragged by accident.
   const locked = $derived(ui?.locked ?? true);
-  /** Folded down to the title and a task count. The backend sizes the window to match. */
-  const compact = $derived(ui?.compact ?? false);
+  /** In front of the windows for a look, with the keyboard, until Esc or a click elsewhere. */
+  const peeking = $derived(ui?.peeking ?? false);
+  /**
+   * Folded down to the title and a task count. The backend sizes the window to
+   * match; a peek opens it out for as long as it lasts, since it is for the list.
+   */
+  const compact = $derived((ui?.compact ?? false) && !peeking);
   const view = $derived<View>(ui?.view ?? { kind: "today" });
   const connected = $derived(status?.auth === "ok");
   const collapsed = $derived(new Set(ui?.collapsedGroups ?? []));
@@ -111,6 +134,7 @@
   });
 
   const statusLine = $derived.by((): { tone: "ok" | "warn" | "idle"; text: string } => {
+    if (peeking) return { tone: "ok", text: PEEK_HINT };
     if (!locked) return { tone: "ok", text: "Drag the header to move, an edge to resize" };
     if (!status) return { tone: "idle", text: "Starting…" };
     if (status.auth !== "ok") return { tone: "idle", text: "Not connected" };
@@ -120,13 +144,8 @@
     return time ? { tone: "ok", text: `Synced ${time}` } : { tone: "idle", text: "Syncing…" };
   });
 
-  /** Set while the hotkey that opens quick add does not work, so that it never fails unnoticed. */
-  const hotkeyProblem = $derived.by(() => {
-    const hotkey = ui?.hotkey;
-    if (!hotkey?.problem) return null;
-    const label = hotkey.state === "invalid" ? "Hotkey not understood" : `${hotkey.combination} unavailable`;
-    return { label, detail: `${hotkey.problem} You can still add a task from the tray menu.` };
-  });
+  /** Set while a hotkey does not work, so that it never fails unnoticed. */
+  const hotkeyProblem = $derived(ui ? hotkeyWarning(ui.hotkey, ui.peekHotkey) : null);
 
   /** What the folded widget says next to its title: how many tasks the view holds, or why it holds none. */
   const summary = $derived.by((): { text: string; overdue: number; warn: boolean } => {
@@ -211,15 +230,156 @@
 
   function chooseView(next: View) {
     open = null;
+    detailsFor = null;
     void setView(next);
   }
 
   // The backend hides the task at once and tells Todoist a few seconds later,
-  // which is what makes Undo possible.
-  function complete(task: Task) {
+  // which is what makes Undo possible. `row` is the row the keyboard left it
+  // from, which takes part in the list again if the task stays.
+  function complete(task: Task, row?: HTMLElement) {
     if (open?.id === task.id) open = null;
-    completeTask(task.id).catch((reason) => say(messageOf(reason)));
+    completeTask(task.id).catch((reason) => {
+      if (row) delete row.dataset.leaving;
+      say(messageOf(reason));
+    });
   }
+
+  function toggleDetails(task: Task) {
+    detailsFor = detailsFor === task.id ? null : task.id;
+  }
+
+  function openInSource(task: Task) {
+    openTask(task.id).catch((reason) => say(messageOf(reason)));
+  }
+
+  function openAddress(url: string) {
+    openLink(url).catch((reason) => say(messageOf(reason)));
+  }
+
+  // The keyboard in the list. The rules are in src/lib/keys.ts; this finds the rows.
+
+  /** The rows the arrow keys move between, in the order they show: the tasks, and the subtasks of an opened one. */
+  function rows(): HTMLElement[] {
+    if (!list) return [];
+    return [...list.querySelectorAll<HTMLElement>("[data-row]:not([data-leaving]):not([data-leaving] [data-row])")];
+  }
+
+  function placeOf(target: EventTarget | null): KeyPlace {
+    if (!(target instanceof Element) || target === document.body) return "elsewhere";
+    if (target.closest("input, textarea, select, [contenteditable], form, [role='menu'], [role='listbox'], [data-keys='own']")) return "own";
+    if (target.matches("[data-row]")) return "row";
+    return target.closest("[data-row]") ? "control" : "elsewhere";
+  }
+
+  function focusRow(row: HTMLElement | undefined) {
+    if (!row) return;
+    row.focus({ preventScroll: true });
+    row.scrollIntoView({ block: "nearest" });
+  }
+
+  function taskOf(row: HTMLElement | undefined): Task | undefined {
+    const id = row?.dataset.taskId;
+    return id ? data.tasks.find((each) => each.id === id) : undefined;
+  }
+
+  function onKey(event: KeyboardEvent) {
+    if (event.key === "Escape") {
+      escape(event);
+      return;
+    }
+    if (body !== "list") return;
+    const action = listKey(event, placeOf(event.target), peeking);
+    if (action.kind === "none") return;
+    if (action.kind === "undo") {
+      if (!undoText) return;
+      event.preventDefault();
+      void undoComplete();
+      return;
+    }
+    // Arrows and Space would otherwise scroll the list as well.
+    event.preventDefault();
+    const all = rows();
+    const current = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-row]") : null;
+    const at = current ? all.indexOf(current) : -1;
+    if (action.kind === "move") {
+      focusRow(all[nextRow(at, all.length, action.to)]);
+    } else if (action.kind === "complete") {
+      completeRow(all, at);
+    } else {
+      openOrClose(all[at], action.kind);
+    }
+  }
+
+  /** Completes the task of a row and moves the keyboard on to the row after what leaves with it. */
+  function completeRow(all: HTMLElement[], at: number) {
+    const row = all[at];
+    const task = taskOf(row);
+    if (!row || !task || !isCompletable(task)) return;
+    const next = all[afterCompleting(all.map((each) => Number(each.dataset.depth ?? 0)), at)];
+    row.dataset.leaving = "";
+    complete(task, row);
+    focusRow(next);
+  }
+
+  function openOrClose(row: HTMLElement | undefined, what: "open" | "close") {
+    const task = taskOf(row);
+    if (!row || !task) return;
+    if (row.dataset.depth === "0") {
+      // A task in the list opens and closes in place, and the keyboard stays on it.
+      if (what === "open") detailsFor = task.id;
+      else if (detailsFor === task.id) detailsFor = null;
+    } else if (what === "close") {
+      // On a subtask, left goes back up to the task it is shown under.
+      focusRow(row.parentElement?.closest<HTMLElement>("[data-row]") ?? undefined);
+    }
+  }
+
+  /** The task the keyboard is on, so that the next peek comes back to it. */
+  function rememberRow(event: FocusEvent) {
+    const row = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-row]") : null;
+    if (row?.dataset.taskId) keyboardTask = row.dataset.taskId;
+  }
+
+  /**
+   * Esc closes what is open first: the calendar here, the editor, the add
+   * box, the view menu and the question before moving overdue tasks in their
+   * own components, which say they have dealt with the key. Once they have
+   * all had it, a peek ends with an Esc nothing else wanted.
+   */
+  function escape(event: KeyboardEvent) {
+    if (open?.what === "schedule") {
+      event.preventDefault();
+      open = null;
+      return;
+    }
+    if (!peeking) return;
+    setTimeout(() => {
+      if (!event.defaultPrevented && ui?.peeking) void endPeek();
+    }, 0);
+  }
+
+  // A peek gives the widget the keyboard, and the list takes it: the task the
+  // keyboard was last on, or the first. When the peek ends the list lets go,
+  // so that a key meant for another window cannot complete a task in a
+  // widget that is behind the windows again. A text field keeps it, and what
+  // is typed in it.
+  let wasPeeking = false;
+  $effect(() => {
+    const now = peeking;
+    if (now === wasPeeking) return;
+    wasPeeking = now;
+    const active = document.activeElement;
+    const typing = active instanceof HTMLElement && active.matches("input, textarea");
+    if (now && !typing) {
+      void tick().then(() => {
+        const all = rows();
+        focusRow(all.find((row) => row.dataset.taskId === keyboardTask) ?? all[0]);
+      });
+    } else if (!now && !typing && active instanceof HTMLElement && active.closest("[data-row]")) {
+      active.blur();
+    }
+  });
 
   function reschedule(task: Task, day: Day | null) {
     open = null;
@@ -254,6 +414,8 @@
     adding = false;
     open = null;
     void setCompact(true);
+    // Folding it is done looking: a peek ends, and the widget goes back folded.
+    if (peeking) void endPeek();
   }
 
   /** A click anywhere on the folded widget opens it. While it is unlocked the bar is for dragging, and the button does it. */
@@ -264,11 +426,6 @@
 
   function expand(task: Task, what: "none" | "schedule" | "edit") {
     open = what === "none" ? null : { id: task.id, what };
-  }
-
-  // The editor handles Esc itself, since it may be in the middle of saving.
-  function closeOnEscape(event: KeyboardEvent) {
-    if (event.key === "Escape" && open?.what === "schedule") open = null;
   }
 
   function beginDrag(event: MouseEvent) {
@@ -291,7 +448,7 @@
   }
 </script>
 
-<svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={closeOnEscape} />
+<svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={onKey} />
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <main
@@ -374,7 +531,7 @@
     <AddBox onadd={add} onclose={() => (adding = false)} />
   {/if}
 
-  <section class="body" aria-live="polite">
+  <section class="body" aria-live="polite" bind:this={list} onfocusin={rememberRow}>
     {#if body === "connect"}
       <ConnectPanel invalid={status?.auth === "invalid"} />
     {:else if body === "list"}
@@ -415,10 +572,16 @@
                   weekStart={ui?.firstWeekday ?? 1}
                   projects={data.projects}
                   expanded={open?.id === row.task.id ? open.what : "none"}
+                  details={detailsFor === row.task.id}
+                  subtasks={detailsFor === row.task.id ? subtaskRows(data, row.task.id, now) : []}
                   oncomplete={() => complete(row.task)}
                   onexpand={(what) => expand(row.task, what)}
                   onreschedule={(day) => reschedule(row.task, day)}
                   onsave={updateTask}
+                  ontoggledetails={() => toggleDetails(row.task)}
+                  oncompletesubtask={(task) => complete(task)}
+                  onopenlink={openAddress}
+                  onopentask={() => openInSource(row.task)}
                 />
               {/each}
             </ul>
@@ -482,9 +645,10 @@
 
   <footer class="footer">
     <span class="status-dot {statusLine.tone}"></span>
-    <span class="status" title={status?.error ?? undefined}>{statusLine.text}</span>
+    <span class="status" title={peeking ? PEEK_KEYS : (status?.error ?? undefined)}>{statusLine.text}</span>
     {#if hotkeyProblem}<span class="hotkey-problem" title={hotkeyProblem.detail}>{hotkeyProblem.label}</span>{/if}
-    {#if ui}<span class="version">v{ui.version}</span>{/if}
+    <!-- During a peek the keys need the room. -->
+    {#if ui && !peeking}<span class="version">v{ui.version}</span>{/if}
     <button class="footer-button" type="button" title="Settings" aria-label="Settings" onclick={() => void openSettings()}>
       <svg width="13" height="13" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
         <circle cx="8" cy="8" r="2.1" />

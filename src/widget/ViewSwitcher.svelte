@@ -40,7 +40,10 @@
   }
 
   function closeOnEscape(event: KeyboardEvent) {
-    if (event.key === "Escape") open = false;
+    if (event.key !== "Escape" || !open) return;
+    // Said to be dealt with, so that the same Esc does not also end a peek.
+    event.preventDefault();
+    open = false;
   }
 </script>
 

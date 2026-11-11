@@ -1,15 +1,16 @@
 <script lang="ts">
-  // The field for choosing the hotkey that opens quick add. A combination can
-  // be pressed in it or typed into it; either way it only fills the field, and
+  // The field for choosing one of the hotkeys: the one that opens quick add,
+  // or the one that brings the widget to the front. A combination can be
+  // pressed in it or typed into it; either way it only fills the field, and
   // Enter or "Set" puts it to use. Nothing is taken over by accident that way,
   // such as Ctrl+V by someone who meant to paste.
-  import { hotkeyCaution, setHotkey, type HotkeyStatus } from "../lib/backend";
-  import { readKeyPress } from "../lib/hotkeys";
+  import { hotkeyCaution, setHotkey, type HotkeyAction, type HotkeyStatus } from "../lib/backend";
+  import { HOTKEY_WORDS, readKeyPress } from "../lib/hotkeys";
 
-  let { hotkey }: { hotkey: HotkeyStatus } = $props();
+  let { action, label, hotkey }: { action: HotkeyAction; label: string; hotkey: HotkeyStatus } = $props();
 
-  /** Kept in step with `DEFAULT` in src-tauri/src/hotkey.rs. */
-  const DEFAULT = "Ctrl+Alt+T";
+  const words = $derived(HOTKEY_WORDS[action]);
+  const DEFAULT = $derived(words.default);
 
   /** What the field holds while it differs from the hotkey in use. */
   let draft = $state<string | null>(null);
@@ -34,7 +35,7 @@
     if (combination === "") {
       caution = null;
     } else {
-      hotkeyCaution(combination).then(
+      hotkeyCaution(action, combination).then(
         (text) => !stale && (caution = text),
         () => !stale && (caution = null),
       );
@@ -50,7 +51,7 @@
     error = null;
     unusable = false;
     try {
-      await setHotkey(text.trim());
+      await setHotkey(action, text.trim());
       // The state that comes back holds the combination, written the tidy way.
       draft = null;
     } catch (reason) {
@@ -106,7 +107,7 @@
     <input
       type="text"
       value={shown}
-      aria-label="Hotkey"
+      aria-label={label}
       placeholder="No hotkey"
       title="Press the keys you want, or type them, such as Ctrl+Alt+Y"
       autocomplete="off"
@@ -138,11 +139,11 @@
   {:else if dirty}
     <p class="say" role="status">Press Enter to use {wanted === "" ? "no hotkey" : wanted}, Esc to leave it as it was.</p>
   {:else if hotkey.problem}
-    <p class="say warn" role="status">{hotkey.problem} “Add a task…” in the tray menu still opens quick add.</p>
+    <p class="say warn" role="status">{hotkey.problem} {words.without}</p>
   {:else if hotkey.state === "off"}
-    <p class="say" role="status">No hotkey. “Add a task…” in the tray menu still opens quick add.</p>
+    <p class="say" role="status">No hotkey. {words.without}</p>
   {:else}
-    <p class="say" role="status">{hotkey.combination} opens quick add from anywhere. To change it, click the field and press the new keys.</p>
+    <p class="say" role="status">{hotkey.combination} {words.does}. To change it, click the field and press the new keys.</p>
     {#if caution}<p class="say warn">{caution}</p>{/if}
   {/if}
 </div>

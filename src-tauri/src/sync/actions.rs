@@ -215,6 +215,11 @@ impl SyncEngine {
         Ok(())
     }
 
+    /// Whether the widget holds this task: in the snapshot, or in the filter result on show.
+    pub fn has_task(&self, id: &str) -> bool {
+        find_task(&self.lock(), id).is_some()
+    }
+
     /// Brings back every ticked task that Todoist has not been told about yet.
     pub fn undo_complete(&self, app: &AppHandle) {
         let data = {

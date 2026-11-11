@@ -55,6 +55,20 @@
   /* Matches the corner radius Windows 11 gives rounded windows. */
   --radius-window: 8px;
   --radius-control: 6px;
+
+  /* An opened task: the panel under it with the description, the subtasks
+     and the link to the task source, and the links in the description. */
+  --details-surface: rgba(0, 0, 0, 0.16);
+  --details-edge: rgba(255, 255, 255, 0.07);
+  --link: #9cc8ff;
+  --link-hover: #c4ddff;
+  /* How far the panel and the subtasks in it are set in, and the step per level. */
+  --details-indent: 25px;
+  --subtask-step: 14px;
+  /* The row the keyboard is on, in the list. */
+  --row-focus: color-mix(in srgb, var(--accent) 75%, transparent);
+  /* The check mark on a tick that is being pressed. */
+  --on-tick: #101014;
 }
 
 *,

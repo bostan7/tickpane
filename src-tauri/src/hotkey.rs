@@ -1,11 +1,12 @@
-//! The global hotkey that opens quick add from anywhere in Windows.
+//! The global hotkeys: one opens quick add from anywhere in Windows, the
+//! other brings the widget in front of the windows for a look (a peek).
 //!
-//! The combination is registered with `RegisterHotKey` on a message-only
+//! Each combination is registered with `RegisterHotKey` on a message-only
 //! window that belongs to the UI thread. `WM_HOTKEY` therefore arrives on the
-//! thread that owns the popup, in the one message during which Windows lets
-//! that thread come to the foreground.
+//! thread that owns the popup and the widget, in the one message during which
+//! Windows lets that thread come to the foreground.
 //!
-//! Another program may already hold the combination. `status()` says so, and
+//! Another program may already hold a combination. `status()` says so, and
 //! the combination is tried again every few seconds, so the hotkey starts
 //! working once the other program lets go of it.
 //!
@@ -16,7 +17,7 @@ use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicIsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use windows_sys::Win32::Foundation::{GetLastError, ERROR_HOTKEY_ALREADY_REGISTERED, HWND, LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows_sys::Win32::Globalization::{GetLocaleInfoW, LOCALE_SENGLISHLANGUAGENAME};
@@ -32,12 +33,16 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 use crate::win;
 
-/// The combination a new installation starts with.
+/// The combination a new installation opens quick add with.
 pub const DEFAULT: &str = "Ctrl+Alt+T";
+/// The combination a new installation peeks with: W for the widget. Chosen on
+/// the user's PC, where Windows had it free and AltGr+W types nothing on the
+/// Romanian (Standard) or the UK English keyboard; AltGr+L there types "ł",
+/// AltGr+D "đ", and another program holds Ctrl+Alt+Space.
+pub const PEEK_DEFAULT: &str = "Ctrl+Alt+W";
 
-/// Hotkey ids are per window; any numbers below 0xC000 will do.
-const HOTKEY_ID: i32 = 1;
-/// For finding out whether a new combination is free before the one in use is given up.
+/// For finding out whether a new combination is free before the one in use is
+/// given up. The ids of the hotkeys themselves are in `Action::id`.
 const TRIAL_ID: i32 = 2;
 const RETRY_TIMER: usize = 1;
 /// How often a combination that another program holds is tried again.
@@ -63,6 +68,71 @@ const NAMED_KEYS: [(&str, u16); 13] = [
 ];
 /// F1 to F24 have consecutive key codes.
 const FUNCTION_KEYS: u32 = 24;
+
+/// What a hotkey does. The page names them the same way: "quickAdd", "peek".
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub enum Action {
+    /// Opens the quick-add popup.
+    QuickAdd,
+    /// Brings the widget in front of the windows until Esc or a click elsewhere.
+    Peek,
+}
+
+impl Action {
+    pub const ALL: [Action; 2] = [Action::QuickAdd, Action::Peek];
+
+    /// Hotkey ids are per window; any numbers below 0xC000 will do, other than `TRIAL_ID`.
+    fn id(self) -> i32 {
+        match self {
+            Action::QuickAdd => 1,
+            Action::Peek => 3,
+        }
+    }
+
+    fn from_id(id: i32) -> Option<Action> {
+        Action::ALL.into_iter().find(|action| action.id() == id)
+    }
+
+    /// Where the action's setting is kept in `CURRENT`.
+    fn index(self) -> usize {
+        match self {
+            Action::QuickAdd => 0,
+            Action::Peek => 1,
+        }
+    }
+
+    fn other(self) -> Action {
+        match self {
+            Action::QuickAdd => Action::Peek,
+            Action::Peek => Action::QuickAdd,
+        }
+    }
+
+    /// What the hotkey is called in a sentence.
+    fn name(self) -> &'static str {
+        match self {
+            Action::QuickAdd => "quick add hotkey",
+            Action::Peek => "peek hotkey",
+        }
+    }
+
+    /// What pressing it does, to follow "it" or "that": "opens quick add".
+    fn what_it_does(self) -> &'static str {
+        match self {
+            Action::QuickAdd => "opens quick add",
+            Action::Peek => "brings the widget to the front",
+        }
+    }
+
+    /// The same, to follow "does not": "open quick add".
+    fn what_to_do(self) -> &'static str {
+        match self {
+            Action::QuickAdd => "open quick add",
+            Action::Peek => "bring the widget to the front",
+        }
+    }
+}
 
 /// One key together with the modifier keys held while it is pressed.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -166,15 +236,15 @@ fn key_named(name: &str) -> Option<u32> {
 /// nothing to warn about, which includes a text that is no combination at all.
 ///
 /// It only reads the text and the keyboards, so it serves any hotkey, not
-/// just the one registered here.
-pub fn caution(setting: &str) -> Option<String> {
+/// just one registered here. `action` is what the warning says the hotkey does.
+pub fn caution(action: Action, setting: &str) -> Option<String> {
     let combination = parse(setting).ok().flatten()?;
-    typed_character_caution(combination).or_else(|| shortcut_caution(combination))
+    typed_character_caution(action, combination).or_else(|| shortcut_caution(action, combination))
 }
 
 /// Windows treats the AltGr key as Ctrl+Alt. On a keyboard layout where AltGr
 /// with the key types a character, the hotkey takes that character away.
-fn typed_character_caution(combination: Combination) -> Option<String> {
+fn typed_character_caution(action: Action, combination: Combination) -> Option<String> {
     if !is_altgr(combination.modifiers) {
         return None;
     }
@@ -189,7 +259,8 @@ fn typed_character_caution(combination: Combination) -> Option<String> {
         None => "On one of your keyboards".to_string(),
     };
     Some(format!(
-        "{keyboard}, AltGr+{keys} types “{character}”. While this is the hotkey, pressing that opens quick add instead."
+        "{keyboard}, AltGr+{keys} types “{character}”. While this is the hotkey, pressing that {} instead.",
+        action.what_it_does()
     ))
 }
 
@@ -200,12 +271,13 @@ fn is_altgr(modifiers: u32) -> bool {
 
 /// With only Ctrl or only Alt, a key is a shortcut in most programs: copy,
 /// save, close a window.
-fn shortcut_caution(combination: Combination) -> Option<String> {
+fn shortcut_caution(action: Action, combination: Combination) -> Option<String> {
     let alone = combination.modifiers == MOD_CONTROL || combination.modifiers == MOD_ALT;
     alone.then(|| {
         format!(
-            "Many programs use {combination} themselves. While it is the hotkey it opens quick add everywhere, \
-             and they no longer get it."
+            "Many programs use {combination} themselves. While it is the hotkey it {} everywhere, \
+             and they no longer get it.",
+            action.what_it_does()
         )
     })
 }
@@ -259,20 +331,20 @@ fn language_of(layout: HKL) -> Option<String> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum HotkeyState {
-    /// Registered: pressing it opens quick add.
+    /// Registered: pressing it does what it is for.
     Active,
     /// The setting is empty, so no hotkey is wanted.
     Off,
     /// Another program holds the combination.
     Taken,
-    /// The setting is not a combination that can be used.
+    /// The setting is not a combination that can be used, or the other hotkey has it.
     Invalid,
     /// Windows refused it for another reason.
     Failed,
 }
 
-/// What the widget and the tray say about the hotkey. Mirrored by
-/// `HotkeyStatus` in src/lib/backend.ts.
+/// What the widget, the settings screen and the tray say about a hotkey.
+/// Mirrored by `HotkeyStatus` in src/lib/backend.ts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct HotkeyStatus {
     /// The combination, tidied up where it could be read: "Ctrl+Alt+T".
@@ -284,30 +356,31 @@ pub struct HotkeyStatus {
 
 #[derive(Clone, Copy, Debug)]
 pub enum HotkeyEvent {
-    /// The user pressed the hotkey.
-    Pressed,
-    /// `status()` changed by itself: a combination another program held has come free.
+    /// The user pressed one of the hotkeys.
+    Pressed(Action),
+    /// A `status()` changed by itself: a combination another program held has come free.
     StatusChanged,
 }
 
 type Listener = Box<dyn Fn(HotkeyEvent) + Send + Sync>;
 
-/// The setting in force and how it fared.
+/// One action's setting and how it fared.
 struct Current {
-    /// `None` when the setting is empty or cannot be read.
+    /// `None` when the setting is empty, cannot be read, or is the other hotkey's.
     wanted: Option<Combination>,
     status: HotkeyStatus,
 }
 
-/// The message-only window the hotkey is registered on.
+/// The message-only window the hotkeys are registered on.
 static WINDOW: AtomicIsize = AtomicIsize::new(0);
 static LISTENER: OnceLock<Listener> = OnceLock::new();
-static CURRENT: Mutex<Option<Current>> = Mutex::new(None);
+/// By `Action::index`.
+static CURRENT: Mutex<[Option<Current>; 2]> = Mutex::new([None, None]);
 
-/// Creates the hidden window that receives the hotkey. Call once, before `apply`.
+/// Creates the hidden window that receives the hotkeys. Call once, before `apply`.
 pub fn install(listener: impl Fn(HotkeyEvent) + Send + Sync + 'static) -> Result<(), String> {
     if WINDOW.load(Relaxed) != 0 {
-        return Err("the hotkey is already set up".into());
+        return Err("the hotkeys are already set up".into());
     }
     let _ = LISTENER.set(Box::new(listener));
 
@@ -331,83 +404,106 @@ pub fn install(listener: impl Fn(HotkeyEvent) + Send + Sync + 'static) -> Result
         CreateWindowExW(0, class_name.as_ptr(), class_name.as_ptr(), 0, 0, 0, 0, 0, HWND_MESSAGE, null_mut(), instance, null())
     };
     if hwnd.is_null() {
-        return Err("could not create the window that listens for the hotkey".into());
+        return Err("could not create the window that listens for the hotkeys".into());
     }
     WINDOW.store(hwnd as isize, Relaxed);
     Ok(())
 }
 
-pub fn status() -> HotkeyStatus {
+pub fn status(action: Action) -> HotkeyStatus {
     let current = lock();
-    let status = current.as_ref().map(|current| current.status.clone());
-    status.unwrap_or(HotkeyStatus { combination: String::new(), state: HotkeyState::Off, problem: None })
+    let status = current[action.index()].as_ref().map(|current| current.status.clone());
+    status.unwrap_or_else(off)
 }
 
-/// Makes `setting` the hotkey in place of the one before, whether or not it
-/// can be registered. If it cannot, the returned status says why, and a
-/// combination that another program holds is tried again every few seconds.
-pub fn apply(setting: &str) -> HotkeyStatus {
+fn off() -> HotkeyStatus {
+    HotkeyStatus { combination: String::new(), state: HotkeyState::Off, problem: None }
+}
+
+/// Makes `setting` the hotkey for `action` in place of the one before,
+/// whether or not it can be registered. If it cannot, the returned status says
+/// why, and a combination that another program holds is tried again every few
+/// seconds.
+pub fn apply(action: Action, setting: &str) -> HotkeyStatus {
     let setting = setting.trim();
     let hwnd = window();
     if hwnd.is_null() {
         let problem = Some("The hotkey could not be set up.".to_string());
-        return remember(None, HotkeyStatus { combination: setting.to_string(), state: HotkeyState::Failed, problem });
+        let status = HotkeyStatus { combination: setting.to_string(), state: HotkeyState::Failed, problem };
+        return remember(action, None, status);
     }
     unsafe {
-        // Both are harmless when there was no hotkey and no timer.
-        UnregisterHotKey(hwnd, HOTKEY_ID);
-        KillTimer(hwnd, RETRY_TIMER);
+        // Harmless when there was no hotkey.
+        UnregisterHotKey(hwnd, action.id());
     }
 
     let (wanted, status) = match parse(setting) {
-        Ok(None) => (None, HotkeyStatus { combination: String::new(), state: HotkeyState::Off, problem: None }),
-        Ok(Some(combination)) => (Some(combination), register(hwnd, HOTKEY_ID, combination)),
+        Ok(None) => (None, off()),
+        // Only a settings file changed by hand can ask for this; the settings screen refuses it.
+        Ok(Some(combination)) if wanted_by(action.other()) == Some(combination) => {
+            let problem = format!(
+                "The {} “{combination}” in the settings is the {} already, so it does nothing.",
+                action.name(),
+                action.other().name()
+            );
+            let status = HotkeyStatus { combination: combination.to_string(), state: HotkeyState::Invalid, problem: Some(problem) };
+            (None, status)
+        }
+        Ok(Some(combination)) => (Some(combination), register(hwnd, action.id(), action, combination)),
         Err(error) => {
-            let problem = Some(format!("The hotkey “{setting}” in the settings cannot be used: {error}."));
+            let problem = Some(format!("The {} “{setting}” in the settings cannot be used: {error}.", action.name()));
             (None, HotkeyStatus { combination: setting.to_string(), state: HotkeyState::Invalid, problem })
         }
     };
-    if status.state == HotkeyState::Taken {
-        unsafe {
-            SetTimer(hwnd, RETRY_TIMER, RETRY_MS, None);
-        }
-    }
-    remember(wanted, status)
+    let status = remember(action, wanted, status);
+    keep_retrying();
+    status
 }
 
-/// Changes to `setting` only if it can be registered. If it cannot, the hotkey
-/// in use stays exactly as it is and the error says what is wrong, in words
-/// for the user.
-pub fn switch_to(setting: &str) -> Result<HotkeyStatus, String> {
+/// Changes the hotkey for `action` to `setting` only if it can be registered.
+/// If it cannot, the hotkey in use stays exactly as it is and the error says
+/// what is wrong, in words for the user.
+pub fn switch_to(action: Action, setting: &str) -> Result<HotkeyStatus, String> {
     let setting = setting.trim();
     let wanted = parse(setting).map_err(|error| format!("“{setting}” cannot be used as a hotkey: {error}."))?;
     let Some(combination) = wanted else {
         // No hotkey at all is always possible.
-        return Ok(apply(""));
+        return Ok(apply(action, ""));
     };
+    // Windows would turn it down as taken, which would read as if another program had it.
+    if wanted_by(action.other()) == Some(combination) {
+        return Err(format!("{combination} is the {} already.", action.other().name()));
+    }
     let in_use = {
         let current = lock();
-        current.as_ref().is_some_and(|current| current.wanted == Some(combination) && current.status.state == HotkeyState::Active)
+        current[action.index()]
+            .as_ref()
+            .is_some_and(|current| current.wanted == Some(combination) && current.status.state == HotkeyState::Active)
     };
     if in_use {
-        return Ok(status());
+        return Ok(status(action));
     }
 
     // Under a second id first, so that the hotkey in use is only given up once
     // the new one is known to be free.
     let hwnd = window();
-    let trial = register(hwnd, TRIAL_ID, combination);
+    let trial = register(hwnd, TRIAL_ID, action, combination);
     if trial.state != HotkeyState::Active {
         return Err(trial.problem.unwrap_or_else(|| "That hotkey could not be registered.".to_string()));
     }
     unsafe {
         UnregisterHotKey(hwnd, TRIAL_ID);
     }
-    Ok(apply(setting))
+    Ok(apply(action, setting))
 }
 
-/// Asks Windows for the combination and describes how that went.
-fn register(hwnd: HWND, id: i32, combination: Combination) -> HotkeyStatus {
+/// The combination the setting for `action` asks for, if it is one.
+fn wanted_by(action: Action) -> Option<Combination> {
+    lock()[action.index()].as_ref().and_then(|current| current.wanted)
+}
+
+/// Asks Windows for the combination under `id` and describes how that went.
+fn register(hwnd: HWND, id: i32, action: Action, combination: Combination) -> HotkeyStatus {
     let name = combination.to_string();
     if hwnd.is_null() {
         // Without a window the hotkey would belong to the thread and never be heard.
@@ -420,43 +516,58 @@ fn register(hwnd: HWND, id: i32, combination: Combination) -> HotkeyStatus {
         (HotkeyState::Active, None)
     } else {
         match unsafe { GetLastError() } {
-            ERROR_HOTKEY_ALREADY_REGISTERED => {
-                (HotkeyState::Taken, Some(format!("{name} is in use by another program, so it does not open quick add.")))
-            }
+            ERROR_HOTKEY_ALREADY_REGISTERED => (
+                HotkeyState::Taken,
+                Some(format!("{name} is in use by another program, so it does not {}.", action.what_to_do())),
+            ),
             code => (HotkeyState::Failed, Some(format!("Windows did not accept {name} as a hotkey (error {code})."))),
         }
     };
     HotkeyStatus { combination: name, state, problem }
 }
 
-/// Tries again for a combination another program was holding.
+/// Tries again for the combinations other programs were holding.
 fn retry() {
     let hwnd = window();
-    let (changed, still_waiting) = {
+    let changed = {
         let mut current = lock();
-        match current.as_mut() {
-            Some(Current { wanted: Some(combination), status }) if status.state == HotkeyState::Taken => {
-                let now = register(hwnd, HOTKEY_ID, *combination);
-                let changed = now != *status;
-                *status = now;
-                (changed, status.state == HotkeyState::Taken)
+        let mut changed = false;
+        for action in Action::ALL {
+            if let Some(Current { wanted: Some(combination), status }) = current[action.index()].as_mut() {
+                if status.state == HotkeyState::Taken {
+                    let now = register(hwnd, action.id(), action, *combination);
+                    changed |= now != *status;
+                    *status = now;
+                }
             }
-            // Nothing is waiting any more: the setting was changed meanwhile.
-            _ => (false, false),
         }
+        changed
     };
-    if !still_waiting {
-        unsafe {
-            KillTimer(hwnd, RETRY_TIMER);
-        }
-    }
+    keep_retrying();
     if changed {
         notify(HotkeyEvent::StatusChanged);
     }
 }
 
-fn remember(wanted: Option<Combination>, status: HotkeyStatus) -> HotkeyStatus {
-    *lock() = Some(Current { wanted, status: status.clone() });
+/// Runs the timer that tries again while some combination is held by another
+/// program, and stops it once none is.
+fn keep_retrying() {
+    let hwnd = window();
+    if hwnd.is_null() {
+        return;
+    }
+    let waiting = lock().iter().flatten().any(|current| current.status.state == HotkeyState::Taken);
+    unsafe {
+        if waiting {
+            SetTimer(hwnd, RETRY_TIMER, RETRY_MS, None);
+        } else {
+            KillTimer(hwnd, RETRY_TIMER);
+        }
+    }
+}
+
+fn remember(action: Action, wanted: Option<Combination>, status: HotkeyStatus) -> HotkeyStatus {
+    lock()[action.index()] = Some(Current { wanted, status: status.clone() });
     status
 }
 
@@ -464,7 +575,7 @@ fn window() -> HWND {
     win::hwnd(WINDOW.load(Relaxed))
 }
 
-fn lock() -> MutexGuard<'static, Option<Current>> {
+fn lock() -> MutexGuard<'static, [Option<Current>; 2]> {
     // A panic while holding the lock leaves what it guards intact.
     CURRENT.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -478,8 +589,11 @@ fn notify(event: HotkeyEvent) {
 
 unsafe extern "system" fn hotkey_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     match message {
-        WM_HOTKEY if wparam as i32 == HOTKEY_ID => {
-            notify(HotkeyEvent::Pressed);
+        WM_HOTKEY => {
+            // A press during the moment a trial registration lasts has no action, and is dropped.
+            if let Some(action) = Action::from_id(wparam as i32) {
+                notify(HotkeyEvent::Pressed(action));
+            }
             return 0;
         }
         WM_TIMER if wparam == RETRY_TIMER => {
@@ -508,8 +622,9 @@ mod tests {
         assert_eq!(tidy("ctrl+pagedown"), "Ctrl+PageDown");
         assert_eq!(tidy("Ctrl+Shift+7"), "Ctrl+Shift+7");
         assert_eq!(tidy("Super+F24"), "Win+F24");
-        // The default has to be readable, or a new installation would have no hotkey.
+        // The defaults have to be readable, or a new installation would have no hotkeys.
         assert_eq!(tidy(DEFAULT), DEFAULT);
+        assert_eq!(tidy(PEEK_DEFAULT), PEEK_DEFAULT);
     }
 
     #[test]
@@ -518,6 +633,7 @@ mod tests {
         assert_eq!(combination, Combination { modifiers: MOD_CONTROL | MOD_ALT, key: 0x54 });
         assert_eq!(parse("Win+F2").unwrap().unwrap(), Combination { modifiers: MOD_WIN, key: 0x71 });
         assert_eq!(parse("Alt+Enter").unwrap().unwrap(), Combination { modifiers: MOD_ALT, key: 0x0D });
+        assert_eq!(parse(PEEK_DEFAULT).unwrap().unwrap(), Combination { modifiers: MOD_CONTROL | MOD_ALT, key: 0x57 });
     }
 
     #[test]
@@ -541,18 +657,40 @@ mod tests {
     }
 
     #[test]
+    fn each_hotkey_has_an_id_of_its_own_and_the_page_names_them() {
+        assert_ne!(Action::QuickAdd.id(), Action::Peek.id());
+        for action in Action::ALL {
+            assert_ne!(action.id(), TRIAL_ID, "a trial press must not count as a press of {action:?}");
+            assert_eq!(Action::from_id(action.id()), Some(action));
+            assert_eq!(Action::ALL[action.index()], action);
+            assert_eq!(action.other().other(), action);
+        }
+        assert_eq!(Action::from_id(TRIAL_ID), None);
+        // The two defaults must not be the same combination, or the second would never work.
+        assert_ne!(parse(DEFAULT).unwrap(), parse(PEEK_DEFAULT).unwrap());
+        assert_eq!(serde_json::from_str::<Action>(r#""quickAdd""#).unwrap(), Action::QuickAdd);
+        assert_eq!(serde_json::from_str::<Action>(r#""peek""#).unwrap(), Action::Peek);
+    }
+
+    #[test]
     fn warns_about_combinations_programs_use_themselves() {
-        let copy = caution("Ctrl+C").unwrap();
+        let copy = caution(Action::QuickAdd, "Ctrl+C").unwrap();
         assert!(copy.starts_with("Many programs use Ctrl+C themselves."), "{copy}");
-        assert!(caution("alt+f4").unwrap().contains("Alt+F4"));
+        assert!(copy.contains("it opens quick add everywhere"), "{copy}");
+        assert!(caution(Action::QuickAdd, "alt+f4").unwrap().contains("Alt+F4"));
+        // The warning says what this hotkey does.
+        let peek = caution(Action::Peek, "Alt+Q").unwrap();
+        assert!(peek.contains("it brings the widget to the front everywhere"), "{peek}");
         // Two modifier keys, or the Windows key, are what hotkeys are made of.
-        assert_eq!(shortcut_caution(parse("Ctrl+Shift+Y").unwrap().unwrap()), None);
-        assert_eq!(shortcut_caution(parse("Ctrl+Alt+T").unwrap().unwrap()), None);
-        assert_eq!(shortcut_caution(parse("Win+Y").unwrap().unwrap()), None);
+        for (action, default) in [(Action::QuickAdd, DEFAULT), (Action::Peek, PEEK_DEFAULT)] {
+            assert_eq!(shortcut_caution(action, parse("Ctrl+Shift+Y").unwrap().unwrap()), None);
+            assert_eq!(shortcut_caution(action, parse(default).unwrap().unwrap()), None);
+            assert_eq!(shortcut_caution(action, parse("Win+Y").unwrap().unwrap()), None);
+        }
         // No combination, no warning: that it cannot be used is said elsewhere.
-        assert_eq!(caution(""), None);
-        assert_eq!(caution("Ctrl+Nope"), None);
-        assert_eq!(caution("Shift+T"), None);
+        assert_eq!(caution(Action::QuickAdd, ""), None);
+        assert_eq!(caution(Action::QuickAdd, "Ctrl+Nope"), None);
+        assert_eq!(caution(Action::Peek, "Shift+T"), None);
     }
 
     #[test]
@@ -568,24 +706,30 @@ mod tests {
     fn asking_the_installed_keyboards_does_not_fail() {
         // What they answer depends on the keyboards of the PC the test runs on.
         for layout in keyboard_layouts() {
-            for key in [0x54, 0x45, 0x32] {
+            for key in [0x54, 0x45, 0x32, 0x57] {
                 if let Some(character) = typed_with_altgr(layout, key, false) {
                     assert!(!character.is_control());
                 }
             }
             assert_ne!(language_of(layout).as_deref(), Some(""));
         }
-        if let Some(warning) = caution("Ctrl+Alt+E") {
+        if let Some(warning) = caution(Action::QuickAdd, "Ctrl+Alt+E") {
             assert!(warning.contains("AltGr+E types"), "{warning}");
+            assert!(warning.contains("pressing that opens quick add instead"), "{warning}");
+        }
+        if let Some(warning) = caution(Action::Peek, "Ctrl+Alt+E") {
+            assert!(warning.contains("pressing that brings the widget to the front instead"), "{warning}");
         }
     }
 
-    /// Uses the real `RegisterHotKey`, with a combination nobody is likely to
-    /// have. The only test that touches the registration kept in this module.
+    /// Uses the real `RegisterHotKey`, with combinations nobody is likely to
+    /// have. The only test that touches the registrations kept in this module,
+    /// since they belong to the thread that made the window.
     #[test]
-    fn a_combination_held_elsewhere_is_reported_and_picked_up_once_free() {
+    fn combinations_held_elsewhere_or_by_the_other_hotkey_are_reported() {
         const RARE: &str = "Ctrl+Alt+Shift+F19";
         const OTHER: &str = "Ctrl+Alt+Shift+F18";
+        const THIRD: &str = "Ctrl+Alt+Shift+F17";
         const HELD_ELSEWHERE: i32 = 77;
         let rare = parse(RARE).unwrap().unwrap();
         // "Elsewhere" is this thread itself, which is all the same to Windows.
@@ -595,23 +739,39 @@ mod tests {
         }
 
         install(|_| {}).unwrap();
-        let taken = apply(RARE);
+        let taken = apply(Action::QuickAdd, RARE);
         assert_eq!(taken.state, HotkeyState::Taken);
         assert_eq!(taken.combination, RARE);
-        assert!(taken.problem.unwrap().contains("in use by another program"));
+        assert!(taken.problem.unwrap().contains("in use by another program, so it does not open quick add"));
         // Changing to it is refused, and so is nonsense; neither disturbs what is set.
-        assert!(switch_to(RARE).unwrap_err().contains("in use by another program"));
-        assert!(switch_to("Ctrl+Nope").unwrap_err().contains("cannot be used as a hotkey"));
-        assert_eq!(status().state, HotkeyState::Taken);
+        assert!(switch_to(Action::QuickAdd, RARE).unwrap_err().contains("in use by another program"));
+        assert!(switch_to(Action::QuickAdd, "Ctrl+Nope").unwrap_err().contains("cannot be used as a hotkey"));
+        assert_eq!(status(Action::QuickAdd).state, HotkeyState::Taken);
+        // The peek hotkey cannot have what the quick add hotkey wants, even while another program holds it.
+        assert_eq!(switch_to(Action::Peek, RARE).unwrap_err(), "Ctrl+Alt+Shift+F19 is the quick add hotkey already.");
+        let clash = apply(Action::Peek, RARE);
+        assert_eq!(clash.state, HotkeyState::Invalid);
+        assert!(clash.problem.unwrap().contains("is the quick add hotkey already, so it does nothing"));
 
         unsafe {
             UnregisterHotKey(null_mut(), HELD_ELSEWHERE);
         }
         retry();
-        assert_eq!(status(), HotkeyStatus { combination: RARE.into(), state: HotkeyState::Active, problem: None });
+        assert_eq!(
+            status(Action::QuickAdd),
+            HotkeyStatus { combination: RARE.into(), state: HotkeyState::Active, problem: None }
+        );
+
+        // Both hotkeys at once, each under its own id.
+        if let Ok(peek) = switch_to(Action::Peek, THIRD) {
+            assert_eq!(peek, HotkeyStatus { combination: THIRD.into(), state: HotkeyState::Active, problem: None });
+            assert_eq!(status(Action::QuickAdd).state, HotkeyState::Active);
+            assert!(switch_to(Action::QuickAdd, THIRD).unwrap_err().contains("is the peek hotkey already"));
+            assert_eq!(apply(Action::Peek, "").state, HotkeyState::Off);
+        }
 
         // A free combination can be changed to, and the old one is then free again.
-        if let Ok(changed) = switch_to(OTHER) {
+        if let Ok(changed) = switch_to(Action::QuickAdd, OTHER) {
             assert_eq!(changed, HotkeyStatus { combination: OTHER.into(), state: HotkeyState::Active, problem: None });
             assert_ne!(unsafe { RegisterHotKey(null_mut(), HELD_ELSEWHERE, rare.modifiers, rare.key) }, 0);
             unsafe {
@@ -619,9 +779,12 @@ mod tests {
             }
         }
 
-        let invalid = apply("Ctrl+Nope");
+        let invalid = apply(Action::Peek, "Ctrl+Nope");
         assert_eq!(invalid.state, HotkeyState::Invalid);
-        assert!(invalid.problem.unwrap().contains("“Nope” is not a key that can be used"));
-        assert_eq!(apply("").state, HotkeyState::Off);
+        let problem = invalid.problem.unwrap();
+        assert!(problem.starts_with("The peek hotkey “Ctrl+Nope” in the settings cannot be used"), "{problem}");
+        assert!(problem.contains("“Nope” is not a key that can be used"), "{problem}");
+        assert_eq!(apply(Action::QuickAdd, "").state, HotkeyState::Off);
+        assert_eq!(apply(Action::Peek, "").state, HotkeyState::Off);
     }
 }

@@ -1,5 +1,39 @@
 import { describe, expect, it } from "vitest";
-import { keyName, readKeyPress, type KeyPress } from "./hotkeys";
+import type { HotkeyStatus } from "./backend";
+import { HOTKEY_WORDS, hotkeyWarning, keyName, readKeyPress, type KeyPress } from "./hotkeys";
+
+const working = (combination: string): HotkeyStatus => ({ combination, state: "active", problem: null });
+
+describe("what the footer says about the hotkeys", () => {
+  it("says nothing while both work or are off", () => {
+    expect(hotkeyWarning(working("Ctrl+Alt+T"), working("Ctrl+Alt+W"))).toBeNull();
+    expect(hotkeyWarning({ combination: "", state: "off", problem: null }, working("Ctrl+Alt+W"))).toBeNull();
+  });
+
+  it("names the hotkey that does not work and what still does", () => {
+    const taken: HotkeyStatus = { combination: "Ctrl+Alt+W", state: "taken", problem: "Ctrl+Alt+W is in use by another program, so it does not bring the widget to the front." };
+    const warning = hotkeyWarning(working("Ctrl+Alt+T"), taken);
+    expect(warning?.label).toBe("Ctrl+Alt+W unavailable");
+    expect(warning?.detail).toContain("“Show in front” in the tray menu still brings the widget to the front.");
+
+    const clash: HotkeyStatus = { combination: "Ctrl+Alt+T", state: "invalid", problem: "The peek hotkey “Ctrl+Alt+T” in the settings is the quick add hotkey already, so it does nothing." };
+    expect(hotkeyWarning(working("Ctrl+Alt+T"), clash)?.label).toBe("Peek hotkey can't be used");
+  });
+
+  it("puts both in one line when neither works", () => {
+    const quickAdd: HotkeyStatus = { combination: "Ctrl+Alt+T", state: "taken", problem: "Ctrl+Alt+T is taken." };
+    const peek: HotkeyStatus = { combination: "Ctrl+Alt+W", state: "taken", problem: "Ctrl+Alt+W is taken." };
+    const warning = hotkeyWarning(quickAdd, peek);
+    expect(warning?.label).toBe("Hotkeys unavailable");
+    expect(warning?.detail).toContain("Ctrl+Alt+T is taken.");
+    expect(warning?.detail).toContain("Ctrl+Alt+W is taken.");
+  });
+
+  it("starts the two hotkeys on different combinations", () => {
+    expect(HOTKEY_WORDS.quickAdd.default).toBe("Ctrl+Alt+T");
+    expect(HOTKEY_WORDS.peek.default).toBe("Ctrl+Alt+W");
+  });
+});
 
 function press(keyCode: number, held: Partial<Omit<KeyPress, "keyCode">> = {}): KeyPress {
   return { ctrlKey: false, altKey: false, shiftKey: false, metaKey: false, keyCode, ...held };
