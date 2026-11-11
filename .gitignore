@@ -7,6 +7,8 @@ src-tauri/gen/schemas/
 .installer-test/
 
 # Logs and local files
+# Claude Code settings for this PC only (holds a path in the user's folder)
+.claude/settings.local.json
 *.log
 *.local
 .env
