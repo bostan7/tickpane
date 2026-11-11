@@ -255,6 +255,8 @@ mod tests {
             peek_hotkey: HotkeyStatus { combination: "Ctrl+Alt+W".into(), state: HotkeyState::Active, problem: None },
             peeking: false,
             opacity: 60,
+            glass_opacity: 60,
+            skin_notice: None,
             text_size: 100,
             compact: false,
             width: 360.0,

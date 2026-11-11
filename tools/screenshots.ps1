@@ -26,6 +26,9 @@
 # reminder was asked for is kept; look at the picture before using it, since
 # another program's notification could come at the same moment.
 #
+# The README's skins picture puts the widget in three skins side by side,
+# each a picture of its own on the screen, and goes back to Default after.
+#
 # Needs the debug build (npx tauri build --debug --no-bundle), Node and
 # PowerShell 7. Afterwards it closes the copy, the backdrop and the mock, and
 # removes the mock's token entry and its folders. Exits with 1 on a failure.
@@ -221,6 +224,14 @@ function Invoke-Backend([string]$command, [string]$arguments = '{}', [string]$pa
 
 function Copies { @(Get-CimInstance Win32_Process -Filter "Name='tickpane.exe'") }
 
+# `--quit` reaches the running copy, but with none running it starts a full
+# copy; with the mock's address in its environment that one cannot reach an
+# account.
+function Quit-Copy {
+    $env:TICKPANE_API_BASE = $mockBase
+    try { & $exe --quit | Out-Null } finally { Remove-Item Env:\TICKPANE_API_BASE -ErrorAction SilentlyContinue }
+}
+
 # Takes the picture's reminder away from the screen and the notification
 # centre, by its tag, through Windows PowerShell, which can call WinRT.
 function Remove-Reminder([string]$tag) {
@@ -252,8 +263,9 @@ function Get-Pixels([System.Drawing.Bitmap]$bitmap) {
 }
 
 # Photographs a window with the backdrop around it. Windows redraws the glass
-# for the new order in the pause.
-function Save-Shot([IntPtr]$window, [string]$name, [int]$settle = 700) {
+# for the new order in the pause. With -keep the picture is handed back
+# instead of saved.
+function Save-Shot([IntPtr]$window, [string]$name, [int]$settle = 700, [switch]$keep) {
     [Shots]::Raise($window)
     Start-Sleep -Milliseconds $settle
     $area = [Shots]::Around($window, $padding)
@@ -275,9 +287,30 @@ function Save-Shot([IntPtr]$window, [string]$name, [int]$settle = 700) {
     $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
     $graphics.CopyFromScreen($area.L, $area.T, 0, 0, $bitmap.Size)
     $graphics.Dispose()
+    if ($keep) { return $bitmap }
     $file = Join-Path $out "$name.png"
     $bitmap.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
     $bitmap.Dispose()
+    Write-Host "   saved $file"
+}
+
+# Pictures side by side on a transparent ground, `gap` pixels apart, saved as
+# one; each keeps its own backdrop margin.
+function Save-SideBySide([System.Drawing.Bitmap[]]$pictures, [string]$name, [int]$gap) {
+    $width = ($pictures | Measure-Object -Property Width -Sum).Sum + $gap * ($pictures.Count - 1)
+    $height = ($pictures | Measure-Object -Property Height -Maximum).Maximum
+    $sheet = [System.Drawing.Bitmap]::new($width, $height, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $graphics = [System.Drawing.Graphics]::FromImage($sheet)
+    $graphics.Clear([System.Drawing.Color]::Transparent)
+    $x = 0
+    foreach ($picture in $pictures) {
+        $graphics.DrawImageUnscaled($picture, $x, 0)
+        $x += $picture.Width + $gap
+    }
+    $graphics.Dispose()
+    $file = Join-Path $out "$name.png"
+    $sheet.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+    $sheet.Dispose()
     Write-Host "   saved $file"
 }
 
@@ -348,7 +381,7 @@ if ($running.Count -gt 0) {
         throw "Tickpane is running ($($running[0].ExecutablePath)). Quit it from its tray menu, or run this with -CloseRunningCopy."
     }
     Step "closing the running Tickpane, as Quit does"
-    & $exe --quit | Out-Null
+    Quit-Copy
     if (-not (Wait-Until { (Copies).Count -eq 0 } 20)) { throw 'The running Tickpane did not quit.' }
 }
 
@@ -424,6 +457,23 @@ try {
     Invoke-Backend 'set_compact' '{ compact: false }'
     Start-Sleep -Milliseconds 600
 
+    Step 'three skins side by side'
+    # The same view in each, the skin chosen as Settings does; the glass takes
+    # the skin's tint, so each is photographed on the screen.
+    $skinShots = @()
+    try {
+        foreach ($skin in 'midnight', 'paper', 'contrast') {
+            Invoke-Backend 'set_skin' "{ id: 'builtin:$skin' }"
+            Page @('waitfor:Water the plants', 'unhover', 'wait:1200') | Out-Null
+            $skinShots += Save-Shot $widget "skin-$skin" 700 -keep
+        }
+        Save-SideBySide $skinShots 'skins' 24
+    } finally {
+        foreach ($each in $skinShots) { $each.Dispose() }
+        Invoke-Backend 'set_skin' "{ id: 'builtin:default' }"
+        Start-Sleep -Milliseconds 800
+    }
+
     Step 'quick add, just after a task was added'
     # "Add a task…" in the tray menu (muda numbers the items from 1000 in the
     # order src-tauri/src/tray.rs makes them).
@@ -486,7 +536,7 @@ try {
     Step 'cleaning up'
     if ($script:reminderTag) { Remove-Reminder $script:reminderTag }
     if ((Copies | Where-Object { $_.ExecutablePath -eq $exe }).Count -gt 0) {
-        & $exe --quit | Out-Null
+        Quit-Copy
         [void](Wait-Until { (Copies | Where-Object { $_.ExecutablePath -eq $exe }).Count -eq 0 } 20)
     }
     if ($script:backdrop -and -not $script:backdrop.HasExited) { Stop-Process -Id $script:backdrop.Id -Force -ErrorAction SilentlyContinue }

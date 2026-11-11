@@ -188,7 +188,8 @@
 <style>
   .task {
     margin: 0 -8px;
-    padding: 6px 8px;
+    padding: var(--row-padding-y) 8px;
+    min-height: var(--row-min-height);
     border-radius: var(--radius-control);
     transition: background-color 120ms ease;
   }
@@ -209,7 +210,7 @@
     margin-top: 3px;
     margin-bottom: 3px;
     padding: 9px 9px 9px;
-    background: rgba(0, 0, 0, 0.2);
+    background: var(--surface-sunken);
     box-shadow: inset 0 0 0 1px var(--hairline);
   }
 
@@ -245,7 +246,7 @@
     align-items: center;
     gap: 2px 9px;
     margin: 2px 0 0;
-    font-size: 11.5px;
+    font-size: var(--text-size-smaller);
     color: var(--text-2);
   }
 
@@ -303,10 +304,10 @@
     gap: 1px;
     padding: 2px;
     border-radius: 7px;
-    background: rgba(46, 46, 52, 0.97);
+    background: var(--surface-popover);
     box-shadow:
       0 0 0 1px var(--hairline),
-      0 2px 8px rgba(0, 0, 0, 0.3);
+      0 2px 8px var(--shadow);
     opacity: 0;
     pointer-events: none;
     transition: opacity 100ms ease;

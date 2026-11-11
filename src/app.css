@@ -1,8 +1,10 @@
 :root {
-  color-scheme: dark;
+  color-scheme: var(--color-scheme);
+  --color-scheme: dark;
 
-  --font-text: "Segoe UI Variable Text", "Segoe UI Variable", "Segoe UI", Inter, system-ui, sans-serif;
-  --font-display: "Segoe UI Variable Display", "Segoe UI Variable", "Segoe UI", Inter, system-ui, sans-serif;
+  /* --font-skin is deliberately not defined: a skin sets it, and without it the stacks start with Segoe UI. */
+  --font-text: var(--font-skin, "Segoe UI Variable Text"), "Segoe UI Variable", "Segoe UI", Inter, system-ui, sans-serif;
+  --font-display: var(--font-skin, "Segoe UI Variable Display"), "Segoe UI Variable", "Segoe UI", Inter, system-ui, sans-serif;
 
   --text: rgba(255, 255, 255, 0.92);
   --text-2: rgba(255, 255, 255, 0.64);
@@ -26,6 +28,13 @@
   /* A panel lying on the glass: a notice, a question. */
   --surface-raised: rgba(40, 40, 46, 0.9);
   --surface-sunken: rgba(0, 0, 0, 0.22);
+  /* The view switcher's menu and the row's action menu, which lie over other things. */
+  --surface-menu: rgba(38, 38, 43, 0.97);
+  --surface-popover: rgba(46, 46, 52, 0.97);
+  --shadow: rgba(0, 0, 0, 0.3);
+  --shadow-strong: rgba(0, 0, 0, 0.45);
+  --scrollbar: rgba(255, 255, 255, 0.18);
+  --scrollbar-hover: rgba(255, 255, 255, 0.32);
   /* The edge of a window that lies over other windows, stronger than the widget's hairline. */
   --hairline-strong: rgba(255, 255, 255, 0.14);
   --control-border: rgba(255, 255, 255, 0.28);
@@ -55,6 +64,13 @@
   /* Matches the corner radius Windows 11 gives rounded windows. */
   --radius-window: 8px;
   --radius-control: 6px;
+
+  /* The list: a task row's padding above and below, its least height, the gap
+     between rows, and the widget's inner padding to the left and right. */
+  --row-padding-y: 6px;
+  --row-min-height: 0px;
+  --row-gap: 0px;
+  --window-padding: 18px;
 
   /* An opened task: the panel under it with the description, the subtasks
      and the link to the task source, and the links in the description. */
@@ -93,7 +109,7 @@ body {
 
 body {
   font-family: var(--font-text);
-  font-size: 13px;
+  font-size: var(--text-size);
   line-height: 1.4;
   color: var(--text);
   cursor: default;
@@ -114,7 +130,7 @@ input {
   padding: 6px 9px;
   border: 1px solid var(--hairline);
   border-radius: var(--radius-control);
-  background: rgba(0, 0, 0, 0.28);
+  background: var(--fill-sunken);
   font: inherit;
   color: inherit;
   /* Text fields are the one place where selecting text makes sense. */
@@ -139,10 +155,10 @@ input:focus-visible {
 ::-webkit-scrollbar-thumb {
   border: 2px solid transparent;
   border-radius: 999px;
-  background: rgba(255, 255, 255, 0.18);
+  background: var(--scrollbar);
   background-clip: content-box;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background-color: rgba(255, 255, 255, 0.32);
+  background-color: var(--scrollbar-hover);
 }

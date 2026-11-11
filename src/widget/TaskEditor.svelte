@@ -174,7 +174,7 @@
   .label {
     flex: none;
     width: 50px;
-    font-size: 11.5px;
+    font-size: var(--text-size-smaller);
     color: var(--text-3);
   }
 
@@ -186,7 +186,7 @@
   .time {
     width: 92px;
     padding: 3px 8px;
-    font-size: 12px;
+    font-size: var(--text-size-small);
   }
 
   .levels {
@@ -199,7 +199,7 @@
     border: 1px solid var(--hairline);
     border-radius: 999px;
     background: transparent;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     line-height: 1.4;
     color: var(--text-2);
     cursor: default;
@@ -245,7 +245,7 @@
     border: 1px solid var(--hairline);
     border-radius: var(--radius-control);
     background: transparent;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     line-height: 1.4;
     cursor: default;
   }
@@ -288,7 +288,7 @@
     overflow-y: auto;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-control);
-    background: rgba(0, 0, 0, 0.22);
+    background: var(--surface-sunken);
   }
 
   .projects button {
@@ -300,7 +300,7 @@
     border: 0;
     border-radius: 4px;
     background: transparent;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     text-align: left;
     cursor: default;
   }
@@ -316,7 +316,7 @@
 
   .error {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     color: var(--overdue);
   }
 
@@ -331,7 +331,7 @@
   .primary {
     padding: 4px 13px;
     border-radius: var(--radius-control);
-    font-size: 12px;
+    font-size: var(--text-size-small);
     cursor: default;
   }
 
@@ -349,7 +349,7 @@
   .primary {
     border: 0;
     background: var(--accent);
-    color: #0b1220;
+    color: var(--on-accent);
     font-weight: 600;
     transition: filter 120ms ease;
   }

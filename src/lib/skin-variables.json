@@ -1,0 +1,62 @@
+{
+  "scheme": { "vars": ["--color-scheme"], "kind": "scheme" },
+  "colors": {
+    "text": { "vars": ["--text"], "kind": "color" },
+    "textMuted": { "vars": ["--text-2"], "kind": "color" },
+    "textFaint": { "vars": ["--text-3"], "kind": "color" },
+    "accent": { "vars": ["--accent"], "kind": "color" },
+    "onAccent": { "vars": ["--on-accent"], "kind": "color" },
+    "link": { "vars": ["--link"], "kind": "color" },
+    "linkHover": { "vars": ["--link-hover"], "kind": "color" },
+    "ok": { "vars": ["--ok"], "kind": "color" },
+    "warn": { "vars": ["--warn"], "kind": "color" },
+    "overdue": { "vars": ["--overdue"], "kind": "color" },
+    "priority1": { "vars": ["--p1"], "kind": "color" },
+    "priority2": { "vars": ["--p2"], "kind": "color" },
+    "priority3": { "vars": ["--p3"], "kind": "color" },
+    "hover": { "vars": ["--fill-hover"], "kind": "color" },
+    "selected": { "vars": ["--fill-active"], "kind": "color" },
+    "focus": { "vars": ["--row-focus"], "kind": "color" },
+    "border": { "vars": ["--hairline"], "kind": "color" },
+    "borderStrong": { "vars": ["--hairline-strong"], "kind": "color" },
+    "controlBorder": { "vars": ["--control-border"], "kind": "color" },
+    "field": { "vars": ["--fill-sunken"], "kind": "color" },
+    "panel": { "vars": ["--surface-raised"], "kind": "color" },
+    "panelSunken": { "vars": ["--surface-sunken"], "kind": "color" },
+    "menu": { "vars": ["--surface-menu", "--surface-popover"], "kind": "color" },
+    "inset": { "vars": ["--details-surface", "--done-surface"], "kind": "color" },
+    "insetBorder": { "vars": ["--details-edge", "--done-edge"], "kind": "color" },
+    "done": { "vars": ["--done-mark"], "kind": "color" },
+    "track": { "vars": ["--track"], "kind": "color" },
+    "thumb": { "vars": ["--thumb"], "kind": "color" },
+    "thumbBorder": { "vars": ["--thumb-edge"], "kind": "color" },
+    "tickMark": { "vars": ["--on-tick"], "kind": "color" },
+    "sheen": { "vars": ["--sheen"], "kind": "color" },
+    "shadow": { "vars": ["--shadow", "--shadow-strong"], "kind": "color" },
+    "scrollbar": { "vars": ["--scrollbar"], "kind": "color" },
+    "scrollbarHover": { "vars": ["--scrollbar-hover"], "kind": "color" }
+  },
+  "glass": {
+    "tint": { "vars": ["--solid"], "kind": "rgb" },
+    "opacity": { "vars": [], "kind": "percent", "min": 20, "max": 100 }
+  },
+  "font": {
+    "family": { "vars": ["--font-skin"], "kind": "font" },
+    "size": { "vars": ["--text-size"], "kind": "px", "min": 10, "max": 18 },
+    "small": { "vars": ["--text-size-small"], "kind": "px", "min": 9, "max": 18 },
+    "smaller": { "vars": ["--text-size-smaller"], "kind": "px", "min": 9, "max": 18 },
+    "caption": { "vars": ["--text-size-caption"], "kind": "px", "min": 8, "max": 16 },
+    "heading": { "vars": ["--text-size-heading"], "kind": "px", "min": 11, "max": 24 },
+    "title": { "vars": ["--text-size-title"], "kind": "px", "min": 12, "max": 28 }
+  },
+  "shape": {
+    "windowRadius": { "vars": ["--radius-window"], "kind": "px", "min": 0, "max": 16 },
+    "controlRadius": { "vars": ["--radius-control"], "kind": "px", "min": 0, "max": 12 }
+  },
+  "spacing": {
+    "rowPadding": { "vars": ["--row-padding-y"], "kind": "px", "min": 0, "max": 16 },
+    "rowHeight": { "vars": ["--row-min-height"], "kind": "px", "min": 0, "max": 64 },
+    "rowGap": { "vars": ["--row-gap"], "kind": "px", "min": 0, "max": 12 },
+    "padding": { "vars": ["--window-padding"], "kind": "px", "min": 4, "max": 24 }
+  }
+}

@@ -17,6 +17,7 @@ mod registry;
 mod reminders;
 mod settings;
 mod settings_window;
+mod skins;
 mod store;
 mod sync;
 mod toasts;
@@ -317,6 +318,62 @@ fn dismiss_settings_problem(app: AppHandle) {
     app::dismiss_settings_problem(&app);
 }
 
+/// What the page applies for the skin in use: CSS variables, already checked.
+#[tauri::command]
+fn skin_look(app: AppHandle) -> skins::SkinLook {
+    app::skin_look(&app)
+}
+
+/// The built-in skins, then the installed ones by name, broken files included
+/// with their problem. Off the main thread: it reads the skins folder.
+#[tauri::command]
+async fn list_skins(app: AppHandle) -> Vec<skins::SkinSummary> {
+    app::list_skins(&app)
+}
+
+/// Puts a skin in use. The error is a message for the user, and then the look in use stays.
+#[tauri::command]
+fn set_skin(app: AppHandle, id: String) -> Result<skins::SkinLook, String> {
+    app::set_skin(&app, &id)
+}
+
+/// Checks a skin file and copies it into the skins folder. The error is a
+/// message for the user, and then nothing has changed.
+#[tauri::command]
+fn install_skin(app: AppHandle, path: String) -> Result<skins::Installed, String> {
+    app::install_skin(&app, &path)
+}
+
+/// Asks for a skin file with Windows' open-file dialog, over the settings window.
+#[tauri::command]
+async fn pick_skin_file(app: AppHandle) -> Result<Option<String>, String> {
+    let owner = app
+        .get_webview_window(settings_window::LABEL)
+        .and_then(|window| window.hwnd().ok())
+        .map_or(0, |hwnd| hwnd.0 as isize);
+    skins::pick_file(owner).await
+}
+
+/// Removes an installed skin; Default is put in use first if it was the one in use.
+#[tauri::command]
+fn remove_skin(app: AppHandle, id: String) -> Result<(), String> {
+    app::remove_skin(&app, &id)
+}
+
+/// Opens the skins folder in Explorer, making it first if there is none yet.
+#[tauri::command]
+async fn open_skins_folder(app: AppHandle) -> Result<(), String> {
+    let folder = app.state::<app::AppState>().skins_dir().to_path_buf();
+    std::fs::create_dir_all(&folder).map_err(|error| format!("The skins folder could not be made ({error})."))?;
+    skins::open_folder(&folder).await
+}
+
+/// The user has read that the chosen skin could not be loaded.
+#[tauri::command]
+fn dismiss_skin_notice(app: AppHandle) {
+    app::dismiss_skin_notice(&app);
+}
+
 fn main() {
     // Before anything else starts, and without passing it to a copy that is
     // running: the uninstaller has closed that copy by now.
@@ -374,7 +431,15 @@ fn main() {
             open_settings,
             settings_ready,
             settings_close,
-            dismiss_settings_problem
+            dismiss_settings_problem,
+            skin_look,
+            list_skins,
+            set_skin,
+            install_skin,
+            pick_skin_file,
+            remove_skin,
+            open_skins_folder,
+            dismiss_skin_notice
         ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {
@@ -455,17 +520,33 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let settings_path = config_dir.join("settings.json");
-    let loaded = settings::load(&settings_path);
+    let mut loaded = settings::load(&settings_path);
     if let Some(problem) = &loaded.problem {
         eprintln!("settings: {problem}");
     }
+    // Installed skins sit beside the settings, so a mock run has its own.
+    let skins_dir = config_dir.join("skins");
+    let skin = skins::start(&skins_dir, &loaded.settings.skin);
+    if let Some(notice) = &skin.notice {
+        eprintln!("skins: {notice}");
+    }
+    if skin.reset {
+        // Default from now on, until the user chooses again. A file that only
+        // could not be read this time keeps the choice for the next start.
+        loaded.settings.skin = skin.id.clone();
+        if loaded.writable {
+            if let Err(error) = settings::save(&settings_path, &loaded.settings) {
+                eprintln!("settings: could not save {}: {error}", settings_path.display());
+            }
+        }
+    }
+    let glass_tint = effects::tint_with(skin.skin.tint, skins::effective_glass(loaded.settings.opacity, skin.skin.glass));
     let locked = loaded.settings.locked;
-    let opacity = loaded.settings.opacity;
     let (reminders_on, reminder_lead) = (loaded.settings.reminders, loaded.settings.reminder_lead);
 
     let cache_path = cache_dir.join("cache.json");
     app.manage(SyncEngine::new(cache_path, loaded.settings.view.filter_query())?);
-    app.manage(app::AppState::new(loaded, settings_path));
+    app.manage(app::AppState::new(loaded, settings_path, skins_dir, skin));
     // Windows shows notifications under the app ID of the Start menu shortcut
     // that setup makes, which is the identifier (Tauri's template sets it).
     let app_id = app.config().identifier.clone();
@@ -488,7 +569,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         .build()?;
     let hwnd = window.hwnd()?.0 as isize;
 
-    let backdrop = effects::apply(hwnd, effects::Backdrop::from_env(), effects::tint_at(opacity));
+    let backdrop = effects::apply(hwnd, effects::Backdrop::from_env(), glass_tint);
     app.state::<app::AppState>().attach_widget(hwnd, backdrop);
     app::apply_text_size(app);
     app::lay_out(app);

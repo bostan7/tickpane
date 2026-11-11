@@ -29,7 +29,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_NCDESTROY, WM_STYLECHANGING, WS_EX_APPWINDOW, WS_EX_TOOLWINDOW, WS_VISIBLE,
 };
 
-use crate::effects::{self, Backdrop, Tint};
+use crate::effects::{self, Backdrop};
 use crate::geometry::{self, Monitor};
 use crate::win::{self, Rect};
 
@@ -50,10 +50,6 @@ const MARGIN: f64 = 16.0;
 /// How far down the free part of the screen the popup sits: above the middle,
 /// where the eye already is, and clear of most dialogs.
 const TOP_FRACTION: f64 = 0.24;
-
-/// The widget's glass, only denser: the popup lies over application windows,
-/// which may be white, where the widget only ever has the wallpaper behind it.
-const TINT: Tint = Tint { red: 20, green: 20, blue: 24, alpha: 0xD9 };
 
 /// Window classes of the desktop and the taskbar.
 const SHELL_CLASSES: [&str; 4] = ["Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"];
@@ -94,7 +90,10 @@ pub fn create(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let raw = window.hwnd()?.0 as isize;
     let hwnd = win::hwnd(raw);
 
-    effects::apply(raw, Backdrop::from_env(), TINT);
+    // The widget's glass in the skin's colour, only denser: the popup lies over
+    // application windows, which may be white, where the widget only ever has
+    // the wallpaper behind it. A new skin re-tints it (app::retint_popups).
+    effects::apply(raw, Backdrop::from_env(), effects::popup_tint());
     unsafe {
         if SetWindowSubclass(hwnd, Some(popup_proc), SUBCLASS_ID, 0) == 0 {
             return Err("could not hook the quick-add window".into());

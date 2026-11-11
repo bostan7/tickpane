@@ -64,13 +64,13 @@
 
   h2 {
     margin: 0;
-    font-size: 14px;
+    font-size: calc(var(--text-size) + 1px);
     font-weight: 600;
   }
 
   p {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     color: var(--text-2);
   }
 
@@ -85,7 +85,7 @@
     border: 0;
     border-radius: var(--radius-control);
     background: var(--accent);
-    color: #0b1220;
+    color: var(--on-accent);
     font-weight: 600;
     cursor: default;
     transition: filter 120ms ease;

@@ -1,6 +1,7 @@
 //! Window chrome: the blurred backdrop, rounded corners, and a few DWM manners.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 
 use serde::Serialize;
 use windows_sys::Win32::Foundation::HWND;
@@ -83,11 +84,54 @@ pub struct Tint {
 
 pub const DEFAULT_TINT: Tint = Tint { red: 20, green: 20, blue: 24, alpha: 0x99 };
 
+/// A colour without transparency, such as a skin's glass colour.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Rgb {
+    pub red: u8,
+    pub green: u8,
+    pub blue: u8,
+}
+
+/// The colour of the glass the widget has always had.
+pub const DEFAULT_RGB: Rgb = Rgb { red: DEFAULT_TINT.red, green: DEFAULT_TINT.green, blue: DEFAULT_TINT.blue };
+
+/// How dense the glass of the windows that lie over application windows is
+/// (the quick-add popup, the settings window): denser than the widget's,
+/// since what is behind them may be white.
+const POPUP_ALPHA: u8 = 0xD9;
+
+/// The skin's glass colour, for the windows that are created after the skin
+/// was chosen. Packed as 0x00RRGGBB.
+static POPUP_COLOUR: AtomicU32 = AtomicU32::new(pack(DEFAULT_RGB));
+
+const fn pack(rgb: Rgb) -> u32 {
+    (rgb.red as u32) << 16 | (rgb.green as u32) << 8 | rgb.blue as u32
+}
+
 /// The widget's tint at an opacity given in percent: 100 is the solid colour,
-/// and 60 is the tint the widget has always had.
+/// and 60 is the tint the widget has always had. The Default skin's glass;
+/// the app itself goes through `tint_with` with the skin's colour.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn tint_at(opacity: u8) -> Tint {
+    tint_with(DEFAULT_RGB, opacity)
+}
+
+/// A tint of the given colour at an opacity given in percent, as `tint_at`.
+pub fn tint_with(rgb: Rgb, opacity: u8) -> Tint {
     let alpha = (u32::from(opacity.min(100)) * 255 + 50) / 100;
-    Tint { alpha: alpha as u8, ..DEFAULT_TINT }
+    Tint { red: rgb.red, green: rgb.green, blue: rgb.blue, alpha: alpha as u8 }
+}
+
+/// Sets the glass colour of the popup windows to the skin's.
+pub fn set_popup_colour(rgb: Rgb) {
+    POPUP_COLOUR.store(pack(rgb), Relaxed);
+}
+
+/// The tint of the quick-add popup and the settings window: the skin's glass
+/// colour, densely.
+pub fn popup_tint() -> Tint {
+    let packed = POPUP_COLOUR.load(Relaxed);
+    Tint { red: (packed >> 16) as u8, green: (packed >> 8) as u8, blue: packed as u8, alpha: POPUP_ALPHA }
 }
 
 /// Changes the tint of a backdrop that is already in place. The backdrops
@@ -214,6 +258,25 @@ mod tests {
         // More than everything is still everything.
         assert_eq!(tint_at(250).alpha, 255);
         assert!((20..=100).map(|percent| tint_at(percent).alpha).is_sorted());
+    }
+
+    #[test]
+    fn a_skin_colours_the_glass_at_the_same_density() {
+        let tint = tint_with(Rgb { red: 243, green: 241, blue: 236 }, 75);
+        assert_eq!((tint.red, tint.green, tint.blue, tint.alpha), (243, 241, 236, 191));
+        let default = tint_with(DEFAULT_RGB, 60);
+        assert_eq!((default.red, default.green, default.blue, default.alpha), (20, 20, 24, 0x99));
+    }
+
+    #[test]
+    fn the_popups_take_the_skin_colour_and_keep_their_density() {
+        // The default is the colour the popups always had.
+        let before = popup_tint();
+        assert_eq!((before.red, before.green, before.blue, before.alpha), (20, 20, 24, 0xD9));
+        set_popup_colour(Rgb { red: 1, green: 2, blue: 3 });
+        let after = popup_tint();
+        assert_eq!((after.red, after.green, after.blue, after.alpha), (1, 2, 3, 0xD9));
+        set_popup_colour(DEFAULT_RGB);
     }
 
     #[test]

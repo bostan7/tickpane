@@ -1,0 +1,95 @@
+//! The two places skins meet the Windows shell: an open-file dialog to choose
+//! a skin file, and Explorer showing the skins folder.
+//!
+//! Both run on a thread of their own, set up for COM the way the shell asks
+//! (single-threaded apartment), so that the thread that draws the windows is
+//! never held up. Nothing is ever passed through a command line.
+
+use std::ffi::c_void;
+use std::os::windows::ffi::OsStrExt;
+use std::path::Path;
+use std::ptr::{null, null_mut};
+
+use windows::core::w;
+use windows::Win32::Foundation::HWND;
+use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
+use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
+use windows::Win32::UI::Shell::{
+    FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
+    SIGDN_FILESYSPATH,
+};
+use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
+use windows_sys::Win32::UI::Shell::ShellExecuteW;
+use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+use crate::win::{self, RawHwnd};
+
+/// What the dialog returns when the user cancels it: HRESULT_FROM_WIN32(ERROR_CANCELLED).
+const CANCELLED: u32 = 0x8007_04C7;
+/// ShellExecute returns a number above this when it worked.
+const SHELL_EXECUTE_FAILED: isize = 32;
+
+/// Asks the user for a skin file with Windows' open-file dialog, owned by
+/// `owner` (0 for none) so that it stays in front of it. `None` when the user
+/// cancels; an error, as a message for the user, when the dialog fails.
+pub async fn pick_file(owner: RawHwnd) -> Result<Option<String>, String> {
+    on_shell_thread(move || unsafe { show_dialog(owner) }).await.map_err(|error| {
+        eprintln!("skins: the file dialog failed: {error}");
+        format!("The file dialog could not be shown ({error}).")
+    })
+}
+
+unsafe fn show_dialog(owner: RawHwnd) -> Result<Option<String>, String> {
+    let failed = |error: windows::core::Error| error.message();
+    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.map_err(failed)?;
+    unsafe {
+        let options = dialog.GetOptions().map_err(failed)?;
+        dialog
+            .SetOptions(options | FOS_FILEMUSTEXIST | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR)
+            .map_err(failed)?;
+        let filters = [COMDLG_FILTERSPEC { pszName: w!("Tickpane skins"), pszSpec: w!("*.tickpane-skin.json;*.json") }];
+        dialog.SetFileTypes(&filters).map_err(failed)?;
+        dialog.SetTitle(w!("Install a skin")).map_err(failed)?;
+        let owner = (owner != 0).then_some(HWND(owner as *mut c_void));
+        if let Err(error) = dialog.Show(owner) {
+            return if error.code().0 as u32 == CANCELLED { Ok(None) } else { Err(failed(error)) };
+        }
+        let item = dialog.GetResult().map_err(failed)?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0 as *const c_void));
+        path.map(Some).map_err(|_| "the chosen path is not valid text".to_string())
+    }
+}
+
+/// Opens a folder in Explorer.
+pub async fn open_folder(path: &Path) -> Result<(), String> {
+    let mut folder: Vec<u16> = path.as_os_str().encode_wide().collect();
+    folder.push(0);
+    on_shell_thread(move || {
+        let verb = win::wide("open");
+        let result = unsafe {
+            ShellExecuteW(null_mut(), verb.as_ptr(), folder.as_ptr(), null(), null(), SW_SHOWNORMAL)
+        } as isize;
+        if result > SHELL_EXECUTE_FAILED {
+            Ok(())
+        } else {
+            Err(format!("Windows could not open the skins folder (error {result})."))
+        }
+    })
+    .await
+}
+
+async fn on_shell_thread<T: Send + 'static>(work: impl FnOnce() -> Result<T, String> + Send + 'static) -> Result<T, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let com = unsafe { CoInitializeEx(null(), (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32) };
+        let result = work();
+        // Only what succeeded is undone; a failure left nothing to undo.
+        if com >= 0 {
+            unsafe { CoUninitialize() };
+        }
+        result
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}

@@ -14,7 +14,7 @@ widget counts what you completed today.
 > Tickpane is an independent project. It is not affiliated with, endorsed by, or
 > sponsored by Doist, the makers of Todoist.
 
-**Status:** version 0.8.0, for Windows 11 (Windows 10 has not been tried).
+**Status:** version 0.9.0, for Windows 11 (Windows 10 has not been tried).
 Todoist stays the only place your tasks are kept: Tickpane reads them from
 Todoist, sends every change there, and keeps only a copy for when Todoist
 cannot be reached.
@@ -29,6 +29,7 @@ cannot be reached.
 - [Peeking at your list](#peeking-at-your-list)
 - [Reminders](#reminders)
 - [Settings](#settings)
+- [Skins](#skins)
 - [Where your data is kept](#where-your-data-is-kept)
 - [Disconnecting and uninstalling](#disconnecting-and-uninstalling)
 - [Troubleshooting](#troubleshooting)
@@ -38,7 +39,7 @@ cannot be reached.
 
 ## Installing
 
-Run the setup file, `Tickpane_0.8.0_x64-setup.exe`. It installs Tickpane for
+Run the setup file, `Tickpane_0.9.0_x64-setup.exe`. It installs Tickpane for
 your Windows account only and does not need administrator rights.
 
 1. **Welcome.** The box **Start Tickpane with Windows** decides whether Windows
@@ -70,7 +71,7 @@ they are not kept in the program's folder (see
 The setup file is not signed with a code-signing certificate. When it came from
 the internet (a download, an email attachment, a chat, a cloud folder), Windows
 SmartScreen may stop it with a blue window titled "Windows protected your PC".
-Click **More info**, check that the app is `Tickpane_0.8.0_x64-setup.exe` and
+Click **More info**, check that the app is `Tickpane_0.9.0_x64-setup.exe` and
 the publisher "Unknown publisher", and click **Run anyway**. Your browser may
 also ask before it keeps the download. A setup file you built on the same PC is
 not stopped.
@@ -90,7 +91,7 @@ uninstaller; leave its box **Delete the application data** unticked, as it is,
 and press **Uninstall**, then **Close**, and Setup carries on in the same
 folder: the one you chose the first time, which the folder page suggests again.
 
-Setup can also run without its pages: `Tickpane_0.8.0_x64-setup.exe /S`
+Setup can also run without its pages: `Tickpane_0.9.0_x64-setup.exe /S`
 installs into the suggested folder, or the earlier one when updating; start
 with Windows follows the same rule as the box, and it makes no desktop
 shortcut (one made earlier stays). `/D=C:\Some\Folder` (last, without quotes)
@@ -313,7 +314,7 @@ and the project, for example "9:30 AM · Work". It stays on the screen until you
 answer it:
 
 <p align="center">
-  <img src="docs/screenshots/reminder.png" width="400" alt="A Tickpane reminder in the corner of the screen: Call the dentist for a check-up, 5:52 PM, Personal, with Done and Snooze 10 min">
+  <img src="docs/screenshots/reminder.png" width="400" alt="A Tickpane reminder in the corner of the screen: Call the dentist for a check-up, 8:25 PM, Personal, with Done and Snooze 10 min">
 </p>
 
 - **Done** completes the task the way ticking it in the widget does: the
@@ -374,7 +375,7 @@ cover the widget, press Win+D to see the desktop, then click "Tickpane
 settings" in the taskbar.
 
 <p align="center">
-  <img src="docs/screenshots/settings.png" width="400" alt="The settings window: the two hotkeys, glass opacity, width, text size, compact, reminders and start with Windows">
+  <img src="docs/screenshots/settings.png" width="400" alt="The settings window: the two hotkeys, glass opacity, width, text size, compact and the first skins">
 </p>
 
 - **Hotkeys**: see [Changing the hotkeys](#changing-the-hotkeys) below.
@@ -450,6 +451,21 @@ Ctrl+Alt+W was chosen for peeking because AltGr+W types nothing on the
 Romanian (Standard) and the UK English keyboards, where AltGr+L types "ł" and
 AltGr+D "đ".
 
+## Skins
+
+Tickpane comes with four skins: Default (the dark smoked glass), Midnight (deep
+blue), Paper (light, for light wallpapers) and High contrast.
+
+<p align="center">
+  <img src="docs/screenshots/skins.png" width="720" alt="The widget in the Midnight, Paper and High contrast skins">
+</p>
+
+Choose one in
+Settings, under Skin. To add one, use Install a skin… in the same place, or drop
+a `.tickpane-skin.json` file on the settings window. A skin is one JSON file
+with colours, glass, font, shape and spacing values, and no code. The guide for
+writing one is [docs/skins.md](docs/skins.md).
+
 ## Where your data is kept
 
 | What | Where |
@@ -457,6 +473,7 @@ AltGr+D "đ".
 | The program | `%LOCALAPPDATA%\Tickpane`, or the folder you chose: `tickpane.exe` and `uninstall.exe` |
 | API token | Windows Credential Manager (Control Panel → Credential Manager → Windows Credentials), entry "Tickpane: Todoist API token" |
 | Position, lock state, last view and the settings | `%APPDATA%\com.bostan7.tickpane\settings.json` |
+| Installed skins (the files as you installed them) | `%APPDATA%\com.bostan7.tickpane\skins` |
 | Last known tasks, and the tasks completed in the widget in the last two days (plain text, for offline use and for "done today") | `%LOCALAPPDATA%\com.bostan7.tickpane\cache.json` |
 | Which reminders were shown, and snoozed ones (task ids and times; a snoozed one also its name) | `%LOCALAPPDATA%\com.bostan7.tickpane\reminders.json` |
 | The web view's own files | `%LOCALAPPDATA%\com.bostan7.tickpane\EBWebView` |
@@ -492,10 +509,10 @@ registry.
 Its first page has a box, **Delete the application data**, which is not
 ticked:
 
-- **Not ticked**: your settings, the copy of your tasks and the token stay on
-  this PC. A later install of Tickpane picks them up as they were.
-- **Ticked**: they go too: the two `com.bostan7.tickpane` folders named above,
-  and the token, which Tickpane removes from Credential Manager itself, the
+- **Not ticked**: your settings, the copy of your tasks, your installed skins
+  and the token stay on this PC. A later install of Tickpane picks them up as they were.
+- **Ticked**: they go too: the two `com.bostan7.tickpane` folders named above
+  (the installed skins with them), and the token, which Tickpane removes from Credential Manager itself, the
   same way **Disconnect** does. **Show details** in the uninstaller then
   lists "Removed the Todoist token from Windows Credential Manager."
 
@@ -580,7 +597,7 @@ To build the installer:
 npm run tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.8.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.9.0_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
@@ -662,7 +679,7 @@ the top.
   identifier, program file and startup entry ("Tickpane (mock API)"), and the
   stand-in's address built into its program (`TICKPANE_BUILT_IN_API_BASE`,
   which only debug builds read), so a copy it installs uses the stand-in
-  however it is started. `-Build` makes two versions (0.7.0 and 0.8.0); without
+  however it is started. `-Build` makes two versions (0.9.0 and 0.9.1); without
   switches it installs into a folder of its own over a copy run from another
   folder, starts the installed copy as Windows would at sign-in, updates it
   without being told the folder, tries the startup entry in each state and

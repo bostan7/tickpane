@@ -1,7 +1,7 @@
 //! App state and the actions the tray, the pages and Windows can trigger.
 //! Everything here runs on the main (UI) thread.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
 use std::sync::{Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
@@ -11,13 +11,14 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager};
 
 use crate::credentials;
 use crate::desktop_pin::{self, PinEvent, PinStatus};
-use crate::effects::{self, Backdrop};
+use crate::effects::{self, Backdrop, Tint};
 use crate::geometry::{self, SavedGeometry};
 use crate::hotkey::{self, Action, HotkeyEvent, HotkeyStatus};
 use crate::quick_add;
 use crate::reminders::Reminders;
 use crate::settings::{self, Loaded, Settings, View};
 use crate::settings_window;
+use crate::skins::{self, Skin, SkinLook, SkinSummary};
 use crate::sync::SyncEngine;
 use crate::todoist;
 use crate::tray::TrayHandles;
@@ -27,6 +28,8 @@ pub const WIDGET_LABEL: &str = "widget";
 const UI_STATE_EVENT: &str = "ui-state";
 /// Tells the widget's page which task to open, when a reminder is clicked.
 const REVEAL_TASK_EVENT: &str = "reveal-task";
+/// Tells every page the skin has changed, with what to apply (`SkinLook`).
+const SKIN_CHANGED_EVENT: &str = "skin-changed";
 
 /// How many tasks are due, as the widget's page counts them for its Today
 /// view, and how many were completed today.
@@ -38,9 +41,20 @@ pub struct DueCounts {
     pub done: u32,
 }
 
+/// The skin in use and its id.
+struct ActiveSkin {
+    id: String,
+    skin: Skin,
+}
+
 pub struct AppState {
     settings: Mutex<Settings>,
     settings_path: PathBuf,
+    /// Where installed skins are kept, beside the settings file.
+    skins_dir: PathBuf,
+    skin: Mutex<ActiveSkin>,
+    /// Why the chosen skin could not be loaded at startup, until the user has read it.
+    skin_notice: Mutex<Option<String>>,
     /// False while a settings file that could not be read is still in place.
     /// It is the user's to repair, so nothing is written over it.
     settings_writable: bool,
@@ -56,10 +70,14 @@ pub struct AppState {
 }
 
 impl AppState {
-    pub fn new(loaded: Loaded, settings_path: PathBuf) -> Self {
+    pub fn new(loaded: Loaded, settings_path: PathBuf, skins_dir: PathBuf, start: skins::Start) -> Self {
+        effects::set_popup_colour(start.skin.tint);
         AppState {
             settings: Mutex::new(loaded.settings),
             settings_path,
+            skins_dir,
+            skin: Mutex::new(ActiveSkin { id: start.id, skin: start.skin }),
+            skin_notice: Mutex::new(start.notice),
             settings_writable: loaded.writable,
             settings_problem: Mutex::new(loaded.problem),
             widget: AtomicIsize::new(0),
@@ -85,6 +103,22 @@ impl AppState {
 
     fn backdrop(&self) -> Backdrop {
         self.backdrop.get().copied().unwrap_or(Backdrop::None)
+    }
+
+    pub fn skins_dir(&self) -> &Path {
+        &self.skins_dir
+    }
+
+    /// How dense the widget's glass is drawn, in percent: the user's opacity
+    /// and the skin's own density together.
+    pub fn glass_opacity(&self) -> u8 {
+        skins::effective_glass(self.settings().opacity, held(&self.skin).skin.glass)
+    }
+
+    /// The widget's tint: the skin's glass colour at the density in use.
+    pub fn glass_tint(&self) -> Tint {
+        let colour = held(&self.skin).skin.tint;
+        effects::tint_with(colour, self.glass_opacity())
     }
 }
 
@@ -112,8 +146,12 @@ pub struct UiState {
     pub peek_hotkey: HotkeyStatus,
     /// The widget is in front of the windows for a look, until Esc or a click elsewhere.
     pub peeking: bool,
-    /// How dense the widget's glass is, in percent.
+    /// How dense the widget's glass is, in percent: the user's slider.
     pub opacity: u8,
+    /// How dense the glass is drawn, in percent: the slider and the skin together.
+    pub glass_opacity: u8,
+    /// Why the chosen skin could not be loaded at startup, until the user has read this.
+    pub skin_notice: Option<String>,
     /// The size of what the widget shows, in percent of the normal size.
     pub text_size: u16,
     /// The widget is folded down to its title and a count of its tasks.
@@ -148,6 +186,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
     let settings = state.settings();
     let counts = *held(&state.counts);
     let settings_problem = held(&state.settings_problem).clone();
+    let skin_notice = held(&state.skin_notice).clone();
     UiState {
         locked: settings.locked,
         visible: settings.visible,
@@ -162,6 +201,8 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         peek_hotkey: hotkey::status(Action::Peek),
         peeking: desktop_pin::is_peeking(),
         opacity: settings.opacity,
+        glass_opacity: state.glass_opacity(),
+        skin_notice,
         text_size: settings.text_size,
         compact: settings.compact,
         width: settings.geometry.as_ref().map_or(geometry::DEFAULT_WIDTH, |saved| saved.width),
@@ -238,7 +279,84 @@ pub fn set_opacity(app: &AppHandle, opacity: u8, keep: bool) {
     let opacity = settings::clamp_opacity(opacity);
     change(app, keep, |settings| settings.opacity = opacity);
     let state = app.state::<AppState>();
-    effects::set_tint(state.widget.load(Relaxed), state.backdrop(), effects::tint_at(opacity));
+    effects::set_tint(state.widget.load(Relaxed), state.backdrop(), state.glass_tint());
+    broadcast(app);
+}
+
+/// What the pages apply for the skin in use.
+pub fn skin_look(app: &AppHandle) -> SkinLook {
+    let state = app.state::<AppState>();
+    let active = held(&state.skin);
+    active.skin.look(&active.id)
+}
+
+/// Every skin on offer, the installed ones read from the skins folder.
+pub fn list_skins(app: &AppHandle) -> Vec<SkinSummary> {
+    skins::list(app.state::<AppState>().skins_dir())
+}
+
+/// Switches to a skin: it is loaded and checked first, and if it cannot be
+/// used, the error says why and the look in use stays.
+pub fn set_skin(app: &AppHandle, id: &str) -> Result<SkinLook, String> {
+    let skin = skins::load(app.state::<AppState>().skins_dir(), id)?;
+    Ok(use_skin(app, id.to_string(), skin))
+}
+
+/// Puts a checked skin in use: saved in the settings, the glass re-tinted,
+/// and every page told.
+fn use_skin(app: &AppHandle, id: String, skin: Skin) -> SkinLook {
+    let state = app.state::<AppState>();
+    let look = skin.look(&id);
+    effects::set_popup_colour(skin.tint);
+    *held(&state.skin) = ActiveSkin { id: id.clone(), skin };
+    update(app, |settings| settings.skin = id);
+    effects::set_tint(state.widget.load(Relaxed), state.backdrop(), state.glass_tint());
+    retint_popups(app);
+    if let Err(error) = app.emit(SKIN_CHANGED_EVENT, look.clone()) {
+        eprintln!("could not send the skin to the pages: {error}");
+    }
+    broadcast(app);
+    look
+}
+
+/// The quick-add popup and the settings window take the skin's glass colour too.
+fn retint_popups(app: &AppHandle) {
+    for label in [quick_add::LABEL, settings_window::LABEL] {
+        if let Some(hwnd) = app.get_webview_window(label).and_then(|window| window.hwnd().ok()) {
+            effects::set_tint(hwnd.0 as isize, Backdrop::from_env(), effects::popup_tint());
+        }
+    }
+}
+
+/// Installs a skin file into the skins folder. When it replaces the skin in
+/// use, the new version is put in use at once.
+pub fn install_skin(app: &AppHandle, path: &str) -> Result<skins::Installed, String> {
+    let state = app.state::<AppState>();
+    let installed = skins::install(state.skins_dir(), Path::new(path))?;
+    let active = held(&state.skin).id.clone();
+    if active == installed.skin.id {
+        if let Ok(skin) = skins::load(state.skins_dir(), &active) {
+            use_skin(app, active, skin);
+        }
+    }
+    Ok(installed)
+}
+
+/// Removes an installed skin. If it is the one in use, Default is put in use first.
+pub fn remove_skin(app: &AppHandle, id: &str) -> Result<(), String> {
+    let state = app.state::<AppState>();
+    if id.starts_with("builtin:") {
+        return Err("Built-in skins cannot be removed.".into());
+    }
+    if held(&state.skin).id == id {
+        use_skin(app, skins::DEFAULT_ID.to_string(), skins::default_skin());
+    }
+    skins::remove(state.skins_dir(), id)
+}
+
+/// The user has read that the chosen skin could not be loaded.
+pub fn dismiss_skin_notice(app: &AppHandle) {
+    *held(&app.state::<AppState>().skin_notice) = None;
     broadcast(app);
 }
 

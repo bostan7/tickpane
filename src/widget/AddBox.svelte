@@ -111,7 +111,7 @@
 <style>
   /* The variables let the quick-add popup, which shows this box larger, set its own measures. */
   .add {
-    padding: var(--add-padding, 0 18px 8px);
+    padding: var(--add-padding, 0 var(--window-padding) 8px);
   }
 
   .row {
@@ -167,7 +167,7 @@
   .note {
     margin: 5px 1px 0;
     overflow: hidden;
-    font-size: var(--add-note-size, 11.5px);
+    font-size: var(--add-note-size, var(--text-size-smaller));
     color: var(--text-2);
     text-overflow: ellipsis;
     white-space: nowrap;

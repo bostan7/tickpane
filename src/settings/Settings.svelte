@@ -33,6 +33,7 @@
   } from "../lib/backend";
   import ConnectPanel from "../widget/ConnectPanel.svelte";
   import HotkeyField from "./HotkeyField.svelte";
+  import SkinPicker from "./SkinPicker.svelte";
   import Toggle from "./Toggle.svelte";
 
   let ui = $state<UiState | null>(null);
@@ -283,6 +284,8 @@
         </div>
         <p class="note quiet">To move the widget or change its height, unlock it and drag.</p>
       </section>
+
+      <SkinPicker notice={ui.skinNotice} />
 
       <section aria-labelledby="reminders-heading">
         <h2 id="reminders-heading">Reminders</h2>

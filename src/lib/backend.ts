@@ -58,8 +58,15 @@ export interface UiState {
   peekHotkey: HotkeyStatus;
   /** The widget is in front of the windows for a look, with the keyboard, until Esc or a click elsewhere. */
   peeking: boolean;
-  /** How dense the widget's glass is, in percent: 100 is a solid colour. */
+  /** How dense the widget's glass is, in percent: 100 is a solid colour. The user's slider. */
   opacity: number;
+  /**
+   * How dense the glass is drawn, 0 to 100: the slider and the skin's own
+   * density together. The page sets `--glass-opacity` from this, divided by 100.
+   */
+  glassOpacity: number;
+  /** Why the chosen skin could not be loaded at startup, until it is dismissed. */
+  skinNotice: string | null;
   /** The size of what the widget shows, in percent of the normal size. */
   textSize: number;
   /** The widget is folded down to its title and a count of its tasks. */
@@ -174,6 +181,41 @@ export interface DoneToday {
   staleSince: number | null;
   /** False until Todoist has been asked once: there is no count to show yet. */
   ready: boolean;
+}
+
+/**
+ * What a page applies for the skin in use. Mirrors `SkinLook` in
+ * src-tauri/src/skins.rs. `vars` holds only names from
+ * src/lib/skin-variables.json, in the forms the backend emits; the page checks
+ * both again before setting them.
+ */
+export interface SkinLook {
+  id: string;
+  name: string;
+  vars: Record<string, string>;
+}
+
+/** One skin on offer. Mirrors `SkinSummary` in src-tauri/src/skins.rs. */
+export interface SkinSummary {
+  /** `builtin:<name>` or `installed:<file name>`. */
+  id: string;
+  /** For a broken file, its file name. */
+  name: string;
+  author: string;
+  version: string;
+  description: string | null;
+  builtIn: boolean;
+  /** For a live preview; empty for a broken file. */
+  vars: Record<string, string>;
+  /** What is wrong with a broken file in the skins folder, as sentences for the user. */
+  problem: string | null;
+}
+
+/** What `installSkin` did. */
+export interface InstalledSkin {
+  skin: SkinSummary;
+  /** A skin of the same name was there already and has been replaced. */
+  updated: boolean;
 }
 
 /** Tasks that had been hidden as done are back, because completing them failed. */
@@ -291,6 +333,29 @@ export const glassNote = () => invoke<string | null>("glass_note");
 export const disconnectAccount = () => invoke<string | null>("disconnect");
 export const dismissSettingsProblem = () => invoke<void>("dismiss_settings_problem");
 
+// Skins.
+/** The skin in use, for a page to apply as it starts; later changes come as `onSkinChanged`. */
+export const skinLook = () => invoke<SkinLook>("skin_look");
+/** The built-in skins, then the installed ones by name, broken files included. */
+export const listSkins = () => invoke<SkinSummary[]>("list_skins");
+/**
+ * Puts a skin in use; every page then gets `skin-changed`. Rejects with a
+ * message for the user, and then the look in use stays.
+ */
+export const setSkin = (id: string) => invoke<SkinLook>("set_skin", { id });
+/**
+ * Checks a skin file and copies it into the skins folder (it is not put in
+ * use). Rejects with a message for the user, and then nothing has changed.
+ */
+export const installSkin = (path: string) => invoke<InstalledSkin>("install_skin", { path });
+/** Windows' open-file dialog for a skin file, over the settings window. Null when cancelled. */
+export const pickSkinFile = () => invoke<string | null>("pick_skin_file");
+/** Removes an installed skin; Default is put in use first if it was in use. Rejects with a message. */
+export const removeSkin = (id: string) => invoke<void>("remove_skin", { id });
+/** Opens the skins folder in Explorer, making it first if needed. Rejects with a message. */
+export const openSkinsFolder = () => invoke<void>("open_skins_folder");
+export const dismissSkinNotice = () => invoke<void>("dismiss_skin_notice");
+
 // The settings window.
 export const openSettings = () => invoke<void>("open_settings");
 /** Tells the backend the settings page has drawn, so it can show the window. */
@@ -316,6 +381,8 @@ export const onTaskData = on<TaskData>("tasks-data");
 export const onFilterResult = on<FilterResult | null>("filter-result");
 export const onNotice = on<Notice>("task-notice");
 export const onDoneToday = on<DoneToday>("done-today");
+/** Another skin is in use; sent to every window. */
+export const onSkinChanged = on<SkinLook>("skin-changed");
 /** A reminder was clicked: the widget is coming to the front, and this task should open. */
 export const onRevealTask = on<string>("reveal-task");
 /**

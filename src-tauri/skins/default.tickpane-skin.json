@@ -1,0 +1,8 @@
+{
+  "$schema": "../../docs/skins/tickpane-skin.schema.json",
+  "format": 1,
+  "name": "Default",
+  "author": "Tickpane",
+  "version": "1.0.0",
+  "description": "Dark smoked glass, the look Tickpane has always had."
+}

@@ -19,7 +19,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Manager, WebviewUrl, WebviewWindowBuilder};
 
-use crate::effects::{self, Backdrop, Tint};
+use crate::effects::{self, Backdrop};
 use crate::geometry::{self, Monitor};
 use crate::win::{self, RawHwnd, Rect};
 
@@ -34,10 +34,6 @@ const HEIGHT: f64 = 960.0;
 const GAP: f64 = 16.0;
 /// How long to wait for the page before showing the window regardless.
 const SHOW_TIMEOUT: Duration = Duration::from_millis(1500);
-
-/// The widget's glass, only denser, as for the quick-add popup: this window
-/// lies over application windows, which may be white.
-const TINT: Tint = Tint { red: 20, green: 20, blue: 24, alpha: 0xD9 };
 
 /// A window is being created, and a second request must not create another.
 static OPENING: AtomicBool = AtomicBool::new(false);
@@ -96,7 +92,9 @@ fn create(app: &AppHandle, widget: RawHwnd) -> tauri::Result<()> {
         .build()?;
     let raw = window.hwnd()?.0 as isize;
     app.run_on_main_thread(move || {
-        effects::apply(raw, Backdrop::from_env(), TINT);
+        // The skin's glass, only denser, as for the quick-add popup: this
+        // window lies over application windows, which may be white.
+        effects::apply(raw, Backdrop::from_env(), effects::popup_tint());
         geometry::move_to(raw, placement(widget));
     })?;
 

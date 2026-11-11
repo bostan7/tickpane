@@ -132,7 +132,7 @@
     border: 1px solid var(--hairline);
     border-radius: 999px;
     background: transparent;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     line-height: 1.4;
     color: var(--text-2);
     white-space: nowrap;
@@ -177,7 +177,7 @@
     padding: 6px;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-window);
-    background: rgba(0, 0, 0, 0.22);
+    background: var(--surface-sunken);
   }
 
   .month {
@@ -189,7 +189,7 @@
 
   .month-name {
     flex: 1;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     font-weight: 600;
     text-align: center;
   }
@@ -220,7 +220,7 @@
 
   .weekday {
     padding: 2px 0;
-    font-size: 10.5px;
+    font-size: calc(var(--text-size-caption) - 0.5px);
     color: var(--text-3);
     text-align: center;
   }
@@ -231,7 +231,7 @@
     border: 0;
     border-radius: 5px;
     background: transparent;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     font-variant-numeric: tabular-nums;
     cursor: default;
   }
@@ -251,7 +251,7 @@
 
   .day[aria-pressed="true"] {
     background: var(--accent);
-    color: #0b1220;
+    color: var(--on-accent);
     font-weight: 600;
   }
 

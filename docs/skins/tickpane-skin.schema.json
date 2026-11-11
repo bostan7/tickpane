@@ -1,0 +1,390 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "tickpane-skin.schema.json",
+  "title": "Tickpane skin",
+  "description": "A skin for Tickpane (format 1). Every key except format, name, author and version is optional; what is left out keeps the Default look. Unknown keys, null and files over 64 KiB are refused.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "format",
+    "name",
+    "author",
+    "version"
+  ],
+  "properties": {
+    "$schema": {
+      "type": "string",
+      "maxLength": 200,
+      "description": "A link to this schema, for editors. Ignored by Tickpane, never fetched."
+    },
+    "format": {
+      "const": 1,
+      "description": "The skin format. Tickpane reads format 1."
+    },
+    "name": {
+      "type": "string",
+      "description": "The skin's name, 1 to 40 characters.",
+      "maxLength": 40,
+      "pattern": "^[^<>\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff\\u202a-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]*$",
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "://"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[Uu][Rr][Ll]\\("
+          }
+        }
+      ],
+      "$comment": "At most 40 characters once trimmed; Tickpane counts after trimming."
+    },
+    "author": {
+      "type": "string",
+      "description": "Who made the skin, 1 to 60 characters.",
+      "maxLength": 60,
+      "pattern": "^[^<>\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff\\u202a-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]*$",
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "://"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[Uu][Rr][Ll]\\("
+          }
+        }
+      ],
+      "$comment": "At most 60 characters once trimmed; Tickpane counts after trimming."
+    },
+    "version": {
+      "type": "string",
+      "pattern": "^[0-9A-Za-z.+-]{1,20}$",
+      "description": "The skin's own version, like 1.0.0."
+    },
+    "description": {
+      "type": "string",
+      "description": "One or two sentences about the skin, up to 200 characters.",
+      "maxLength": 200,
+      "pattern": "^[^<>\\u0000-\\u001f\\u007f-\\u009f\\u2028\\u2029\\ufeff\\u202a-\\u202e\\u2066-\\u2069\\u200e\\u200f\\u061c]*$",
+      "allOf": [
+        {
+          "pattern": "\\S"
+        },
+        {
+          "not": {
+            "pattern": "://"
+          }
+        },
+        {
+          "not": {
+            "pattern": "[Uu][Rr][Ll]\\("
+          }
+        }
+      ],
+      "$comment": "At most 200 characters once trimmed; Tickpane counts after trimming."
+    },
+    "scheme": {
+      "$ref": "#/$defs/scheme",
+      "description": "Sets --color-scheme."
+    },
+    "colors": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "text": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --text."
+        },
+        "textMuted": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --text-2."
+        },
+        "textFaint": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --text-3."
+        },
+        "accent": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --accent."
+        },
+        "onAccent": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --on-accent."
+        },
+        "link": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --link."
+        },
+        "linkHover": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --link-hover."
+        },
+        "ok": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --ok."
+        },
+        "warn": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --warn."
+        },
+        "overdue": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --overdue."
+        },
+        "priority1": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --p1."
+        },
+        "priority2": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --p2."
+        },
+        "priority3": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --p3."
+        },
+        "hover": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --fill-hover."
+        },
+        "selected": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --fill-active."
+        },
+        "focus": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --row-focus."
+        },
+        "border": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --hairline."
+        },
+        "borderStrong": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --hairline-strong."
+        },
+        "controlBorder": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --control-border."
+        },
+        "field": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --fill-sunken."
+        },
+        "panel": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --surface-raised."
+        },
+        "panelSunken": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --surface-sunken."
+        },
+        "menu": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --surface-menu, --surface-popover."
+        },
+        "inset": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --details-surface, --done-surface."
+        },
+        "insetBorder": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --details-edge, --done-edge."
+        },
+        "done": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --done-mark."
+        },
+        "track": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --track."
+        },
+        "thumb": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --thumb."
+        },
+        "thumbBorder": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --thumb-edge."
+        },
+        "tickMark": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --on-tick."
+        },
+        "sheen": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --sheen."
+        },
+        "shadow": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --shadow, --shadow-strong."
+        },
+        "scrollbar": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --scrollbar."
+        },
+        "scrollbarHover": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --scrollbar-hover."
+        }
+      }
+    },
+    "glass": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "tint": {
+          "$ref": "#/$defs/rgb",
+          "description": "Sets --solid."
+        },
+        "opacity": {
+          "type": "integer",
+          "minimum": 20,
+          "maximum": 100,
+          "description": "Sets the density of the glass at the user's normal opacity (60)."
+        }
+      }
+    },
+    "font": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "family": {
+          "$ref": "#/$defs/font",
+          "description": "Sets --font-skin."
+        },
+        "size": {
+          "type": "number",
+          "minimum": 10,
+          "maximum": 18,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --text-size."
+        },
+        "small": {
+          "type": "number",
+          "minimum": 9,
+          "maximum": 18,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --text-size-small."
+        },
+        "smaller": {
+          "type": "number",
+          "minimum": 9,
+          "maximum": 18,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --text-size-smaller."
+        },
+        "caption": {
+          "type": "number",
+          "minimum": 8,
+          "maximum": 16,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --text-size-caption."
+        },
+        "heading": {
+          "type": "number",
+          "minimum": 11,
+          "maximum": 24,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --text-size-heading."
+        },
+        "title": {
+          "type": "number",
+          "minimum": 12,
+          "maximum": 28,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --text-size-title."
+        }
+      }
+    },
+    "shape": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "windowRadius": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --radius-window."
+        },
+        "controlRadius": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 12,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --radius-control."
+        }
+      }
+    },
+    "spacing": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "rowPadding": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 16,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --row-padding-y."
+        },
+        "rowHeight": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 64,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --row-min-height."
+        },
+        "rowGap": {
+          "type": "number",
+          "minimum": 0,
+          "maximum": 12,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --row-gap."
+        },
+        "padding": {
+          "type": "number",
+          "minimum": 4,
+          "maximum": 24,
+          "$comment": "CSS pixels, at most one decimal.",
+          "description": "Sets --window-padding."
+        }
+      }
+    }
+  },
+  "$defs": {
+    "color": {
+      "type": "string",
+      "pattern": "^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{4}|[0-9A-Fa-f]{6}|[0-9A-Fa-f]{8})$",
+      "description": "#rgb, #rgba, #rrggbb or #rrggbbaa."
+    },
+    "rgb": {
+      "type": "string",
+      "pattern": "^#([0-9A-Fa-f]{3}|[0-9A-Fa-f]{6})$",
+      "description": "#rgb or #rrggbb, without transparency."
+    },
+    "font": {
+      "type": "string",
+      "minLength": 1,
+      "maxLength": 48,
+      "pattern": "^[A-Za-z0-9][A-Za-z0-9._-]*( [A-Za-z0-9._-]+)*$",
+      "description": "The name of a font installed in Windows, like Segoe UI."
+    },
+    "scheme": {
+      "enum": [
+        "dark",
+        "light"
+      ],
+      "description": "Whether the skin is dark or light, for the controls Windows draws."
+    }
+  }
+}

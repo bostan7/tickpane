@@ -5,6 +5,7 @@
     addTask,
     completeTask,
     dismissSettingsProblem,
+    dismissSkinNotice,
     endPeek,
     getData,
     getDoneToday,
@@ -183,7 +184,7 @@
   });
 
   /** Something the folded widget would otherwise keep to itself; shown as a dot with the text behind it. */
-  const foldedAlert = $derived(notice ?? ui?.settingsProblem ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? hotkeyProblem?.detail ?? null);
+  const foldedAlert = $derived(notice ?? ui?.settingsProblem ?? ui?.skinNotice ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? hotkeyProblem?.detail ?? null);
 
   /** Today's completions, the same today as the Today view's. */
   const doneToday = $derived(connected ? doneRows(done, now) : []);
@@ -233,10 +234,13 @@
     const keep = (subscription: Promise<() => void>) =>
       subscription.then((stop) => (disposed ? stop() : stops.push(stop)));
 
-    keep(onUiState((next) => (ui = next)));
-    keep(onSyncStatus((next) => (status = next)));
-    keep(onTaskData((next) => (data = next)));
-    keep(onFilterResult((next) => (filter = next)));
+    // What an event has brought before the first reading came back is newer
+    // than that reading: the first sync can end while the page starts.
+    const heard = { ui: false, status: false, data: false, filter: false };
+    keep(onUiState((next) => ((heard.ui = true), (ui = next))));
+    keep(onSyncStatus((next) => ((heard.status = true), (status = next))));
+    keep(onTaskData((next) => ((heard.data = true), (data = next))));
+    keep(onFilterResult((next) => ((heard.filter = true), (filter = next))));
     keep(onDoneToday((next) => (done = next)));
     keep(onRevealTask((id) => revealTask(id)));
     // A ticked task that could not be completed is back in the list; say why.
@@ -244,10 +248,10 @@
 
     Promise.all([getUiState(), getData(), getDoneToday()])
       .then(([initialUi, bundle, completions]) => {
-        ui = initialUi;
-        status = bundle.status;
-        data = bundle.data;
-        filter = bundle.filter;
+        if (!heard.ui) ui = initialUi;
+        if (!heard.status) status = bundle.status;
+        if (!heard.data) data = bundle.data;
+        if (!heard.filter) filter = bundle.filter;
         // Unless an update has already come in, which is newer.
         done ??= completions;
       })
@@ -561,7 +565,7 @@
   class:compact
   class:unlocked={!locked}
   class:no-backdrop={ui?.backdrop === "none"}
-  style:--glass-opacity={ui ? ui.opacity / 100 : null}
+  style:--glass-opacity={ui ? ui.glassOpacity / 100 : null}
   style:--text-scale={ui ? ui.textSize / 100 : null}
   onpointerdown={refreshOnPress}
 >
@@ -750,6 +754,18 @@
     </div>
   {/if}
 
+  {#if ui?.skinNotice}
+    <!-- Stays until it is dismissed: it says why the chosen skin is not in use. -->
+    <div class="toast problem settings-problem" role="alert">
+      <span class="toast-text">{ui.skinNotice}</span>
+      <button class="toast-button quiet" type="button" aria-label="Dismiss" title="Dismiss" onclick={() => void dismissSkinNotice()}>
+        <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+          <path d="M3 3l6 6M9 3l-6 6" />
+        </svg>
+      </button>
+    </div>
+  {/if}
+
   <footer class="footer">
     <span class="status-dot {statusLine.tone}"></span>
     <span class="status" title={peeking ? PEEK_KEYS : (status?.error ?? undefined)}>{statusLine.text}</span>
@@ -778,7 +794,7 @@
     height: 100%;
     border-radius: var(--radius-window);
     /* A faint sheen at the top edge; the acrylic backdrop supplies the body colour. */
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0, rgba(255, 255, 255, 0) 140px);
+    background: linear-gradient(180deg, var(--sheen) 0, transparent 140px);
     box-shadow: inset 0 0 0 1px var(--hairline);
     transition: box-shadow 160ms ease;
   }
@@ -797,7 +813,7 @@
     align-items: center;
     gap: 10px;
     height: 100%;
-    padding: 0 9px 0 18px;
+    padding: 0 9px 0 var(--window-padding);
   }
 
   .bar h1 {
@@ -849,7 +865,7 @@
     align-items: flex-start;
     justify-content: space-between;
     gap: 10px;
-    padding: 16px 12px 10px 18px;
+    padding: 16px 12px 10px var(--window-padding);
   }
 
   .unlocked .header {
@@ -870,7 +886,7 @@
   h1 {
     margin: 0;
     font-family: var(--font-display);
-    font-size: 17px;
+    font-size: var(--text-size-title);
     font-weight: 600;
     line-height: 1.25;
   }
@@ -879,7 +895,7 @@
     max-width: 100%;
     margin: 2px 0 0;
     overflow: hidden;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     color: var(--text-2);
     text-overflow: ellipsis;
     white-space: nowrap;
@@ -941,7 +957,7 @@
   .body {
     flex: 1;
     min-height: 0;
-    padding: 2px 18px 8px;
+    padding: 2px var(--window-padding) 8px;
     overflow-y: auto;
     scrollbar-gutter: stable;
   }
@@ -961,7 +977,7 @@
     border-bottom: 1px solid var(--hairline);
     border-radius: 0;
     background: transparent;
-    font-size: 12px;
+    font-size: var(--text-size-small);
     font-weight: 600;
     color: var(--text-2);
     text-align: left;
@@ -1021,6 +1037,9 @@
   }
 
   .rows {
+    display: flex;
+    flex-direction: column;
+    gap: var(--row-gap);
     margin: 0;
     padding: 0;
     list-style: none;
@@ -1047,14 +1066,14 @@
 
   .notice-title {
     margin: 0;
-    font-size: 14px;
+    font-size: calc(var(--text-size) + 1px);
     font-weight: 600;
     color: var(--text);
   }
 
   .notice-text {
     margin: 0;
-    font-size: 12px;
+    font-size: var(--text-size-small);
   }
 
   .pulse .notice-title {
@@ -1093,9 +1112,9 @@
     padding: 5px 6px 6px 12px;
     overflow: hidden;
     border-radius: var(--radius-control);
-    background: rgba(40, 40, 46, 0.9);
+    background: var(--surface-raised);
     box-shadow: inset 0 0 0 1px var(--hairline);
-    font-size: 12px;
+    font-size: var(--text-size-small);
   }
 
   .toast-text {
@@ -1169,8 +1188,8 @@
     display: flex;
     align-items: center;
     gap: 8px;
-    padding: 9px 18px 12px;
-    font-size: 11.5px;
+    padding: 9px var(--window-padding) 12px;
+    font-size: var(--text-size-smaller);
     color: var(--text-3);
   }
 

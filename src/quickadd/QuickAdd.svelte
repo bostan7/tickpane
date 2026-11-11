@@ -188,18 +188,18 @@
     /* The widget's sheen; the acrylic behind the window supplies the colour. The
        hairline is a little stronger than the widget's, to give the box an edge
        over a dark window. */
-    background: linear-gradient(180deg, rgba(255, 255, 255, 0.05) 0, rgba(255, 255, 255, 0) 140px);
-    box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
+    background: linear-gradient(180deg, var(--sheen) 0, transparent 140px);
+    box-shadow: inset 0 0 0 1px var(--hairline-strong);
     /* Larger type than the widget's: this is read at a glance, in the middle of something else. */
-    font-size: 15px;
+    font-size: var(--text-size-heading);
     --add-padding: 0;
-    --add-note-size: 12px;
+    --add-note-size: var(--text-size-small);
     --add-button-width: 40px;
   }
 
   /* No blur available: carry the darkness ourselves so text stays readable. */
   .card.no-backdrop {
-    background-color: rgba(22, 22, 26, 0.94);
+    background-color: rgba(var(--solid), 0.94);
   }
 
   .card :global(input) {
@@ -217,7 +217,7 @@
 
   .message-text {
     margin: 4px 0 0;
-    font-size: 12.5px;
+    font-size: calc(var(--text-size-small) + 0.5px);
     color: var(--text-2);
   }
 

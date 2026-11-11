@@ -123,7 +123,7 @@
     border-radius: var(--radius-control);
     background: transparent;
     font-family: var(--font-display);
-    font-size: 17px;
+    font-size: var(--text-size-title);
     font-weight: 600;
     line-height: 1.25;
     cursor: default;
@@ -171,8 +171,8 @@
     overflow-y: auto;
     border: 1px solid var(--hairline);
     border-radius: var(--radius-window);
-    background: rgba(38, 38, 43, 0.97);
-    box-shadow: 0 10px 28px rgba(0, 0, 0, 0.45);
+    background: var(--surface-menu);
+    box-shadow: 0 10px 28px var(--shadow-strong);
   }
 
   .menu button {
@@ -199,7 +199,7 @@
 
   .heading {
     margin: 8px 10px 3px;
-    font-size: 11px;
+    font-size: var(--text-size-caption);
     font-weight: 600;
     letter-spacing: 0.04em;
     color: var(--text-3);

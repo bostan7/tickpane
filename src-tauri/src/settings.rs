@@ -13,6 +13,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 
 use crate::geometry::SavedGeometry;
 use crate::hotkey;
+use crate::skins;
 
 /// The glass the widget has always had: 60% of the way to a solid colour.
 pub const DEFAULT_OPACITY: u8 = 60;
@@ -93,6 +94,9 @@ pub struct Settings {
     /// one of `REMINDER_LEADS`, 0 being at the time.
     #[serde(deserialize_with = "lead_or_default")]
     pub reminder_lead: u16,
+    /// The skin in use: `builtin:<name>` or `installed:<file name>` (see skins.rs).
+    #[serde(deserialize_with = "skin_or_default")]
+    pub skin: String,
 }
 
 impl Default for Settings {
@@ -111,8 +115,20 @@ impl Default for Settings {
             compact: false,
             reminders: true,
             reminder_lead: 0,
+            skin: skins::DEFAULT_ID.to_string(),
         }
     }
+}
+
+/// A skin id this version could not hold, or something that is not an id at
+/// all, is read as Default; the other settings stay.
+fn skin_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<String, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value
+        .as_ref()
+        .and_then(serde_json::Value::as_str)
+        .filter(|id| skins::is_plausible_id(id))
+        .map_or_else(|| skins::DEFAULT_ID.to_string(), str::to_string))
 }
 
 pub fn clamp_opacity(percent: u8) -> u8 {
@@ -363,6 +379,40 @@ mod tests {
         assert_eq!(read(r#"{"reminderLead":"soon"}"#), 0);
         assert_eq!(read(r#"{"reminderLead":10}"#), 10);
         assert!(REMINDER_LEADS.iter().all(|lead| nearest_lead(*lead) == *lead));
+    }
+
+    #[test]
+    fn the_skin_is_default_until_chosen_and_an_odd_one_reads_as_default() {
+        // What milestone 8 wrote: no skin.
+        let old: Settings = serde_json::from_str(r#"{"locked":true,"reminderLead":15}"#).unwrap();
+        assert_eq!(old.skin, "builtin:default");
+        assert!(old.locked);
+        assert_eq!(old.reminder_lead, 15);
+
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap().skin;
+        assert_eq!(read(r#"{"skin":"builtin:paper"}"#), "builtin:paper");
+        assert_eq!(read(r#"{"skin":"installed:my-skin"}"#), "installed:my-skin");
+        // Odd values: the default, and nothing else is lost.
+        for odd in [
+            r#""builtin:nonesuch""#,
+            r#""installed:""#,
+            r#""installed:../../secret""#,
+            r#""installed:a\\b""#,
+            r#""https://example.com/skin""#,
+            r#""""#,
+            "null",
+            "42",
+            "[1]",
+            r#"{"id":"builtin:paper"}"#,
+        ] {
+            let settings: Settings = serde_json::from_str(&format!(r#"{{"locked":true,"skin":{odd}}}"#)).unwrap();
+            assert_eq!(settings.skin, "builtin:default", "{odd}");
+            assert!(settings.locked, "{odd}");
+        }
+
+        let written = serde_json::to_string(&Settings { skin: "builtin:contrast".into(), ..Settings::default() }).unwrap();
+        assert!(written.contains(r#""skin":"builtin:contrast""#), "{written}");
+        assert!(serde_json::to_string(&Settings::default()).unwrap().contains(r#""skin":"builtin:default""#));
     }
 
     #[test]

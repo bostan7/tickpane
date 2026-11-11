@@ -12,8 +12,8 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.7.0 and
-#                                        0.8.0, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.9.0 and
+#                                        0.9.1, a minute or two each
 #   tools\installer-tests.ps1            the silent tests: a first install over a
 #                                        copy run from a build folder, an upgrade,
 #                                        the startup entry in each state, uninstall
@@ -42,8 +42,8 @@ param(
     [switch]$Cleanup,
     # The version the user has installed, and the one that updates it. Both
     # are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.7.0',
-    [string]$Second = '0.8.0',
+    [string]$First = '0.9.0',
+    [string]$Second = '0.9.1',
     [int]$CdpPort = 9222
 )
 
@@ -84,6 +84,10 @@ $settingsFile = Join-Path $env:APPDATA "$identifier\mock\settings.json"
 $cacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache.json"
 # What the reminders have announced, so that a restart does not repeat it (since 0.8.0).
 $remindersFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\reminders.json"
+# Installed skins live beside the settings (since 0.9.0); the example skin installs as forest.tickpane-skin.json.
+$skinsDir = Join-Path $env:APPDATA "$identifier\mock\skins"
+$exampleSkin = Join-Path $root 'docs\skins\example.tickpane-skin.json'
+$skinFile = Join-Path $skinsDir 'forest.tickpane-skin.json'
 # Where the installer puts the program unless told otherwise; the tests use another folder, as the user does.
 $defaultDir = Join-Path $env:LOCALAPPDATA $product
 $dataDirs = @((Join-Path $env:APPDATA $identifier), (Join-Path $env:LOCALAPPDATA $identifier))
@@ -542,10 +546,15 @@ function Test-Silent {
     Start-Copy $program 'after-upgrade' -Cdp
     Wait-Page
     $ui = Invoke-Backend 'get_ui_state'
-    Check "the updated copy is $Second, still connected to the mock with its token, settings kept" ($ui.version -eq $Second -and $ui.mockApi -and $ui.tokenEntry -eq $tokenEntry -and $ui.opacity -eq 35) "$($ui.version), $($ui.tokenEntry), opacity $($ui.opacity)"
+    # The page shows Cargo's version, which -Build does not change (only the
+    # installer's, from tauri.conf.json), so it is compared with Cargo.toml's.
+    $cargoVersion = ((Get-Content -LiteralPath (Join-Path $root 'src-tauri\Cargo.toml') | Select-String '^version = "(.+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+    Check "the updated copy runs (program version $cargoVersion), still connected to the mock with its token, settings kept" ($ui.version -eq $cargoVersion -and $ui.mockApi -and $ui.tokenEntry -eq $tokenEntry -and $ui.opacity -eq 35) "$($ui.version), $($ui.tokenEntry), opacity $($ui.opacity)"
     Check 'reminders are on, at the time, as a copy from before them starts' ($ui.reminders -and $ui.reminderLead -eq 0) "$($ui.reminders), $($ui.reminderLead)"
     $startup = Invoke-Backend 'get_autostart'
     Check 'its settings screen says Windows starts this copy at sign-in' ($startup.state -eq 'on') "$($startup.state) $($startup.otherProgram)"
+    $installed = Invoke-Backend 'install_skin' "{ path: '$($exampleSkin.Replace('\', '\\'))' }"
+    Check "a skin it installs goes into the test copy's own skins folder ($skinsDir)" ($installed.skin.id -eq 'installed:forest' -and (Test-Path -LiteralPath $skinFile)) $installed.skin.id
     Stop-Copy $program
 
     Section 'The startup entry, from what an earlier install left'
@@ -579,6 +588,7 @@ function Test-Silent {
     Check "Windows' note about it is gone" ($null -eq (Get-Value $approvedKey $runValue))
     Check 'the Start menu shortcut is gone' (-not (Test-Path -LiteralPath $shortcut))
     Check 'the settings and the cached tasks are kept' ((Test-Path -LiteralPath $settingsFile) -and (Test-Path -LiteralPath $cacheFile))
+    Check 'the installed skins are kept' (Test-Path -LiteralPath $skinFile)
     Check 'the token entry is kept' ((Get-CredentialNames) -contains $tokenEntry)
 }
 
@@ -752,6 +762,10 @@ function Test-Pages {
 
     Section "The uninstaller's page: removing the data as well"
     Start-Copy $program 'pages-uninstall'
+    # A skin in the test copy's skins folder, as installing one leaves it.
+    New-Item -ItemType Directory -Force -Path $skinsDir | Out-Null
+    Copy-Item -LiteralPath $exampleSkin -Destination $skinFile -Force
+    Check 'before: an installed skin is in the skins folder' (Test-Path -LiteralPath $skinFile)
     $uninstall = Start-Setup (Join-Path $appDir 'uninstall.exe')
     $uninstaller = Find-Window "$product Uninstall"
     $data = Find-Control $uninstaller 'Delete the application data'
@@ -765,6 +779,7 @@ function Test-Pages {
     Check 'the startup entry is gone' ($null -eq (Get-Value $runKey $runValue))
     Check 'the Start menu shortcut is gone' (-not (Test-Path -LiteralPath $shortcut))
     Check 'the settings and the cached tasks are gone' (-not (Test-Path -LiteralPath $settingsFile) -and -not (Test-Path -LiteralPath $cacheFile))
+    Check 'the skins folder and its skins are gone' (-not (Test-Path -LiteralPath $skinsDir))
     Check 'the token entry is gone, removed by the program with --remove-token' (-not ((Get-CredentialNames) -contains $tokenEntry))
 }
 
