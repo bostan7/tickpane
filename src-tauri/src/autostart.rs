@@ -23,13 +23,18 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// under Settings > Apps > Startup. The entry itself stays in `RUN_KEY`.
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-/// The name of the entry.
+/// The name of the entry. The installer writes and removes the same one
+/// (src-tauri/installer/hooks.nsh).
+const ENTRY: &str = "Tickpane";
+/// The entry of a test run against a mock API, which never touches the real
+/// one, and of the installer's test build.
+const MOCK_ENTRY: &str = "Tickpane (mock API)";
+
 fn entry_name() -> &'static str {
     if todoist::uses_mock_api() {
-        // A test run against a mock API never touches the real entry.
-        "Tickpane (mock API)"
+        MOCK_ENTRY
     } else {
-        "Tickpane"
+        ENTRY
     }
 }
 
@@ -230,6 +235,21 @@ mod tests {
         // Windows also writes 6 and 7 for entries it manages itself.
         assert!(!switched_off(Some(&[6, 0, 0, 0])));
         assert!(switched_off(Some(&[7, 0, 0, 0])));
+    }
+
+    #[test]
+    fn the_installer_uses_the_entry_this_reads() {
+        // The installer cannot ask this code, so it carries the names itself.
+        let hooks = include_str!("../installer/hooks.nsh");
+        assert!(hooks.contains(&format!(r#"!define /ifndef TICKPANE_RUN_VALUE "{ENTRY}""#)));
+        assert!(hooks.contains(&format!(r#"!define TICKPANE_RUN_KEY "{RUN_KEY}""#)));
+        assert!(hooks.contains(&format!(r#"!define TICKPANE_APPROVED_KEY "{APPROVED_KEY}""#)));
+        // It writes the command as `command_for` does: the program, in quotes.
+        assert!(hooks.contains(r#"'"$INSTDIR\${TICKPANE_EXE}"'"#));
+        // Its test build uses the entry of test runs, never the real one.
+        let test_hooks = include_str!("../../tools/installer-test/hooks.nsh");
+        assert!(test_hooks.contains(&format!(r#"!define TICKPANE_RUN_VALUE "{MOCK_ENTRY}""#)));
+        assert_ne!(ENTRY, MOCK_ENTRY);
     }
 
     #[test]

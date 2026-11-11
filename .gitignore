@@ -3,6 +3,8 @@ node_modules/
 dist/
 src-tauri/target/
 src-tauri/gen/schemas/
+# Where tools/installer-tests.ps1 installs its test build
+.installer-test/
 
 # Logs and local files
 *.log

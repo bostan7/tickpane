@@ -31,8 +31,13 @@ use crate::sync::SyncEngine;
 /// How long to wait for the page before showing the widget regardless.
 const REVEAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// `tickpane.exe --quit` closes the copy that is already running, the same as
-/// Quit in the tray menu. For scripts and, later, the installer.
+/// Quit in the tray menu: tasks ticked a moment ago are sent first. The
+/// installer uses it before it replaces or removes the program.
 const QUIT_SWITCH: &str = "--quit";
+/// `tickpane.exe --remove-token` removes the saved Todoist token from
+/// Credential Manager, with the code Disconnect uses, and exits. For the
+/// uninstaller, when the user asks for Tickpane's data to be removed too.
+const REMOVE_TOKEN_SWITCH: &str = "--remove-token";
 
 #[tauri::command]
 fn get_ui_state(app: AppHandle) -> app::UiState {
@@ -255,6 +260,12 @@ fn dismiss_settings_problem(app: AppHandle) {
 }
 
 fn main() {
+    // Before anything else starts, and without passing it to a copy that is
+    // running: the uninstaller has closed that copy by now.
+    if std::env::args().any(|arg| arg == REMOVE_TOKEN_SWITCH) {
+        std::process::exit(remove_token());
+    }
+
     tauri::Builder::default()
         // Launching a second copy brings the existing widget back instead, or
         // closes it when asked to.
@@ -346,6 +357,18 @@ fn main() {
         });
 }
 
+/// For `--remove-token`. The exit code tells the uninstaller how it went: 0
+/// when no token is saved any more, 1 when Credential Manager refused.
+fn remove_token() -> i32 {
+    match credentials::delete() {
+        Ok(()) => 0,
+        Err(error) => {
+            eprintln!("{error}");
+            1
+        }
+    }
+}
+
 fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // Getting this far means no other copy is running, so there is nothing to close.
     if std::env::args().any(|arg| arg == QUIT_SWITCH) {
@@ -414,4 +437,18 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     sync::start(app);
     app::reveal_after(app, REVEAL_TIMEOUT);
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_installer_asks_for_what_this_program_does() {
+        // The installer's hooks run this program by name with these switches.
+        let hooks = include_str!("../installer/hooks.nsh");
+        assert!(hooks.contains(&format!(r#"!define /ifndef TICKPANE_EXE "{}.exe""#, env!("CARGO_PKG_NAME"))));
+        assert!(hooks.contains(&format!(r#"" {QUIT_SWITCH}'"#)));
+        assert!(hooks.contains(&format!(r#"" {REMOVE_TOKEN_SWITCH}'"#)));
+    }
 }

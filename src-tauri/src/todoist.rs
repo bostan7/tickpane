@@ -426,11 +426,21 @@ pub fn uses_mock_api() -> bool {
     mock_base().is_some()
 }
 
+/// The stand-in's address: `TICKPANE_API_BASE` when the program starts, or
+/// `TICKPANE_BUILT_IN_API_BASE` when it was built, which comes first. The
+/// installer's test build has it built in (tools/installer-tests.ps1), so the
+/// copy it installs keeps to the stand-in however it is started: from the
+/// installer's last page, a shortcut or Windows at sign-in, none of which
+/// pass the variable on.
 fn mock_base() -> Option<String> {
     if !cfg!(debug_assertions) {
         return None;
     }
-    std::env::var("TICKPANE_API_BASE").ok().map(|base| base.trim_end_matches('/').to_string()).filter(|base| !base.is_empty())
+    let built_in = option_env!("TICKPANE_BUILT_IN_API_BASE").filter(|base| !base.trim().is_empty()).map(str::to_string);
+    built_in
+        .or_else(|| std::env::var("TICKPANE_API_BASE").ok())
+        .map(|base| base.trim().trim_end_matches('/').to_string())
+        .filter(|base| !base.is_empty())
 }
 
 async fn read<T: DeserializeOwned>(response: reqwest::Response, forbidden_means_bad_token: bool) -> Result<T, ApiError> {

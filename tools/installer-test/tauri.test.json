@@ -1,0 +1,12 @@
+{
+  "productName": "Tickpane Installer Test",
+  "mainBinaryName": "tickpane-installer-test",
+  "identifier": "com.bostan7.tickpane.installer-test",
+  "bundle": {
+    "windows": {
+      "nsis": {
+        "installerHooks": "../tools/installer-test/hooks.nsh"
+      }
+    }
+  }
+}
