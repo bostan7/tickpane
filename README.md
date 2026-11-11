@@ -5,6 +5,10 @@ shows the tasks you keep in Todoist. You can tick tasks off, add and edit them,
 open them to see their notes and subtasks, add a task from any program with a
 hotkey, and bring the list in front of your work for a look with another.
 
+<p align="center">
+  <img src="docs/screenshots/widget.png" width="360" alt="The widget on a desktop: today's tasks, with two overdue ones listed first">
+</p>
+
 > Tickpane is an independent project. It is not affiliated with, endorsed by, or
 > sponsored by Doist, the makers of Todoist.
 
@@ -194,6 +198,10 @@ that say it has a description (three lines) or subtasks (a hook and a count).
 The same arrow, or another click on the marks, closes it. Double-click still
 edits the task. One task is open at a time.
 
+<p align="center">
+  <img src="docs/screenshots/opened-task.png" width="360" alt="A task opened in its project's view, with its description, three subtasks and Open in Todoist">
+</p>
+
 - **The description**, as you wrote it in Todoist. It is shown as text: the
   common Markdown marks (bold, italics, headings, list marks) are taken off,
   and web addresses and Markdown links that lead to one (`http` or `https`)
@@ -216,6 +224,10 @@ you would in Todoist's Quick Add and press **Enter**. The box says what Todoist
 made of the text, for example "Added to Personal · Tomorrow 9:00 AM · P1",
 closes by itself, and the keyboard goes back to the window you were in. The
 task shows in the widget straight away.
+
+<p align="center">
+  <img src="docs/screenshots/quick-add.png" width="600" alt="The quick add box just after adding a task: Added to Home, Tomorrow 10:00 AM, P2">
+</p>
 
 - **Esc** closes the box and forgets what you typed. A click anywhere else
   closes it too, and keeps what you typed for the next time.
@@ -267,6 +279,10 @@ The sliders change the widget on your desktop while you move them. If windows
 cover the widget, press Win+D to see the desktop, then click "Tickpane
 settings" in the taskbar.
 
+<p align="center">
+  <img src="docs/screenshots/settings.png" width="400" alt="The settings window: the two hotkeys, glass opacity, width, text size, compact, start with Windows and the account">
+</p>
+
 - **Hotkeys**: see [Changing the hotkeys](#changing-the-hotkeys) below.
 - **Glass opacity**: how dense the widget's glass is, from 20% (most of the
   desktop shows through) to 100% (a solid colour). 60% is how it starts.
@@ -283,6 +299,9 @@ settings" in the taskbar.
   title is, and one in the bottom half folds down towards the edge of the
   screen. While it is unlocked the folded widget is dragged by its bar, so
   then only the arrow opens it.
+
+  <img src="docs/screenshots/compact.png" width="408" alt="The widget folded by Compact: Today, 7 tasks, 2 overdue">
+
 - **Start with Windows**: starts Tickpane when you sign in. It is for your
   Windows account only and needs no administrator rights. Setup sets it the
   way you left the box on its first page. The switch shows what Windows really
@@ -503,7 +522,15 @@ the top.
   started with `TICKPANE_API_BASE` talks. Such a run keeps to itself: its token
   is the Credential Manager entry "Tickpane (mock API): Todoist API token", its
   startup entry is called "Tickpane (mock API)", and its settings and cache are
-  in a `mock` folder inside the two folders named above.
+  in a `mock` folder inside the two folders named above. Its tasks are made
+  for trying odd cases; started with `demo` after the port, it serves
+  ordinary-looking ones instead.
+- `screenshots.ps1` takes the pictures in this README, from a debug build
+  talking to the stand-in's demo tasks. Since the glass is Windows' blur of
+  what lies behind it, the windows are photographed on screen, in front of a
+  plain backdrop the script puts up on every monitor for about a minute; it
+  checks that no other program's window lies over a picture. A running
+  Tickpane has to be closed first (`-CloseRunningCopy` does it).
 - `cdp.mjs` drives the pages (widget, quick-add box, settings window) through
   the DevTools port.
 - `widget-tests.ps1` drives the widget through UI Automation and can play a

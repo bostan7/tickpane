@@ -13,6 +13,8 @@
 //   click:<name>        click the element with that accessible name or exact text
 //   dblclick:<name>     double-click it
 //   hover:<name>        move the pointer over it
+//   unhover             move the pointer to the page's top left corner, over
+//                       nothing, so that no hover style shows
 //   fill:<name>=<text>  click the field and replace what it holds
 //   key:<Enter|Escape|Tab|Backspace>   press a key in whatever has focus
 //   press:<Ctrl+Alt+Y>  press a key together with modifier keys, in whatever has focus
@@ -235,6 +237,9 @@ async function run(step) {
       return click(rest, 2);
     case "hover":
       return hover(rest);
+    case "unhover":
+      await send("Input.dispatchMouseEvent", { type: "mouseMoved", x: 0, y: 0 });
+      return sleep(120);
     case "fill": {
       const equals = rest.indexOf("=");
       const [name, text] = [rest.slice(0, equals), rest.slice(equals + 1)];

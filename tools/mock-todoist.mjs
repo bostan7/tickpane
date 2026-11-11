@@ -1,6 +1,8 @@
 // A stand-in for the Todoist API v1, for testing Tickpane without a real account.
-//   node mock-todoist.mjs [port]
-// Accepts the token "test-token" and keeps everything in memory.
+//   node mock-todoist.mjs [port] [demo]
+// Accepts the token "test-token" and keeps everything in memory. Its tasks are
+// made to try odd cases; with "demo" it starts with ordinary-looking tasks
+// instead, for pictures such as the README's (tools/screenshots.ps1).
 //
 // What it understands
 //   POST /api/v1/sync          reads (sync_token, resource_types) and commands
@@ -32,6 +34,7 @@
 import http from "node:http";
 
 const PORT = Number(process.argv[2] ?? 8787);
+const DEMO = process.argv[3] === "demo";
 const TOKEN = "test-token";
 
 const pad = (n) => String(n).padStart(2, "0");
@@ -71,6 +74,42 @@ const item = (id, content, project_id, extra = {}) => ({
   priority: 1, due: null, labels: [], checked: false, is_deleted: false, user_id: "1", ...extra,
 });
 function baseItems() {
+  return DEMO ? demoItems() : testItems();
+}
+
+// What a week of someone's tasks might look like, for pictures.
+function demoItems() {
+  return [
+    item("d1", "Send the invoice to Acme", "work", { priority: 3, due: due(day(-2)), child_order: 1 }),
+    item("d2", "Renew the car insurance", "home", { priority: 4, due: due(day(-1)), labels: ["errand"], child_order: 1 }),
+    item("d3", "Team stand-up", "work", { due: due(`${day(0)}T09:30:00`, { string: "every weekday 9:30", is_recurring: true }), child_order: 2 }),
+    item("d4", "Review the quarterly report", "work", { priority: 3, due: due(`${day(0)}T14:00:00`), child_order: 3 }),
+    item("d5", "Plan the product launch", "launch", {
+      section_id: "s-now",
+      priority: 4,
+      due: due(day(0)),
+      child_order: 1,
+      description: [
+        "Launch is on **Friday**. Go through the press kit with Maria and agree on the [final brief](https://example.com/brief).",
+        "- Slides: https://example.com/launch-slides",
+        "- Budget approved",
+      ].join("\n"),
+    }),
+    item("d6", "Draft the announcement", "launch", { section_id: "s-now", parent_id: "d5", due: due(day(1)), child_order: 1 }),
+    item("d7", "Book the photographer", "launch", { section_id: "s-now", parent_id: "d5", due: due(day(2)), child_order: 2 }),
+    item("d8", "Update the pricing page", "launch", { section_id: "s-now", parent_id: "d5", child_order: 3 }),
+    item("d9", "Call the dentist for a check-up", "personal", { priority: 2, due: due(`${day(0)}T17:00:00`), labels: ["phone"], child_order: 1 }),
+    item("d10", "Water the plants", "home", { due: due(day(0), { string: "every day", is_recurring: true }), child_order: 2 }),
+    item("d11", "Buy a birthday present for Ana", "personal", { due: due(day(1)), labels: ["errand"], child_order: 2 }),
+    item("d12", "Book train tickets for the weekend", "personal", { due: due(day(3)), child_order: 3 }),
+    item("d13", "Renew the domain", "launch", { section_id: "s-later", due: due(day(6)), child_order: 1 }),
+    item("d14", "Try the new running route", "personal", { child_order: 4 }),
+    item("d15", "Learn the cello", "inbox", { child_order: 1 }),
+  ];
+}
+
+// Odd cases, for tests.
+function testItems() {
   return [
     item("t1", "Renew passport", "home", { priority: 4, due: due(day(-2)), labels: ["errand"], child_order: 1 }),
     item("t2", "Reply to **Maria** about the [contract](https://example.com/c)", "work", { priority: 3, due: due(day(-1)), child_order: 1 }),
@@ -462,4 +501,4 @@ const server = http.createServer(async (req, res) => {
   send(res, 404, { error: "Not found" });
 });
 
-server.listen(PORT, "127.0.0.1", () => console.log(`mock Todoist API on http://127.0.0.1:${PORT}`));
+server.listen(PORT, "127.0.0.1", () => console.log(`mock Todoist API on http://127.0.0.1:${PORT}${DEMO ? " with the demo tasks" : ""}`));
