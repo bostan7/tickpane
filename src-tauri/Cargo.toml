@@ -1,6 +1,6 @@
 [package]
 name = "tickpane"
-version = "0.7.0"
+version = "0.8.0"
 description = "A desktop-pinned to-do widget for Windows"
 authors = ["Antonie Bostan"]
 license = "MIT"
@@ -23,6 +23,9 @@ tokio = { version = "1", features = ["macros", "sync", "time"] }
 uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(windows)'.dependencies]
+# Windows notifications for the reminders (WinRT). The version Tauri's own
+# window and web view crates already use, so nothing new is downloaded.
+windows = { version = "0.61", features = ["Data_Xml_Dom", "Foundation", "UI_Notifications"] }
 windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Globalization",

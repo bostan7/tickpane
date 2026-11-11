@@ -3,16 +3,18 @@
 A small to-do widget that lives on the Windows desktop, behind your windows, and
 shows the tasks you keep in Todoist. You can tick tasks off, add and edit them,
 open them to see their notes and subtasks, add a task from any program with a
-hotkey, and bring the list in front of your work for a look with another.
+hotkey, and bring the list in front of your work for a look with another. A
+task with a time of day gets a Windows notification when it comes due, and the
+widget counts what you completed today.
 
 <p align="center">
-  <img src="docs/screenshots/widget.png" width="360" alt="The widget on a desktop: today's tasks, with two overdue ones listed first">
+  <img src="docs/screenshots/widget.png" width="360" alt="The widget on a desktop: today's tasks, with two overdue ones listed first, and 3 done today at the bottom">
 </p>
 
 > Tickpane is an independent project. It is not affiliated with, endorsed by, or
 > sponsored by Doist, the makers of Todoist.
 
-**Status:** version 0.7.0, for Windows 11 (Windows 10 has not been tried).
+**Status:** version 0.8.0, for Windows 11 (Windows 10 has not been tried).
 Todoist stays the only place your tasks are kept: Tickpane reads them from
 Todoist, sends every change there, and keeps only a copy for when Todoist
 cannot be reached.
@@ -22,8 +24,10 @@ cannot be reached.
 - [The widget on your desktop](#the-widget-on-your-desktop)
 - [Views](#views)
 - [Working with tasks](#working-with-tasks)
+- [Done today](#done-today)
 - [Adding a task from anywhere](#adding-a-task-from-anywhere)
 - [Peeking at your list](#peeking-at-your-list)
+- [Reminders](#reminders)
 - [Settings](#settings)
 - [Where your data is kept](#where-your-data-is-kept)
 - [Disconnecting and uninstalling](#disconnecting-and-uninstalling)
@@ -34,7 +38,7 @@ cannot be reached.
 
 ## Installing
 
-Run the setup file, `Tickpane_0.7.0_x64-setup.exe`. It installs Tickpane for
+Run the setup file, `Tickpane_0.8.0_x64-setup.exe`. It installs Tickpane for
 your Windows account only and does not need administrator rights.
 
 1. **Welcome.** The box **Start Tickpane with Windows** decides whether Windows
@@ -66,7 +70,7 @@ they are not kept in the program's folder (see
 The setup file is not signed with a code-signing certificate. When it came from
 the internet (a download, an email attachment, a chat, a cloud folder), Windows
 SmartScreen may stop it with a blue window titled "Windows protected your PC".
-Click **More info**, check that the app is `Tickpane_0.7.0_x64-setup.exe` and
+Click **More info**, check that the app is `Tickpane_0.8.0_x64-setup.exe` and
 the publisher "Unknown publisher", and click **Run anyway**. Your browser may
 also ask before it keeps the download. A setup file you built on the same PC is
 not stopped.
@@ -84,9 +88,9 @@ not uninstall**. Both close Tickpane the way **Quit Tickpane** does and keep
 your settings, tasks and Todoist connection. The first opens Tickpane's
 uninstaller; leave its box **Delete the application data** unticked, as it is,
 and press **Uninstall**, then **Close**, and Setup carries on in the same
-folder.
+folder: the one you chose the first time, which the folder page suggests again.
 
-Setup can also run without its pages: `Tickpane_0.7.0_x64-setup.exe /S`
+Setup can also run without its pages: `Tickpane_0.8.0_x64-setup.exe /S`
 installs into the suggested folder, or the earlier one when updating; start
 with Windows follows the same rule as the box, and it makes no desktop
 shortcut (one made earlier stays). `/D=C:\Some\Folder` (last, without quotes)
@@ -123,8 +127,9 @@ how big it is are remembered.
 
 Tickpane also has an icon in the notification area of the taskbar (it may be
 among the hidden icons, under the arrow). Resting the pointer on it shows how
-much is due, for example "Tickpane · 4 today, 1 overdue": it counts what the
-Today view lists, whichever view is showing. A left click shows or hides the
+much is due and done, for example "Tickpane · 4 today, 1 overdue · 3 done": it
+counts what the Today view lists, whichever view is showing, and what was
+completed today (see [Done today](#done-today)). A left click shows or hides the
 widget. A right click opens the menu:
 
 - **Hide widget** / **Show widget**
@@ -216,6 +221,39 @@ edits the task. One task is open at a time.
 - **Open in Todoist** opens the task in the Todoist desktop app if it is
   installed, and otherwise in your browser at `app.todoist.com`.
 
+## Done today
+
+Once you have completed a task today, the bottom of the widget says how many,
+such as **3 done today**; the folded (compact) widget and the tray icon's
+tooltip say it too. It counts the tasks completed anywhere: in the widget, in
+Todoist's apps, on your phone. "Today" is the Today view's: your PC's date. A
+repeating task counts each time you complete it.
+
+Click the count to see the list in place of your tasks, newest first, each with
+the time it was completed and its project. The ✕ at the top, Esc, or the count
+again takes you back.
+
+<p align="center">
+  <img src="docs/screenshots/done-today.png" width="360" alt="The list of what was done today: three tasks, each with the time it was completed, its project and Restore">
+</p>
+
+- **Restore** brings a task back as not done, in Todoist too. It shows in your
+  list again at once, last among the tasks of its project or of the task it is
+  under, which is where Todoist puts it back. If Todoist does not take it back,
+  it returns to the list of completed tasks and the widget says why.
+- **A repeating task** that you completed in the widget goes back to the date
+  that was done, the way Undo does in Todoist's apps, and keeps repeating. One
+  you completed elsewhere has **In Todoist** instead of Restore: Todoist's list
+  of completed tasks does not say which date was done, so restore it in
+  Todoist (point at "In Todoist" for the reason). Of a repeating task completed
+  several times today, only the latest completion can be restored here.
+
+The list is Todoist's list of completed tasks, with the ones completed in the
+widget a moment ago that it does not have yet. If Todoist does not give its
+list, which can be a limit of some Todoist plans, the widget lists only the
+tasks completed in it and says so under the list. If Todoist cannot be reached,
+the widget keeps the last list it got and says from when.
+
 ## Adding a task from anywhere
 
 Press **Ctrl+Alt+T** in any program. A small box opens above your windows, on
@@ -266,6 +304,62 @@ work: the moment anything else has the keyboard, it goes back.
 
 **Show in front** in the tray menu does the same as the hotkey.
 
+## Reminders
+
+When a task has a time of day, Tickpane shows a Windows notification at that
+time, or as long before it as you choose in the settings. A task with only a
+date gets none. The notification shows the task's name, and under it the time
+and the project, for example "9:30 AM · Work". It stays on the screen until you
+answer it:
+
+<p align="center">
+  <img src="docs/screenshots/reminder.png" width="400" alt="A Tickpane reminder in the corner of the screen: Call the dentist for a check-up, 5:52 PM, Personal, with Done and Snooze 10 min">
+</p>
+
+- **Done** completes the task the way ticking it in the widget does: the
+  widget's **Undo** bar shows for five seconds, then Todoist is told, and the
+  task counts in [Done today](#done-today).
+- **Snooze 10 min** puts the reminder away and brings it back ten minutes
+  later, marked "Snoozed". Nothing changes in Todoist.
+- **A click on the notification** brings the widget in front of your windows,
+  as the peek hotkey does, with the task opened and the keyboard on it. If the
+  view that is showing does not list the task, the widget switches to Today, or
+  to Upcoming for a task due later in the week. Esc puts the widget back.
+- **The ✕** moves it to Windows' notification centre, where it can still be
+  clicked while Tickpane runs.
+
+Each occurrence is announced once, even if Tickpane restarts in between; the
+next date of a repeating task is a new occurrence. Just before it shows a
+reminder, Tickpane checks the task as it is then, so a task completed or moved
+in the meantime is not announced, and a reminder still on the screen goes away
+by itself once its task is completed or moved, here or anywhere.
+
+**After sleep, or when Tickpane was not running**, you do not get a pile of
+notifications: the reminders that came due meanwhile, in the last three hours,
+are named together in one, such as "3 reminders came due while your PC was
+asleep", or, if there was just one, it shows on its own with "Came due while
+your PC was asleep" under it. Older ones simply show as overdue in the widget.
+Tickpane waits for its first look at Todoist after waking before it decides,
+so a task added on your phone meanwhile counts too.
+
+**In the settings**, under "Reminders": switch them off or on, choose **When**
+(On time, 5 min, 10 min, 15 min, 30 min or 1 hour before), and press **Show a
+test reminder** to see one; clicking it brings the widget to the front.
+
+**What Windows decides.** Windows shows Tickpane's notifications under the name
+and icon of the Start menu shortcut that Setup makes, so reminders need the
+installed copy: a copy started from a build folder, without that shortcut,
+shows none. Do not disturb is Windows' own as well: while it is on, Windows
+keeps notifications in the notification centre, or lets reminders through if
+you allowed that in its settings (Settings → System → Notifications). You can
+also switch Tickpane's notifications off there; Tickpane's settings screen
+then says so.
+
+The buttons and the click work while Tickpane runs, which it does all day in
+the tray. A notification from before Tickpane last started cannot be answered
+any more, so Tickpane takes those away when it starts, and Windows drops them
+when the PC restarts.
+
 ## Settings
 
 **Settings…** in the tray menu opens the settings screen; so does the small
@@ -280,7 +374,7 @@ cover the widget, press Win+D to see the desktop, then click "Tickpane
 settings" in the taskbar.
 
 <p align="center">
-  <img src="docs/screenshots/settings.png" width="400" alt="The settings window: the two hotkeys, glass opacity, width, text size, compact, start with Windows and the account">
+  <img src="docs/screenshots/settings.png" width="400" alt="The settings window: the two hotkeys, glass opacity, width, text size, compact, reminders and start with Windows">
 </p>
 
 - **Hotkeys**: see [Changing the hotkeys](#changing-the-hotkeys) below.
@@ -300,8 +394,12 @@ settings" in the taskbar.
   screen. While it is unlocked the folded widget is dragged by its bar, so
   then only the arrow opens it.
 
-  <img src="docs/screenshots/compact.png" width="408" alt="The widget folded by Compact: Today, 7 tasks, 2 overdue">
+  <img src="docs/screenshots/compact.png" width="408" alt="The widget folded by Compact: Today, 7 tasks, 2 overdue, 3 done">
 
+- **Reminders**: on or off (on to begin with), **When** they come (On time,
+  which is how they start, or 5, 10, 15 or 30 minutes or an hour before), and
+  **Show a test reminder**. A line under them says so when Windows will not
+  show Tickpane's notifications. See [Reminders](#reminders).
 - **Start with Windows**: starts Tickpane when you sign in. It is for your
   Windows account only and needs no administrator rights. Setup sets it the
   way you left the box on its first page. The switch shows what Windows really
@@ -359,7 +457,8 @@ AltGr+D "đ".
 | The program | `%LOCALAPPDATA%\Tickpane`, or the folder you chose: `tickpane.exe` and `uninstall.exe` |
 | API token | Windows Credential Manager (Control Panel → Credential Manager → Windows Credentials), entry "Tickpane: Todoist API token" |
 | Position, lock state, last view and the settings | `%APPDATA%\com.bostan7.tickpane\settings.json` |
-| Last known tasks (plain text, for offline use) | `%LOCALAPPDATA%\com.bostan7.tickpane\cache.json` |
+| Last known tasks, and the tasks completed in the widget in the last two days (plain text, for offline use and for "done today") | `%LOCALAPPDATA%\com.bostan7.tickpane\cache.json` |
+| Which reminders were shown, and snoozed ones (task ids and times; a snoozed one also its name) | `%LOCALAPPDATA%\com.bostan7.tickpane\reminders.json` |
 | The web view's own files | `%LOCALAPPDATA%\com.bostan7.tickpane\EBWebView` |
 | Start with Windows, while it is on | Registry, `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, value "Tickpane"; Task Manager's note, when you switch it off there, under `...\Explorer\StartupApproved\Run` |
 | What Setup leaves for Windows and for the next Setup | `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Tickpane` (the entry in Installed apps) and `HKEY_CURRENT_USER\Software\Antonie Bostan\Tickpane` (the folder it installed into) |
@@ -432,6 +531,13 @@ Tickpane keeps looking and goes back to "Pinned to desktop" by itself as soon
 as the desktop is there again. If it stays in fallback, restart Explorer (Task
 Manager → Windows Explorer → Restart) or sign out and in again.
 
+**No reminders show.** Press **Show a test reminder** in the settings. If it
+does not show either: Windows may have Tickpane's notifications switched off
+(Settings → System → Notifications; Tickpane's settings screen says so when
+Windows tells it), Do not disturb may be on, or this copy was not installed
+with Setup, which makes the Start menu shortcut that Windows needs. Reminders
+are only for tasks with a time of day.
+
 **Tickpane does not start when you sign in.** Open the settings: **Start with
 Windows** shows what Windows has registered. If it says the entry was switched
 off in Task Manager's "Startup apps", turn it on there or here. If it says
@@ -474,7 +580,7 @@ To build the installer:
 npm run tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.7.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.8.0_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
@@ -486,7 +592,7 @@ npm run tauri build -- --no-bundle
 The version number is in three files that move together: `package.json`,
 `src-tauri/Cargo.toml` (shown in the settings screen) and
 `src-tauri/tauri.conf.json` (used by Setup to tell an update from a
-reinstall).
+reinstall), and in the root entries of the two lock files.
 
 ### The installer
 
@@ -503,16 +609,22 @@ the switches by their right names.
 
 The identifier `com.bostan7.tickpane` in `tauri.conf.json` names the folders
 with the settings and tasks; changing it would leave every installed copy's
-data behind.
+data behind. It is also the app ID (AppUserModelID) that Tauri's template puts
+on the Start menu shortcut, and the one Tickpane shows its notifications under
+(`src-tauri/src/toasts.rs`), which is how Windows names them "Tickpane" with
+its icon.
 
 ### Testing
 
 `npm test` (view, date and edit rules, the subtasks of an opened task, how a
-description is shown, what the keys do in the list, the hotkey fields and the
-appearance settings), `npm run check` (types) and `cargo test` in `src-tauri`
-(parsing, commands, snapshot, settings and the unreadable-file handling, both
-hotkeys, which addresses may be opened and how, the startup entry and what the
-installer writes, window placement and the tray menu and tooltip).
+description is shown, what the keys do in the list, the hotkey fields, the
+appearance settings, the reminders' schedule and what counts as done today),
+`npm run check` (types) and `cargo test` in `src-tauri` (parsing, commands,
+snapshot, settings and the unreadable-file handling, both hotkeys, which
+addresses may be opened and how, the startup entry and what the installer
+writes, window placement, the tray menu and tooltip, when a reminder shows or
+is named with what was missed, the notifications' text, the list of completed
+tasks and how a completion is taken back).
 
 The `tools` folder holds what is needed to try Tickpane without a Todoist
 account and without touching the copy you use. Each file explains its use at
@@ -524,13 +636,21 @@ the top.
   startup entry is called "Tickpane (mock API)", and its settings and cache are
   in a `mock` folder inside the two folders named above. Its tasks are made
   for trying odd cases; started with `demo` after the port, it serves
-  ordinary-looking ones instead.
+  ordinary-looking ones instead. It keeps a history of completed tasks and
+  answers the completed-tasks list; control addresses add a task due in a few
+  seconds (for a reminder), complete or move one "elsewhere", and make the
+  completed-tasks list refuse (as a plan limit might) or fail. A debug build
+  shows its notifications under the installed Tickpane's name, marked
+  "[Test]" and without sound.
 - `screenshots.ps1` takes the pictures in this README, from a debug build
   talking to the stand-in's demo tasks. Since the glass is Windows' blur of
   what lies behind it, the windows are photographed on screen, in front of a
   plain backdrop the script puts up on every monitor for about a minute; it
-  checks that no other program's window lies over a picture. A running
-  Tickpane has to be closed first (`-CloseRunningCopy` does it).
+  checks that no other program's window lies over a picture. The reminder is
+  a real notification, shown with a release build's look
+  (`TICKPANE_PLAIN_TOASTS=1`, debug builds only), found by what changed in the
+  corner of the screen, and taken away afterwards. A running Tickpane has to
+  be closed first (`-CloseRunningCopy` does it).
 - `cdp.mjs` drives the pages (widget, quick-add box, settings window) through
   the DevTools port.
 - `widget-tests.ps1` drives the widget through UI Automation and can play a
@@ -542,11 +662,11 @@ the top.
   identifier, program file and startup entry ("Tickpane (mock API)"), and the
   stand-in's address built into its program (`TICKPANE_BUILT_IN_API_BASE`,
   which only debug builds read), so a copy it installs uses the stand-in
-  however it is started. `-Build` makes two versions; without switches it
-  installs over a copy run from another folder, starts the installed copy as
-  Windows would at sign-in, updates it, tries the startup entry in each state
-  and uninstalls; `-Gui` also clicks through the pages, found with UI
-  Automation. It checks first that it cannot reach the real Tickpane, and
+  however it is started. `-Build` makes two versions (0.7.0 and 0.8.0); without
+  switches it installs into a folder of its own over a copy run from another
+  folder, starts the installed copy as Windows would at sign-in, updates it
+  without being told the folder, tries the startup entry in each state and
+  uninstalls; `-Gui` also clicks through the pages, found with UI Automation. It checks first that it cannot reach the real Tickpane, and
   afterwards that the real entries are as they were, and removes what it made
   (`-Cleanup` does only that).
 

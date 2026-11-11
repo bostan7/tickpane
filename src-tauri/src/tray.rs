@@ -192,9 +192,9 @@ fn problem_label(name: &str, hotkey: &HotkeyStatus) -> Option<String> {
     }
 }
 
-/// What shows when the pointer rests on the tray icon: how much is due, such
-/// as "Tickpane · 4 today, 1 overdue", and after it whatever is not as it
-/// should be.
+/// What shows when the pointer rests on the tray icon: how much is due and
+/// how much is done, such as "Tickpane · 4 today, 1 overdue · 3 done", and
+/// after it whatever is not as it should be.
 fn tooltip(ui: &UiState) -> String {
     let mut text = "Tickpane".to_string();
     if let Some(counts) = ui.counts {
@@ -221,11 +221,15 @@ fn tooltip(ui: &UiState) -> String {
 }
 
 fn due_summary(counts: DueCounts) -> String {
-    match (counts.today, counts.overdue) {
+    let due = match (counts.today, counts.overdue) {
         (0, 0) => "nothing due today".to_string(),
         (today, 0) => format!("{today} today"),
         (0, overdue) => format!("{overdue} overdue"),
         (today, overdue) => format!("{today} today, {overdue} overdue"),
+    };
+    match counts.done {
+        0 => due,
+        done => format!("{due} · {done} done"),
     }
 }
 
@@ -254,6 +258,9 @@ mod tests {
             text_size: 100,
             compact: false,
             width: 360.0,
+            reminders: true,
+            reminder_lead: 0,
+            reminder_note: None,
             counts: None,
             settings_problem: None,
             token_entry: "Tickpane: Todoist API token",
@@ -263,7 +270,7 @@ mod tests {
     }
 
     fn with_counts(today: u32, overdue: u32) -> UiState {
-        UiState { counts: Some(DueCounts { today, overdue }), ..ui(HotkeyState::Active, "Ctrl+Alt+T", None) }
+        UiState { counts: Some(DueCounts { today, overdue, done: 0 }), ..ui(HotkeyState::Active, "Ctrl+Alt+T", None) }
     }
 
     #[test]
@@ -274,6 +281,17 @@ mod tests {
         assert_eq!(tooltip(&with_counts(0, 0)), "Tickpane · nothing due today");
         // Not connected, or nothing loaded yet: no claim about what is due.
         assert_eq!(tooltip(&ui(HotkeyState::Active, "Ctrl+Alt+T", None)), "Tickpane");
+    }
+
+    #[test]
+    fn the_tooltip_says_how_much_is_done_once_something_is() {
+        let done = |today, overdue, done| UiState { counts: Some(DueCounts { today, overdue, done }), ..with_counts(0, 0) };
+        assert_eq!(tooltip(&done(4, 1, 3)), "Tickpane · 4 today, 1 overdue · 3 done");
+        assert_eq!(tooltip(&done(0, 0, 5)), "Tickpane · nothing due today · 5 done");
+        assert_eq!(tooltip(&done(2, 0, 0)), "Tickpane · 2 today");
+        // The page that sends no done count, as before, still works.
+        let counts: DueCounts = serde_json::from_str(r#"{"today":1,"overdue":0}"#).unwrap();
+        assert_eq!(counts.done, 0);
     }
 
     #[test]

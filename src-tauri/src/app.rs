@@ -15,6 +15,7 @@ use crate::effects::{self, Backdrop};
 use crate::geometry::{self, SavedGeometry};
 use crate::hotkey::{self, Action, HotkeyEvent, HotkeyStatus};
 use crate::quick_add;
+use crate::reminders::Reminders;
 use crate::settings::{self, Loaded, Settings, View};
 use crate::settings_window;
 use crate::sync::SyncEngine;
@@ -24,12 +25,17 @@ use crate::win::{self, RawHwnd};
 
 pub const WIDGET_LABEL: &str = "widget";
 const UI_STATE_EVENT: &str = "ui-state";
+/// Tells the widget's page which task to open, when a reminder is clicked.
+const REVEAL_TASK_EVENT: &str = "reveal-task";
 
-/// How many tasks are due, as the widget's page counts them for its Today view.
+/// How many tasks are due, as the widget's page counts them for its Today
+/// view, and how many were completed today.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DueCounts {
     pub today: u32,
     pub overdue: u32,
+    #[serde(default)]
+    pub done: u32,
 }
 
 pub struct AppState {
@@ -114,6 +120,12 @@ pub struct UiState {
     pub compact: bool,
     /// The widget's width in logical pixels, as it is saved.
     pub width: f64,
+    /// A Windows notification when a task with a time of day comes due.
+    pub reminders: bool,
+    /// How long before the task's time it comes, in minutes.
+    pub reminder_lead: u16,
+    /// Why reminders cannot show, when Windows will not show them.
+    pub reminder_note: Option<String>,
     /// Tasks due today and overdue; `None` while the widget has none to count.
     pub counts: Option<DueCounts>,
     /// Set when the settings file could not be read at startup, until the user has read this.
@@ -153,6 +165,9 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         text_size: settings.text_size,
         compact: settings.compact,
         width: settings.geometry.as_ref().map_or(geometry::DEFAULT_WIDTH, |saved| saved.width),
+        reminders: settings.reminders,
+        reminder_lead: settings.reminder_lead,
+        reminder_note: app.try_state::<Reminders>().and_then(|reminders| reminders.note()),
         counts,
         settings_problem,
         token_entry: credentials::target_name(),
@@ -343,6 +358,42 @@ pub fn set_due_counts(app: &AppHandle, counts: Option<DueCounts>) {
         if let Some(tray) = state.tray.get() {
             tray.refresh(app, &ui_state(app));
         }
+    }
+}
+
+/// Switches reminders on or off.
+pub fn set_reminders(app: &AppHandle, enabled: bool) {
+    update(app, |settings| settings.reminders = enabled);
+    configure_reminders(app);
+    broadcast(app);
+}
+
+/// How long before a task's time its reminder comes, in minutes; a value not
+/// on offer becomes the nearest one that is.
+pub fn set_reminder_lead(app: &AppHandle, minutes: u16) {
+    let minutes = settings::nearest_lead(minutes);
+    update(app, |settings| settings.reminder_lead = minutes);
+    configure_reminders(app);
+    broadcast(app);
+}
+
+fn configure_reminders(app: &AppHandle) {
+    let settings = app.state::<AppState>().settings();
+    if let Some(reminders) = app.try_state::<Reminders>() {
+        reminders.configure(settings.reminders, settings.reminder_lead);
+    }
+}
+
+/// A reminder was clicked: the widget comes in front of the windows as the
+/// peek hotkey brings it, and its page opens the task, when there is one.
+pub fn show_task(app: &AppHandle, task_id: Option<String>) {
+    if let Some(id) = task_id {
+        if let Err(error) = app.emit_to(WIDGET_LABEL, REVEAL_TASK_EVENT, id) {
+            eprintln!("could not tell the widget which task to open: {error}");
+        }
+    }
+    if !desktop_pin::is_peeking() {
+        start_peek(app);
     }
 }
 

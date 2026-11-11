@@ -26,6 +26,9 @@ pub const FULL_SYNC_TOKEN: &str = "*";
 const FILTER_PAGE_SIZE: &str = "200";
 /// Stop paging a filter after this many pages (2,000 tasks).
 const MAX_FILTER_PAGES: usize = 10;
+const COMPLETED_PAGE_SIZE: &str = "200";
+/// Stop paging the completed tasks after this many pages (1,000 tasks).
+const MAX_COMPLETED_PAGES: usize = 5;
 
 /// An open task ("item" in the Sync API).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
@@ -99,6 +102,18 @@ pub struct DueInput {
 }
 
 impl DueInput {
+    /// The due date a task had, in the shape that gives it back to the task
+    /// as it was: a repeating task goes on repeating.
+    pub fn from_due(due: &Due) -> DueInput {
+        DueInput {
+            date: due.date.clone(),
+            timezone: due.timezone.clone(),
+            string: Some(due.string.clone()).filter(|string| !string.is_empty()),
+            lang: due.lang.clone(),
+            is_recurring: due.is_recurring,
+        }
+    }
+
     /// The due date as it will read once Todoist has accepted it; close enough to show until then.
     pub fn preview(&self) -> Due {
         Due {
@@ -166,6 +181,44 @@ impl Command {
     pub fn move_to_project(task_id: &str, project_id: &str) -> Command {
         Command::new("item_move", json!({ "id": task_id, "project_id": project_id }))
     }
+
+    /// Brings a completed task back, and the tasks it is under with it. It
+    /// comes back last among the open tasks of its parent or project.
+    pub fn uncomplete(task_id: &str) -> Command {
+        Command::new("item_uncomplete", json!({ "id": task_id }))
+    }
+
+    /// Takes back the completion of a repeating task: it goes back to `due`,
+    /// the date that was done, the way "Undo" does in Todoist's apps
+    /// (`item_update_date_complete` with `is_forward` off).
+    pub fn uncomplete_occurrence(task_id: &str, due: &DueInput) -> Command {
+        Command::new("item_update_date_complete", json!({ "id": task_id, "due": due, "is_forward": false }))
+    }
+}
+
+/// The moment a due date names, as the page reads it: its date and time when
+/// Todoist gives them apart, otherwise its date, which then holds the time if
+/// there is one. What tells one occurrence of a repeating task from the next.
+pub fn moment_of(due: &Due) -> &str {
+    due.datetime.as_deref().filter(|datetime| !datetime.is_empty()).unwrap_or(&due.date)
+}
+
+/// A task as Todoist's list of completed tasks describes it.
+#[derive(Clone, Debug, PartialEq, Deserialize)]
+pub struct CompletedTask {
+    #[serde(flatten)]
+    pub task: Task,
+    /// When it was completed, in Unix milliseconds; `None` if that could not be read.
+    #[serde(default, deserialize_with = "instant")]
+    pub completed_at: Option<u64>,
+}
+
+#[derive(Deserialize)]
+struct CompletedPage {
+    #[serde(default, deserialize_with = "null_as_default")]
+    items: Vec<Value>,
+    #[serde(default)]
+    next_cursor: Option<String>,
 }
 
 /// The commands Todoist refused, by command id, each with the reason it gave.
@@ -184,7 +237,7 @@ pub fn task_link(id: &str, app_installed: bool) -> Result<String, String> {
 
 /// Todoist's ids are letters and digits, older ones digits only; nothing that
 /// could change the address an id is put into.
-fn is_id(id: &str) -> bool {
+pub fn is_id(id: &str) -> bool {
     (1..=64).contains(&id.len()) && id.chars().all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-')
 }
 
@@ -415,6 +468,32 @@ impl Client {
         Ok(tasks)
     }
 
+    /// The tasks completed from `since` (included) to `until` (left out), both
+    /// in Unix milliseconds, from every project of the account.
+    pub async fn completed_between(&self, token: &str, since: u64, until: u64) -> Result<Vec<CompletedTask>, ApiError> {
+        let (since, until) = (format_instant(since), format_instant(until));
+        let mut tasks = Vec::new();
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_COMPLETED_PAGES {
+            let mut request = self
+                .http
+                .get(self.url("tasks/completed/by_completion_date"))
+                .bearer_auth(token)
+                .query(&[("since", since.as_str()), ("until", until.as_str()), ("limit", COMPLETED_PAGE_SIZE)]);
+            if let Some(cursor) = &cursor {
+                request = request.query(&[("cursor", cursor.as_str())]);
+            }
+            // A 403 here can be the plan rather than the token.
+            let page: CompletedPage = read(request.send().await.map_err(network)?, false).await?;
+            tasks.extend(lenient_list::<CompletedTask>(page.items, "completed tasks"));
+            match page.next_cursor {
+                Some(next) if !next.is_empty() => cursor = Some(next),
+                _ => break,
+            }
+        }
+        Ok(tasks)
+    }
+
     fn url(&self, path: &str) -> String {
         format!("{}/api/v1/{path}", self.base)
     }
@@ -551,6 +630,100 @@ where
     Ok(Option::<Value>::deserialize(deserializer)?.and_then(|value| serde_json::from_value(value).ok()))
 }
 
+/// An instant as Todoist writes one, read into Unix milliseconds; anything
+/// else becomes `None` instead of failing its parent.
+fn instant<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
+    Ok(Option::<Value>::deserialize(deserializer)?.as_ref().and_then(Value::as_str).and_then(parse_instant))
+}
+
+/// Reads an instant such as `2025-01-16T10:30:00Z`, `2025-01-16T10:30:00.123456Z`
+/// or `2025-01-16T12:30:00+02:00` as Unix milliseconds. Times of day without
+/// an offset name no instant, so they give `None`.
+pub fn parse_instant(text: &str) -> Option<u64> {
+    let text = text.trim();
+    let bytes = text.as_bytes();
+    let number = |from: usize, to: usize| -> Option<i64> {
+        let part = text.get(from..to)?;
+        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    };
+    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') || bytes[13] != b':' || bytes[16] != b':' {
+        return None;
+    }
+    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
+    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
+    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
+        return None;
+    }
+
+    let mut rest = &text[19..];
+    let mut millis = 0;
+    if let Some(fraction) = rest.strip_prefix('.') {
+        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
+        if digits == 0 {
+            return None;
+        }
+        let first = &fraction[..digits.min(3)];
+        millis = first.parse::<i64>().ok()? * 10_i64.pow(3 - first.len() as u32);
+        rest = &fraction[digits..];
+    }
+    let offset_minutes = match rest {
+        "Z" | "z" => 0,
+        _ => {
+            let sign = match rest.as_bytes().first()? {
+                b'+' => 1,
+                b'-' => -1,
+                _ => return None,
+            };
+            let zone = rest[1..].replace(':', "");
+            if zone.len() != 4 || !zone.bytes().all(|byte| byte.is_ascii_digit()) {
+                return None;
+            }
+            let (hours, minutes): (i64, i64) = (zone[..2].parse().ok()?, zone[2..].parse().ok()?);
+            sign * (hours * 60 + minutes)
+        }
+    };
+
+    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
+    u64::try_from(seconds).ok().map(|seconds| seconds * 1_000 + millis as u64)
+}
+
+/// Unix milliseconds as an instant in UTC to the second, the way Todoist's
+/// own examples write one: `2025-02-01T00:00:00Z`.
+pub fn format_instant(ms: u64) -> String {
+    let seconds = (ms / 1_000) as i64;
+    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", of_day / 3_600, of_day % 3_600 / 60, of_day % 60)
+}
+
+/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar
+/// (Howard Hinnant's `days_from_civil`, a public-domain algorithm).
+fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
+    let year = if month <= 2 { year - 1 } else { year };
+    let era = (if year >= 0 { year } else { year - 399 }) / 400;
+    let year_of_era = year - era * 400;
+    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
+    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
+    era * 146_097 + day_of_era - 719_468
+}
+
+/// The other way round: the date that many days after 1970-01-01.
+fn civil_from_days(days: i64) -> (i64, i64, i64) {
+    let shifted = days + 719_468;
+    let era = (if shifted >= 0 { shifted } else { shifted - 146_096 }) / 146_097;
+    let day_of_era = shifted - era * 146_097;
+    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
+    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
+    let month_index = (5 * day_of_year + 2) / 153;
+    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
+    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
+    let year = year_of_era + era * 400 + i64::from(month <= 2);
+    (year, month, day)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +858,96 @@ mod tests {
         for odd in ["", "a/b", "a?b", "a&b", "a b", "../x", "a#b", "é", "a%2Fb", &"7".repeat(65)] {
             assert!(task_link(odd, false).is_err(), "{odd:?}");
         }
+    }
+
+    #[test]
+    fn instants_are_read_the_ways_todoist_writes_them() {
+        // 2025-01-16T10:30:00Z, worked out by hand: 20104 days and 10.5 hours.
+        let expected = (20_104 * 86_400 + 10 * 3_600 + 30 * 60) * 1_000;
+        assert_eq!(parse_instant("2025-01-16T10:30:00Z"), Some(expected));
+        assert_eq!(parse_instant("2025-01-16T10:30:00.000000Z"), Some(expected));
+        assert_eq!(parse_instant("2025-01-16T10:30:00.123456Z"), Some(expected + 123));
+        assert_eq!(parse_instant("2025-01-16T10:30:00.5Z"), Some(expected + 500));
+        assert_eq!(parse_instant("2025-01-16T12:30:00+02:00"), Some(expected));
+        assert_eq!(parse_instant("2025-01-16T05:00:00-0530"), Some(expected));
+        assert_eq!(parse_instant(" 2025-01-16T10:30:00Z "), Some(expected));
+        assert_eq!(parse_instant("1970-01-01T00:00:00Z"), Some(0));
+        // A leap day, and the turn of a century that is not a leap year.
+        assert_eq!(parse_instant("2024-02-29T00:00:00Z"), Some(19_782 * 86_400_000));
+        assert_eq!(parse_instant("2100-03-01T00:00:00Z"), Some(47_541 * 86_400_000));
+        // A wall-clock time names no instant; the rest are not dates at all.
+        for odd in ["2025-01-16T10:30:00", "2025-01-16", "", "2025-13-01T00:00:00Z", "2025-01-16T25:00:00Z", "2025-01-16T10:30:00.Z", "2025-01-16T10:30:00+2:00", "yesterday", "1969-12-31T23:59:59Z", "２０２５-01-16T10:30:00Z"] {
+            assert_eq!(parse_instant(odd), None, "{odd:?}");
+        }
+    }
+
+    #[test]
+    fn instants_are_written_as_todoist_reads_them_and_read_back() {
+        assert_eq!(format_instant(0), "1970-01-01T00:00:00Z");
+        assert_eq!(format_instant(1_737_023_400_999), "2025-01-16T10:30:00Z");
+        assert_eq!(format_instant(19_782 * 86_400_000), "2024-02-29T00:00:00Z");
+        for ms in [0_u64, 951_782_400_000, 1_700_000_000_000, 1_762_819_200_000, 4_102_444_800_000] {
+            assert_eq!(parse_instant(&format_instant(ms)), Some(ms), "{ms}");
+        }
+        // Every day for a few years each way of 2026: the two algorithms agree.
+        for days in 19_000..22_000 {
+            let (year, month, day) = civil_from_days(days);
+            assert_eq!(days_from_civil(year, month, day), days);
+        }
+    }
+
+    #[test]
+    fn reads_a_completed_task_as_the_api_sends_it() {
+        let raw: CompletedPage = serde_json::from_value(json!({
+            "items": [{
+                "id": "6XGgmFVcrG5RRjVr", "content": "Buy milk", "project_id": "6XGgm6PHrGgMpCFX", "parent_id": null,
+                "checked": true, "completed_at": "2025-01-16T10:30:00.000000Z", "completed_by_uid": "1234567",
+                "due": { "date": "2025-02-12", "is_recurring": false, "lang": "en", "string": "tomorrow" }, "priority": 1
+            }, {
+                "id": "2", "content": "No time given", "completed_at": null
+            }, { "no": "id" }],
+            "next_cursor": "14540000435w8hj8pXXwPQJJch.X9DBH8ya2Xenok55"
+        }))
+        .unwrap();
+        assert_eq!(raw.next_cursor.as_deref(), Some("14540000435w8hj8pXXwPQJJch.X9DBH8ya2Xenok55"));
+        let tasks: Vec<CompletedTask> = lenient_list(raw.items, "completed tasks");
+        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks[0].task.content, "Buy milk");
+        assert_eq!(tasks[0].task.project_id.as_deref(), Some("6XGgm6PHrGgMpCFX"));
+        assert_eq!(tasks[0].completed_at, parse_instant("2025-01-16T10:30:00Z"));
+        assert_eq!(tasks[1].completed_at, None);
+    }
+
+    #[test]
+    fn restoring_uses_the_commands_the_sync_endpoint_documents() {
+        let back = serde_json::to_value(Command::uncomplete("t1")).unwrap();
+        assert_eq!(back["type"], "item_uncomplete");
+        assert_eq!(back["args"], json!({ "id": "t1" }));
+
+        // A repeating task done at 9:00 in Madrid goes back to that date, still repeating.
+        let done: Due = serde_json::from_value(json!({
+            "date": "2026-11-11T08:00:00Z", "timezone": "Europe/Madrid", "string": "every day at 9", "lang": "en", "is_recurring": true
+        }))
+        .unwrap();
+        let undo = serde_json::to_value(Command::uncomplete_occurrence("t3", &DueInput::from_due(&done))).unwrap();
+        assert_eq!(undo["type"], "item_update_date_complete");
+        assert_eq!(
+            undo["args"],
+            json!({
+                "id": "t3", "is_forward": false,
+                "due": { "date": "2026-11-11T08:00:00Z", "timezone": "Europe/Madrid", "string": "every day at 9", "lang": "en", "is_recurring": true }
+            })
+        );
+    }
+
+    #[test]
+    fn the_moment_of_a_due_date_is_read_as_the_page_reads_it() {
+        let floating: Due = serde_json::from_value(json!({ "date": "2026-11-11T09:30:00", "string": "at 9:30" })).unwrap();
+        assert_eq!(moment_of(&floating), "2026-11-11T09:30:00");
+        let apart: Due = serde_json::from_value(json!({ "date": "2026-11-11", "datetime": "2026-11-11T08:30:00Z", "string": "" })).unwrap();
+        assert_eq!(moment_of(&apart), "2026-11-11T08:30:00Z");
+        let empty: Due = serde_json::from_value(json!({ "date": "2026-11-11", "datetime": "", "string": "" })).unwrap();
+        assert_eq!(moment_of(&empty), "2026-11-11");
     }
 
     #[test]

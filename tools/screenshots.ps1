@@ -16,7 +16,15 @@
 #
 # A test run differs from a release build in two places, both in the settings
 # window: a "mock API" tag after the title, and the mock's token entry under
-# Account. Before that picture both are set to what a release build shows.
+# Account. Before that picture both are set to what a release build shows. Its
+# notifications would say "[Test]"; TICKPANE_PLAIN_TOASTS=1 makes them look as
+# a release build's (they stay silent).
+#
+# The last picture is a real reminder: Windows shows it, under the installed
+# Tickpane's name and icon, in the corner of the main screen, and this script
+# takes it away again afterwards. Only what changed in that corner after the
+# reminder was asked for is kept; look at the picture before using it, since
+# another program's notification could come at the same moment.
 #
 # Needs the debug build (npx tauri build --debug --no-bundle), Node and
 # PowerShell 7. Afterwards it closes the copy, the backdrop and the mock, and
@@ -129,6 +137,30 @@ public static class Shots {
         }
         return "no backdrop under the area";
     }
+    // The work area of the monitor a window is on.
+    public static RECT WorkOf(IntPtr h) {
+        var info = new MONITORINFO { Size = Marshal.SizeOf(typeof(MONITORINFO)) };
+        GetMonitorInfo(MonitorFromWindow(h, 2), ref info);
+        return info.Work;
+    }
+    // The smallest rectangle (left, top, right, bottom) holding every pixel of
+    // two pictures of 32-bit pixels that differs by more than `threshold` in a
+    // colour; null when none does.
+    public static int[] Changed(byte[] a, byte[] b, int width, int height, int stride, int threshold) {
+        int left = width, top = height, right = -1, bottom = -1;
+        for (int y = 0; y < height; y++) {
+            for (int x = 0; x < width; x++) {
+                int i = y * stride + x * 4;
+                if (Math.Abs(a[i] - b[i]) > threshold || Math.Abs(a[i + 1] - b[i + 1]) > threshold || Math.Abs(a[i + 2] - b[i + 2]) > threshold) {
+                    if (x < left) left = x;
+                    if (x > right) right = x;
+                    if (y < top) top = y;
+                    if (y > bottom) bottom = y;
+                }
+            }
+        }
+        return right < 0 ? null : new[] { left, top, right + 1, bottom + 1 };
+    }
     public static bool CursorIn(RECT area) {
         POINT p; GetCursorPos(out p);
         return p.X >= area.L && p.X < area.R && p.Y >= area.T && p.Y < area.B;
@@ -189,6 +221,36 @@ function Invoke-Backend([string]$command, [string]$arguments = '{}', [string]$pa
 
 function Copies { @(Get-CimInstance Win32_Process -Filter "Name='tickpane.exe'") }
 
+# Takes the picture's reminder away from the screen and the notification
+# centre, by its tag, through Windows PowerShell, which can call WinRT.
+function Remove-Reminder([string]$tag) {
+    $script = @"
+[void][Windows.UI.Notifications.ToastNotificationManager, Windows.UI.Notifications, ContentType = WindowsRuntime]
+[Windows.UI.Notifications.ToastNotificationManager]::History.Remove('$tag', 'reminders', 'com.bostan7.tickpane')
+"@
+    $encoded = [Convert]::ToBase64String([Text.Encoding]::Unicode.GetBytes($script))
+    & "$env:SystemRoot\System32\WindowsPowerShell\v1.0\powershell.exe" -NoProfile -NonInteractive -EncodedCommand $encoded | Out-Null
+}
+
+# A part of the screen as a picture, and its pixels.
+function Get-Screen([Shots+RECT]$area) {
+    $bitmap = [System.Drawing.Bitmap]::new($area.R - $area.L, $area.B - $area.T, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+    $graphics.CopyFromScreen($area.L, $area.T, 0, 0, $bitmap.Size)
+    $graphics.Dispose()
+    $bitmap
+}
+
+function Get-Pixels([System.Drawing.Bitmap]$bitmap) {
+    $all = [System.Drawing.Rectangle]::new(0, 0, $bitmap.Width, $bitmap.Height)
+    $data = $bitmap.LockBits($all, [System.Drawing.Imaging.ImageLockMode]::ReadOnly, [System.Drawing.Imaging.PixelFormat]::Format32bppArgb)
+    $bytes = [byte[]]::new($data.Stride * $bitmap.Height)
+    [System.Runtime.InteropServices.Marshal]::Copy($data.Scan0, $bytes, 0, $bytes.Length)
+    $stride = $data.Stride
+    $bitmap.UnlockBits($data)
+    @{ Bytes = $bytes; Stride = $stride }
+}
+
 # Photographs a window with the backdrop around it. Windows redraws the glass
 # for the new order in the pause.
 function Save-Shot([IntPtr]$window, [string]$name, [int]$settle = 700) {
@@ -196,6 +258,14 @@ function Save-Shot([IntPtr]$window, [string]$name, [int]$settle = 700) {
     Start-Sleep -Milliseconds $settle
     $area = [Shots]::Around($window, $padding)
     $intruder = [Shots]::Intruder($area, $script:copy.ProcessId, $script:backdrop.Id)
+    if ($intruder) {
+        # Some programs put a window over everything for a moment (seen twice
+        # with the Claude app's on 2026-11-11): give it a few seconds to go.
+        Write-Host "   $intruder lies over $name; waiting for it to go"
+        [void](Wait-Until { [Shots]::Raise($window); -not [Shots]::Intruder($area, $script:copy.ProcessId, $script:backdrop.Id) } 8)
+        Start-Sleep -Milliseconds $settle
+        $intruder = [Shots]::Intruder($area, $script:copy.ProcessId, $script:backdrop.Id)
+    }
     if ($intruder) { throw "Not taken, ${name}: a window of another program lies over it: $intruder." }
     if ([Shots]::CursorIn($area)) {
         Write-Host "   the mouse pointer is over $name; waiting for it to move away"
@@ -311,6 +381,7 @@ try {
     $start.CreateNoWindow = $true
     $start.Environment['TICKPANE_API_BASE'] = $mockBase
     $start.Environment['TICKPANE_PIN'] = 'off'
+    $start.Environment['TICKPANE_PLAIN_TOASTS'] = '1'
     $start.Environment['WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS'] = "--remote-debugging-port=$CdpPort"
     [void][System.Diagnostics.Process]::Start($start)
     if (-not (Wait-Until { (Copies).Count -gt 0 } 20)) { throw 'The debug copy did not start.' }
@@ -320,13 +391,19 @@ try {
     $ui = (Page @("eval:window.__TAURI_INTERNALS__.invoke('get_ui_state')")) -join "`n" | ConvertFrom-Json
     if (-not $ui.mockApi) { throw 'The copy does not use the mock API; stopping before anything else.' }
     Invoke-Backend 'set_locked' '{ locked: true }'
-    Page @('waitfor:Plan the product launch', 'wait:1500') | Out-Null
+    # The demo has three tasks done earlier today, which the footer counts.
+    Page @('waitfor:Plan the product launch', 'waitfor:3 done today', 'wait:1500') | Out-Null
     $widget = [Shots]::Find($script:copy.ProcessId, 'Tickpane')
     $tray = [Shots]::FindClass($script:copy.ProcessId, 'tray_icon_app')
     if ($widget -eq [IntPtr]::Zero -or $tray -eq [IntPtr]::Zero) { throw "The copy's widget or tray window was not found." }
 
     Step 'the widget'
     Save-Shot $widget 'widget'
+
+    Step 'what was done today'
+    Page @('click:3 done today', 'waitfor:Done today', 'unhover', 'eval:document.activeElement?.blur?.()', 'wait:500') | Out-Null
+    Save-Shot $widget 'done-today'
+    Page @('click:Back to the tasks', 'unhover', 'wait:300') | Out-Null
 
     Step 'an opened task, in its project'
     # Its project's view, where it comes first, so that it opens without the
@@ -368,12 +445,46 @@ try {
     $release = "(() => { document.querySelectorAll('.tag').forEach((tag) => tag.remove()); for (const note of document.querySelectorAll('p.note')) note.textContent = note.textContent.replace('$tokenEntry', '$releaseTokenEntry'); return true; })()"
     Page @("eval:$release", 'wait:300') 'settings' | Out-Null
     Save-Shot $settings 'settings'
-    Invoke-Backend 'settings_close' '{}' 'settings'
+    # From the widget's page: asked from its own page, the window closes
+    # before the call can answer, and the call is taken for a failure.
+    Invoke-Backend 'settings_close'
+    [void](Wait-Until { [Shots]::Find($script:copy.ProcessId, 'Tickpane settings') -eq [IntPtr]::Zero } 10)
+
+    Step 'a reminder, as Windows shows it'
+    # Last, since it stays on the screen until it is answered. Windows draws
+    # notifications in the corner of the main screen, in no window this can
+    # find, so the corner is photographed before and after it comes, and the
+    # part that changed is the notification. The corner lies below the widget.
+    $work = [Shots]::WorkOf($widget)
+    $corner = New-Object Shots+RECT
+    $corner.L = $work.R - 720; $corner.T = $work.B - 520; $corner.R = $work.R; $corner.B = $work.B
+    $intruder = [Shots]::Intruder($corner, $script:copy.ProcessId, $script:backdrop.Id)
+    if ($intruder) { throw "Not taken, reminder: a window of another program lies over the corner: $intruder." }
+    $plain = Get-Screen $corner
+    $script:reminderTag = 'd9'
+    Invoke-RestMethod "$mockBase/control/due-soon?seconds=6&id=$($script:reminderTag)" | Out-Null
+    Invoke-Backend 'refresh'
+    # Due in six seconds; then it slides in.
+    Start-Sleep -Seconds 10
+    $shown = Get-Screen $corner
+    $before = Get-Pixels $plain
+    $after = Get-Pixels $shown
+    $bounds = [Shots]::Changed($before.Bytes, $after.Bytes, $shown.Width, $shown.Height, $after.Stride, 24)
+    if ($null -eq $bounds) { throw 'No notification appeared in the corner for the reminder.' }
+    $crop = [System.Drawing.Rectangle]::FromLTRB(
+        [Math]::Max(0, $bounds[0] - $padding), [Math]::Max(0, $bounds[1] - $padding),
+        [Math]::Min($shown.Width, $bounds[2] + $padding), [Math]::Min($shown.Height, $bounds[3] + $padding))
+    $picture = $shown.Clone($crop, $shown.PixelFormat)
+    $file = Join-Path $out 'reminder.png'
+    $picture.Save($file, [System.Drawing.Imaging.ImageFormat]::Png)
+    foreach ($each in $picture, $plain, $shown) { $each.Dispose() }
+    Write-Host "   saved $file (the notification took $($bounds[2] - $bounds[0]) by $($bounds[3] - $bounds[1]) pixels; look at it before using it)"
 } catch {
     $failed = $true
     Write-Host "FAILED: $($_.Exception.Message)"
 } finally {
     Step 'cleaning up'
+    if ($script:reminderTag) { Remove-Reminder $script:reminderTag }
     if ((Copies | Where-Object { $_.ExecutablePath -eq $exe }).Count -gt 0) {
         & $exe --quit | Out-Null
         [void](Wait-Until { (Copies | Where-Object { $_.ExecutablePath -eq $exe }).Count -eq 0 } 20)

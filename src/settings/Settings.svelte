@@ -7,6 +7,7 @@
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { nearestTextSize, OPACITY, TEXT_SIZES, WIDTH } from "../lib/appearance";
   import {
+    checkReminders,
     closeSettings,
     disconnectAccount,
     dismissSettingsProblem,
@@ -19,10 +20,13 @@
     setAutostart,
     setCompact,
     setOpacity,
+    setReminderLead,
+    setReminders,
     setTextSize,
     setWidth,
     settingsReady,
     SOURCE_NAME,
+    testReminder,
     type Autostart,
     type SyncStatus,
     type UiState,
@@ -41,6 +45,19 @@
 
   /** A slider's own value while it is being dragged, so that it does not wait for the round trip. */
   let dragged = $state<{ opacity?: number; width?: number }>({});
+
+  /** When a reminder comes, in minutes before the task's time. Kept in step with REMINDER_LEADS in src-tauri/src/settings.rs. */
+  const LEADS = [
+    { minutes: 0, name: "On time", title: "At the task's time" },
+    { minutes: 5, name: "5 min", title: "5 minutes before" },
+    { minutes: 10, name: "10 min", title: "10 minutes before" },
+    { minutes: 15, name: "15 min", title: "15 minutes before" },
+    { minutes: 30, name: "30 min", title: "30 minutes before" },
+    { minutes: 60, name: "1 hour", title: "An hour before" },
+  ];
+  /** Said for a moment after the test reminder is sent. */
+  let testSent = $state(false);
+  let testTimer: ReturnType<typeof setTimeout> | undefined;
 
   /** The question before disconnecting is showing. */
   let confirming = $state(false);
@@ -101,10 +118,20 @@
       disposed = true;
       stops.forEach((stop) => stop());
       window.removeEventListener("focus", askWindows);
+      clearTimeout(testTimer);
     };
   });
 
+  function tryReminder() {
+    void testReminder();
+    testSent = true;
+    clearTimeout(testTimer);
+    testTimer = setTimeout(() => (testSent = false), 6000);
+  }
+
   function askWindows() {
+    // Notifications can be switched off for Tickpane in Windows' settings meanwhile.
+    void checkReminders();
     getAutostart().then(
       (next) => (autostart = next),
       (error) => console.error("could not read the startup entry", error),
@@ -255,6 +282,32 @@
           <Toggle checked={ui.compact} label="Compact" onchange={(next) => void setCompact(next)} />
         </div>
         <p class="note quiet">To move the widget or change its height, unlock it and drag.</p>
+      </section>
+
+      <section aria-labelledby="reminders-heading">
+        <h2 id="reminders-heading">Reminders</h2>
+        <div class="row switch">
+          <div>
+            <p class="name">Remind me</p>
+            <p class="note">A Windows notification when a task with a time comes due, with Done and Snooze. Tasks with only a date get none.</p>
+          </div>
+          <Toggle checked={ui.reminders} label="Reminders" onchange={(next) => void setReminders(next)} />
+        </div>
+        <div class="row">
+          <span class="name" id="lead-label">When</span>
+          <div class="segments" role="radiogroup" aria-labelledby="lead-label">
+            {#each LEADS as lead (lead.minutes)}
+              <button type="button" role="radio" aria-checked={lead.minutes === ui.reminderLead} disabled={!ui.reminders} title={lead.title} onclick={() => void setReminderLead(lead.minutes)}>
+                {lead.name}
+              </button>
+            {/each}
+          </div>
+        </div>
+        {#if ui.reminderNote}<p class="note warn" role="status">{ui.reminderNote}</p>{/if}
+        <div class="row switch">
+          <p class="note quiet">Do not disturb is Windows' own: it holds reminders back, or lets them through, as you set it there.</p>
+          <button class="button" type="button" disabled={!ui.reminders} onclick={tryReminder}>{testSent ? "Sent" : "Show a test reminder"}</button>
+        </div>
       </section>
 
       <section aria-labelledby="windows-heading">
@@ -492,6 +545,10 @@
     background: color-mix(in srgb, var(--accent) 18%, transparent);
     font-weight: 600;
     color: var(--accent);
+  }
+
+  .segments button:disabled {
+    opacity: 0.45;
   }
 
   .value {

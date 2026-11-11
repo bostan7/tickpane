@@ -3,7 +3,7 @@
 // functions, so the rules can be tested.
 
 import { addDays, dayOf, formatDay, formatDayHeading, formatTime, parseDue, type Day, type DueMoment } from "./dates";
-import { colorOf, plainText, priorityLevel, type Project, type Task, type TaskData } from "./todoist";
+import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task, type TaskData } from "./todoist";
 
 export type View =
   | { kind: "today" }
@@ -274,6 +274,32 @@ function dueNow(context: Context): { overdue: Task[]; dueToday: Task[] } {
 export function dueCounts(data: TaskData, now: Date): { today: number; overdue: number } {
   const { overdue, dueToday } = dueNow(createContext(data, now));
   return { today: dueToday.length, overdue: overdue.length };
+}
+
+/** A task the lists show that has a time of day: when that is, and its project. */
+export interface TimedTask {
+  task: Task;
+  /** Milliseconds since the epoch, as the lists read the due date. */
+  at: number;
+  project: Project | null;
+}
+
+/**
+ * The tasks with a time of day, earliest first, with when that time is: what
+ * reminders are about. They are read exactly as the lists read them (a time
+ * fixed to a zone, a floating one, daylight saving), and the same tasks are
+ * left out: those being completed, those of archived projects, and headings,
+ * which cannot be completed.
+ */
+export function timedTasks(data: TaskData, now: Date): TimedTask[] {
+  const context = createContext(data, now);
+  const timed: TimedTask[] = [];
+  for (const task of context.visible) {
+    const due = dueOf(context, task);
+    if (due?.at == null || !isCompletable(task)) continue;
+    timed.push({ task, at: due.at, project: task.project_id ? (context.projects.get(task.project_id) ?? null) : null });
+  }
+  return timed.sort((a, b) => a.at - b.at || (a.task.id < b.task.id ? -1 : 1));
 }
 
 function todayView(context: Context, collapsed: ReadonlySet<string>): ViewModel {

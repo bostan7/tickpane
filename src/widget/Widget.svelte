@@ -7,9 +7,12 @@
     dismissSettingsProblem,
     endPeek,
     getData,
+    getDoneToday,
     getUiState,
+    onDoneToday,
     onFilterResult,
     onNotice,
+    onRevealTask,
     onSyncStatus,
     onTaskData,
     onUiState,
@@ -17,20 +20,26 @@
     openSettings,
     openTask,
     refresh,
+    refreshDoneToday,
+    restoreTask,
     setCompact,
     setDueCounts,
     setGroupCollapsed,
     setLocked,
+    setReminderSchedule,
     setView,
     undoComplete,
     updateTask,
     updateTasks,
     widgetReady,
+    type DoneToday as DoneList,
     type FilterResult,
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
+  import { doneLabel, doneNote, doneRows, type DoneRow } from "../lib/done";
+  import { reminderSchedule } from "../lib/reminders";
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
   import { hotkeyWarning } from "../lib/hotkeys";
   import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
@@ -51,6 +60,7 @@
   } from "../lib/views";
   import AddBox from "./AddBox.svelte";
   import ConnectPanel from "./ConnectPanel.svelte";
+  import DoneToday from "./DoneToday.svelte";
   import MoveOverdue from "./MoveOverdue.svelte";
   import TaskRow from "./TaskRow.svelte";
   import ViewSwitcher from "./ViewSwitcher.svelte";
@@ -60,6 +70,10 @@
   // Replaced wholesale on every update, so there is no need to track them deeply.
   let data = $state.raw<TaskData>(EMPTY_DATA);
   let filter = $state.raw<FilterResult | null>(null);
+  /** What was completed lately, as the backend lists it; the page keeps today's. */
+  let done = $state.raw<DoneList | null>(null);
+  /** The list of what was completed today shows in place of the tasks. */
+  let showDone = $state(false);
   let now = $state(new Date());
 
   /** The add-task box is showing. */
@@ -171,18 +185,46 @@
   /** Something the folded widget would otherwise keep to itself; shown as a dot with the text behind it. */
   const foldedAlert = $derived(notice ?? ui?.settingsProblem ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? hotkeyProblem?.detail ?? null);
 
+  /** Today's completions, the same today as the Today view's. */
+  const doneToday = $derived(connected ? doneRows(done, now) : []);
+  /** How many were completed today; null until Todoist has been asked. */
+  const doneCount = $derived(connected && done?.ready ? doneToday.length : null);
+  /** Where the list of completions comes from, when it is not simply Todoist's. */
+  const doneText = $derived(doneNote(done));
+
   /**
    * What the tray icon's tooltip is told: how many tasks are due today and how
-   * many are overdue, whichever view is showing. Nothing while there are no
-   * tasks to count.
+   * many are overdue, whichever view is showing, and how many were completed
+   * today. Nothing while there are no tasks to count.
    */
-  const counts = $derived(connected && status?.hasSnapshot ? dueCounts(data, now) : null);
+  const counts = $derived(connected && status?.hasSnapshot ? { ...dueCounts(data, now), done: doneCount ?? 0 } : null);
   let reported: string | undefined;
   $effect(() => {
-    const key = counts ? `${counts.today}/${counts.overdue}` : "none";
+    const key = counts ? `${counts.today}/${counts.overdue}/${counts.done}` : "none";
     if (key === reported) return;
     reported = key;
     void setDueCounts(counts);
+  });
+
+  // The reminders keep time in the backend, which is told what is due by the
+  // same reading of the dates as the lists use: whenever the tasks change,
+  // and every ten minutes, for a PC whose time zone or daylight saving moved.
+  // The sync time goes along, so that the backend decides what was missed
+  // while the PC slept only on a list made after it woke. The status comes
+  // after the tasks it describes, so this time is never newer than the list.
+  const scheduleTick = $derived(Math.floor(now.getTime() / 600_000));
+  // Plain values, so that a change of the sync phase alone sends nothing, and
+  // a sync that changed none of the list sends only its time.
+  const scheduleLive = $derived(connected && (status?.hasSnapshot ?? false));
+  const scheduleSynced = $derived(status?.syncedAt ?? null);
+  let sentSchedule: string | undefined;
+  $effect(() => {
+    void scheduleTick;
+    const entries = scheduleLive ? reminderSchedule(data, new Date()) : [];
+    const key = JSON.stringify(entries);
+    const changed = key !== sentSchedule;
+    sentSchedule = key;
+    void setReminderSchedule(changed ? entries : null, scheduleLive ? scheduleSynced : null);
   });
 
   onMount(() => {
@@ -195,15 +237,19 @@
     keep(onSyncStatus((next) => (status = next)));
     keep(onTaskData((next) => (data = next)));
     keep(onFilterResult((next) => (filter = next)));
+    keep(onDoneToday((next) => (done = next)));
+    keep(onRevealTask((id) => revealTask(id)));
     // A ticked task that could not be completed is back in the list; say why.
     keep(onNotice((next) => say(closeFailure(next.tasks, next.reason))));
 
-    Promise.all([getUiState(), getData()])
-      .then(([initialUi, bundle]) => {
+    Promise.all([getUiState(), getData(), getDoneToday()])
+      .then(([initialUi, bundle, completions]) => {
         ui = initialUi;
         status = bundle.status;
         data = bundle.data;
         filter = bundle.filter;
+        // Unless an update has already come in, which is newer.
+        done ??= completions;
       })
       .catch((error) => console.error("could not read the widget state", error))
       .finally(() => widgetReady());
@@ -231,8 +277,62 @@
   function chooseView(next: View) {
     open = null;
     detailsFor = null;
+    showDone = false;
     void setView(next);
   }
+
+  /** Opens the list of what was completed today in place of the tasks, or goes back. */
+  function toggleDone() {
+    showDone = !showDone;
+    if (!showDone) return;
+    open = null;
+    adding = false;
+    void refreshDoneToday();
+  }
+
+  function restore(row: DoneRow) {
+    restoreTask(row.key).catch((reason) => say(messageOf(reason)));
+  }
+
+  /** The task a reminder opened, for the keyboard to go to once its row is in the list. */
+  let pendingFocus: string | null = null;
+
+  /**
+   * A reminder was clicked, and the widget is coming to the front: the task
+   * opens, in a view that lists it. The view stays unless it does not list
+   * the task; then Today, or failing that Upcoming, which list every task due
+   * in the coming week.
+   */
+  function revealTask(id: string) {
+    showDone = false;
+    adding = false;
+    open = null;
+    const lists = (candidate: View) =>
+      buildView(candidate, data, candidate.kind === "filter" ? (filterAnswer?.tasks ?? null) : null, collapsed, new Date()).groups.some(
+        (group) => !group.collapsed && group.rows.some((row) => row.task.id === id),
+      );
+    if (!lists(view)) {
+      const instead = ([{ kind: "today" }, { kind: "upcoming" }] as View[]).find(lists);
+      if (instead) chooseView(instead);
+    }
+    detailsFor = id;
+    keyboardTask = id;
+    pendingFocus = id;
+  }
+
+  // Once the row of the task a reminder opened is in the list and the widget
+  // has the keyboard, the keyboard goes to it.
+  $effect(() => {
+    void model;
+    if (!peeking || pendingFocus === null) return;
+    const id = pendingFocus;
+    void tick().then(() => {
+      const row = rows().find((each) => each.dataset.taskId === id);
+      if (!row) return;
+      pendingFocus = null;
+      focusRow(row);
+    });
+  });
 
   // The backend hides the task at once and tells Todoist a few seconds later,
   // which is what makes Undo possible. `row` is the row the keyboard left it
@@ -353,6 +453,11 @@
       open = null;
       return;
     }
+    if (showDone) {
+      event.preventDefault();
+      showDone = false;
+      return;
+    }
     if (!peeking) return;
     setTimeout(() => {
       if (!event.defaultPrevented && ui?.peeking) void endPeek();
@@ -466,7 +571,7 @@
     <header class="bar" onmousedown={beginDrag} onclick={unfoldFromBar}>
       <h1>{connected ? title : "Tickpane"}</h1>
       <p class="bar-count" class:warn={summary.warn} aria-live="polite">
-        {summary.text}{#if summary.overdue > 0}<span class="bar-overdue">&nbsp;· {summary.overdue} overdue</span>{/if}
+        {summary.text}{#if summary.overdue > 0}<span class="bar-overdue">&nbsp;· {summary.overdue} overdue</span>{/if}{#if doneCount}<span class="bar-done">&nbsp;· {doneCount} done</span>{/if}
       </p>
       {#if foldedAlert}<span class="status-dot warn" role="img" aria-label={foldedAlert} title={foldedAlert}></span>{/if}
       <button class="icon-button" type="button" title="Show the list" aria-label="Show the list" aria-expanded="false" onclick={() => void setCompact(false)}>
@@ -532,7 +637,9 @@
   {/if}
 
   <section class="body" aria-live="polite" bind:this={list} onfocusin={rememberRow}>
-    {#if body === "connect"}
+    {#if showDone && connected}
+      <DoneToday rows={doneToday} projects={data.projects} note={doneText} onrestore={restore} onclose={() => (showDone = false)} />
+    {:else if body === "connect"}
       <ConnectPanel invalid={status?.auth === "invalid"} />
     {:else if body === "list"}
       {#each model.groups as group (group.id)}
@@ -647,6 +754,11 @@
     <span class="status-dot {statusLine.tone}"></span>
     <span class="status" title={peeking ? PEEK_KEYS : (status?.error ?? undefined)}>{statusLine.text}</span>
     {#if hotkeyProblem}<span class="hotkey-problem" title={hotkeyProblem.detail}>{hotkeyProblem.label}</span>{/if}
+    {#if doneCount}
+      <button class="done-button" class:active={showDone} type="button" aria-expanded={showDone} title={showDone ? "Back to the tasks" : "What was completed today"} onclick={toggleDone}>
+        {doneLabel(doneCount)}
+      </button>
+    {/if}
     <!-- During a peek the keys need the room. -->
     {#if ui && !peeking}<span class="version">v{ui.version}</span>{/if}
     <button class="footer-button" type="button" title="Settings" aria-label="Settings" onclick={() => void openSettings()}>
@@ -714,6 +826,10 @@
 
   .bar-overdue {
     color: var(--overdue);
+  }
+
+  .bar-done {
+    color: var(--text-3);
   }
 
   .unlocked .bar {
@@ -1112,6 +1228,36 @@
   .footer-button:hover {
     background: var(--fill-hover);
     color: var(--text);
+  }
+
+  /* How many were completed today; it opens the list of them. */
+  .done-button {
+    flex: none;
+    margin: -3px 0;
+    padding: 2px 6px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    font-size: inherit;
+    color: var(--text-3);
+    cursor: default;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .done-button:hover {
+    background: var(--fill-hover);
+    color: var(--text);
+  }
+
+  .done-button.active {
+    color: var(--done-mark);
+  }
+
+  .done-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   /* It names a file and a folder, which are worth copying. */

@@ -2,6 +2,7 @@
 // and the payloads in src-tauri/src/sync.rs.
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import type { ReminderEntry } from "./reminders";
 import type { DueInput, Task, TaskData } from "./todoist";
 import type { View } from "./views";
 
@@ -25,10 +26,11 @@ export interface HotkeyStatus {
   problem: string | null;
 }
 
-/** How many tasks are due, as the Today view lists them. */
+/** How many tasks are due, as the Today view lists them, and how many were completed today. */
 export interface DueCounts {
   today: number;
   overdue: number;
+  done: number;
 }
 
 /** Window and preference state. */
@@ -64,6 +66,12 @@ export interface UiState {
   compact: boolean;
   /** The widget's width in logical pixels, as it is saved. */
   width: number;
+  /** A Windows notification when a task with a time of day comes due. */
+  reminders: boolean;
+  /** How long before the task's time it comes, in minutes: 0, 5, 10, 15, 30 or 60. */
+  reminderLead: number;
+  /** Why reminders cannot show, when Windows will not show them. */
+  reminderNote: string | null;
   /** What the tray tooltip says is due; null while there is nothing to count. */
   counts: DueCounts | null;
   /** Set when the settings file could not be read at startup, until it is dismissed. */
@@ -139,6 +147,35 @@ export interface Unchanged {
   reason: string;
 }
 
+/** One completion. Mirrors `DoneEntry` in src-tauri/src/sync/done.rs. */
+export interface DoneEntry {
+  /** The task and the time it was completed, which tell this completion from another of the same task. */
+  key: string;
+  id: string;
+  /** The task's name, as Todoist holds it (Markdown and all). */
+  content: string;
+  projectId: string | null;
+  /** When it was completed, in milliseconds since the epoch. */
+  completedAt: number;
+  repeats: boolean;
+  /** Why it cannot be restored from the widget, as a sentence; null when it can. */
+  noRestore: string | null;
+}
+
+/** What was completed lately. Mirrors `DoneToday` in src-tauri/src/sync/done.rs. */
+export interface DoneToday {
+  /** Newest first, over the last day and a half; the page keeps today's. */
+  items: DoneEntry[];
+  /** "todoist" lists what was completed anywhere; "widget" only what was completed here. */
+  source: "todoist" | "widget";
+  /** Why the list is not, or not quite, Todoist's, as a sentence. */
+  problem: string | null;
+  /** When Todoist's list was read, if Todoist could not be reached since. */
+  staleSince: number | null;
+  /** False until Todoist has been asked once: there is no count to show yet. */
+  ready: boolean;
+}
+
 /** Tasks that had been hidden as done are back, because completing them failed. */
 export interface Notice {
   /** Their names, as Todoist holds them (Markdown and all). */
@@ -180,6 +217,29 @@ export const updateTasks = (edits: TaskEdit[]) => invoke<Unchanged[]>("update_ta
  * message for the user.
  */
 export const addTask = (text: string) => invoke<Task | null>("add_task", { text });
+
+/** What was completed lately, from Todoist's list and from this widget. */
+export const getDoneToday = () => invoke<DoneToday>("get_done_today");
+/** Has Todoist's list of completed tasks read again; the answer comes as an event. */
+export const refreshDoneToday = () => invoke<void>("refresh_done_today");
+/** Takes a completion back in Todoist. Rejects with a message for the user, and then the task is as it was. */
+export const restoreTask = (key: string) => invoke<void>("restore_task", { key });
+
+// Reminders.
+/**
+ * The tasks with a time of day, for the backend to keep time by, and when the
+ * tasks they were read from were synced (`SyncStatus.syncedAt`). `null` keeps
+ * the list sent last, for a sync that changed none of it.
+ */
+export const setReminderSchedule = (entries: ReminderEntry[] | null, syncedAt: number | null) =>
+  invoke<void>("set_reminder_schedule", { entries, syncedAt });
+export const setReminders = (enabled: boolean) => invoke<void>("set_reminders", { enabled });
+/** How long before a task's time its reminder comes, in minutes. */
+export const setReminderLead = (minutes: number) => invoke<void>("set_reminder_lead", { minutes });
+/** Shows a notification for a try. */
+export const testReminder = () => invoke<void>("test_reminder");
+/** Asks Windows again whether it shows Tickpane's notifications; a change comes with the next UI state. */
+export const checkReminders = () => invoke<void>("check_reminders");
 
 export const setView = (view: View) => invoke<void>("set_view", { view });
 export const setGroupCollapsed = (group: string, collapsed: boolean) =>
@@ -255,6 +315,9 @@ export const onSyncStatus = on<SyncStatus>("sync-status");
 export const onTaskData = on<TaskData>("tasks-data");
 export const onFilterResult = on<FilterResult | null>("filter-result");
 export const onNotice = on<Notice>("task-notice");
+export const onDoneToday = on<DoneToday>("done-today");
+/** A reminder was clicked: the widget is coming to the front, and this task should open. */
+export const onRevealTask = on<string>("reveal-task");
 /**
  * The quick-add popup is on screen. `focused` is false when it does not have
  * the keyboard: Windows would not hand it over, or the popup came back by

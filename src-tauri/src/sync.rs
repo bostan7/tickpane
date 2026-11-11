@@ -3,6 +3,7 @@
 //! What the user changes from the widget is in `actions`.
 
 mod actions;
+mod done;
 
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
@@ -14,9 +15,11 @@ use tokio::sync::Notify;
 
 pub use self::actions::{TaskEdit, Unchanged};
 use self::actions::{ClosingTask, Closings};
+pub use self::done::DoneToday;
+use self::done::{Done, DONE_EVENT};
 use crate::credentials;
 use crate::store::{self, DataView, Snapshot};
-use crate::todoist::{ApiError, Client, SyncDelta, Task, FULL_SYNC_TOKEN};
+use crate::todoist::{self, ApiError, Client, SyncDelta, Task, FULL_SYNC_TOKEN};
 
 const STATUS_EVENT: &str = "sync-status";
 const DATA_EVENT: &str = "tasks-data";
@@ -97,6 +100,18 @@ pub struct DataBundle {
     pub filter: Option<FilterResult>,
 }
 
+/// What has become of one occurrence of a task, for a reminder about to be
+/// shown or one already on screen.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Occurrence {
+    /// Still open, and still due at that moment.
+    Open,
+    /// Ticked in the widget a moment ago; Todoist may not know yet, and Undo can bring it back.
+    Closing,
+    /// Completed, deleted or moved to another time, or not known at all.
+    Gone,
+}
+
 pub struct SyncEngine {
     inner: Mutex<Inner>,
     wake: Notify,
@@ -133,6 +148,8 @@ struct Inner {
     failures: u32,
     cache_saved_ms: u64,
     closing: Closings,
+    /// What was completed today, from Todoist's list and from here.
+    done: Done,
 }
 
 impl Inner {
@@ -150,6 +167,7 @@ impl Inner {
             failures: 0,
             cache_saved_ms: now_ms(),
             closing: Closings::default(),
+            done: Done::default(),
         }
     }
 }
@@ -174,6 +192,18 @@ impl SyncEngine {
     pub fn bundle(&self) -> DataBundle {
         let inner = self.lock();
         DataBundle { status: status_of(&inner), data: task_data(&inner), filter: inner.filter.clone() }
+    }
+
+    /// What has become of a task's occurrence at `due` (as `todoist::moment_of`
+    /// reads it), by the tasks as they are known now.
+    pub fn occurrence(&self, id: &str, due: &str) -> Occurrence {
+        let inner = self.lock();
+        let same = inner.snapshot.tasks.get(id).and_then(|task| task.due.as_ref()).is_some_and(|known| todoist::moment_of(known) == due);
+        match (same, inner.closing.contains(id)) {
+            (false, _) => Occurrence::Gone,
+            (true, true) => Occurrence::Closing,
+            (true, false) => Occurrence::Open,
+        }
     }
 
     /// Asks for a sync now (subject to `MIN_GAP`).
@@ -231,12 +261,15 @@ impl SyncEngine {
             inner.cache_saved_ms = now;
             // Tasks ticked off under the previous account are not this account's to complete.
             inner.closing.clear();
+            inner.done = Done::default();
             (inner.snapshot.clone(), task_data(&inner))
         };
         self.save_cache(&snapshot);
         emit(app, DATA_EVENT, data);
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+        emit(app, DONE_EVENT, self.done_today());
         self.emit_status(app);
+        self.want_done(app);
         // The loop may be parked waiting for a token; get it going again.
         self.wake.notify_one();
         Ok(())
@@ -267,6 +300,7 @@ impl SyncEngine {
             inner.filter_forced = false;
             inner.failures = 0;
             inner.closing.clear();
+            inner.done = Done::default();
             task_data(&inner)
         };
         // An answer that was already being folded in may still be writing the
@@ -282,6 +316,7 @@ impl SyncEngine {
 
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         emit(app, DATA_EVENT, data);
+        emit(app, DONE_EVENT, self.done_today());
         self.emit_status(app);
         Ok(note)
     }
@@ -343,11 +378,21 @@ impl SyncEngine {
         also: impl FnOnce(&mut Inner) -> Touched,
     ) -> Option<bool> {
         let now = now_ms();
-        let (data, filter, to_save, run_filter) = {
+        let (data, filter, to_save, run_filter, read_done) = {
             let mut inner = self.lock();
             if inner.token.as_deref() != Some(token) {
                 return None;
             }
+            // Something was completed, here or elsewhere: a task that leaves as
+            // done, or a repeating one that moved on to another date, which is
+            // all a sync says of a repeating task completed in another app.
+            let completions = delta.full_sync
+                || delta.tasks.iter().any(|task| {
+                    task.checked
+                        || (task.due.as_ref().is_some_and(|due| due.is_recurring)
+                            && inner.snapshot.tasks.get(&task.id).is_some_and(|known| known.due != task.due))
+                });
+            let read_done = completions || inner.done.is_stale();
             let mut changed = inner.snapshot.apply(delta, now);
             // A completed repeating task that was only waiting to hear its next date now has it.
             changed |= inner.closing.release_confirmed();
@@ -367,7 +412,7 @@ impl SyncEngine {
             let filter_stale = inner.filter_fetched.is_none_or(|at| at.elapsed() >= FILTER_MAX_AGE);
             let run_filter = inner.filter_query.is_some() && (changed || filter_stale || inner.filter_forced);
             inner.filter_forced = false;
-            (changed.then(|| task_data(&inner)), touched.filter.then(|| inner.filter.clone()), to_save, run_filter)
+            (changed.then(|| task_data(&inner)), touched.filter.then(|| inner.filter.clone()), to_save, run_filter, read_done)
         };
 
         if let Some(snapshot) = to_save {
@@ -380,6 +425,9 @@ impl SyncEngine {
         }
         if let Some(data) = data {
             emit(app, DATA_EVENT, data);
+        }
+        if read_done {
+            self.want_done(app);
         }
         Some(run_filter)
     }

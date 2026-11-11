@@ -23,6 +23,9 @@ pub const MAX_OPACITY: u8 = 100;
 pub const DEFAULT_TEXT_SIZE: u16 = 100;
 pub const MIN_TEXT_SIZE: u16 = 80;
 pub const MAX_TEXT_SIZE: u16 = 150;
+/// How long before a task's time its reminder can come, in minutes: at the
+/// time, or so many minutes before.
+pub const REMINDER_LEADS: [u16; 6] = [0, 5, 10, 15, 30, 60];
 
 /// Which list the widget shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -84,6 +87,12 @@ pub struct Settings {
     pub text_size: u16,
     /// The widget is folded down to its title and a count of its tasks.
     pub compact: bool,
+    /// A Windows notification when a task with a time of day comes due.
+    pub reminders: bool,
+    /// How long before the task's time the notification comes, in minutes:
+    /// one of `REMINDER_LEADS`, 0 being at the time.
+    #[serde(deserialize_with = "lead_or_default")]
+    pub reminder_lead: u16,
 }
 
 impl Default for Settings {
@@ -100,12 +109,25 @@ impl Default for Settings {
             opacity: DEFAULT_OPACITY,
             text_size: DEFAULT_TEXT_SIZE,
             compact: false,
+            reminders: true,
+            reminder_lead: 0,
         }
     }
 }
 
 pub fn clamp_opacity(percent: u8) -> u8 {
     percent.clamp(MIN_OPACITY, MAX_OPACITY)
+}
+
+/// The lead time on offer nearest to `minutes`, the shorter one when two are as near.
+pub fn nearest_lead(minutes: u16) -> u16 {
+    REMINDER_LEADS.into_iter().min_by_key(|lead| (lead.abs_diff(minutes), *lead)).unwrap_or(0)
+}
+
+/// A lead time edited by hand to something not on offer becomes the nearest
+/// one; anything that is not a number, the default.
+fn lead_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    Ok(number(deserializer)?.map_or(0, |minutes| nearest_lead(minutes.clamp(0.0, f64::from(u16::MAX)) as u16)))
 }
 
 pub fn clamp_text_size(percent: u16) -> u16 {
@@ -314,6 +336,33 @@ mod tests {
         assert_eq!(off.peek_hotkey, "");
         let written = serde_json::to_string(&Settings::default()).unwrap();
         assert!(written.contains(r#""peekHotkey":"Ctrl+Alt+W""#), "{written}");
+    }
+
+    #[test]
+    fn reminders_are_on_by_default_and_come_at_the_time() {
+        // What milestone 7 wrote: nothing about reminders.
+        let old: Settings = serde_json::from_str(r#"{"locked":true,"hotkey":"Ctrl+Alt+Y","peekHotkey":"Ctrl+Alt+W"}"#).unwrap();
+        assert!(old.reminders);
+        assert_eq!(old.reminder_lead, 0);
+        assert!(old.locked);
+
+        let changed = Settings { reminders: false, reminder_lead: 15, ..Settings::default() };
+        let text = serde_json::to_string(&changed).unwrap();
+        assert!(text.contains(r#""reminders":false,"reminderLead":15"#), "{text}");
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.reminders, back.reminder_lead), (false, 15));
+    }
+
+    #[test]
+    fn a_lead_time_not_on_offer_becomes_the_nearest_one() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap().reminder_lead;
+        assert_eq!(read(r#"{"reminderLead":20}"#), 15);
+        assert_eq!(read(r#"{"reminderLead":45}"#), 30);
+        assert_eq!(read(r#"{"reminderLead":600}"#), 60);
+        assert_eq!(read(r#"{"reminderLead":-5}"#), 0);
+        assert_eq!(read(r#"{"reminderLead":"soon"}"#), 0);
+        assert_eq!(read(r#"{"reminderLead":10}"#), 10);
+        assert!(REMINDER_LEADS.iter().all(|lead| nearest_lead(*lead) == *lead));
     }
 
     #[test]

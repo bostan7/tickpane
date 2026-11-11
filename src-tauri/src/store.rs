@@ -12,8 +12,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::todoist::{Label, Project, SavedFilter, Section, SyncDelta, Task, FULL_SYNC_TOKEN};
 
-/// 2: due dates carry their language.
+/// 2: due dates carry their language. Later fields are optional, so a cache
+/// from before them reads as it is, and an older version reads a newer one.
 const CACHE_VERSION: u32 = 2;
+/// How long the tasks completed from this widget are remembered: long enough
+/// for "done today" in any time zone, and for taking one back.
+const CLOSED_HERE_KEPT_MS: u64 = 48 * 60 * 60 * 1000;
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -27,6 +31,18 @@ pub struct Snapshot {
     pub filters: HashMap<String, SavedFilter>,
     /// When the last successful sync finished, in Unix milliseconds.
     pub synced_at: Option<u64>,
+    /// Tasks completed from this widget in the last two days, oldest first.
+    pub closed_here: Vec<ClosedHere>,
+}
+
+/// A task completed from this widget, as it was just before. For the list of
+/// what was done today when Todoist's own list cannot be read, and to take a
+/// repeating task back to the date that was done, which only this knows.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ClosedHere {
+    pub task: Task,
+    /// When Todoist confirmed it, in Unix milliseconds by this PC's clock.
+    pub at: u64,
 }
 
 /// The snapshot as plain lists, for the page.
@@ -105,6 +121,13 @@ impl Snapshot {
             }
         }
         found
+    }
+
+    /// Remembers a task completed from this widget, as it was before, and
+    /// forgets those completed more than two days ago.
+    pub fn record_close(&mut self, task: Task, at: u64) {
+        self.closed_here.retain(|each| at.saturating_sub(each.at) < CLOSED_HERE_KEPT_MS);
+        self.closed_here.push(ClosedHere { task, at });
     }
 
     /// Takes out a task and its subtasks, which is what completing a task does
@@ -291,6 +314,32 @@ mod tests {
         assert!(!snapshot.apply(incremental(vec![]), 200));
         assert!(!snapshot.apply(incremental(vec![task("1", "a")]), 300));
         assert_eq!(snapshot.synced_at, Some(300));
+    }
+
+    #[test]
+    fn completions_from_the_widget_are_kept_for_two_days_and_survive_a_full_sync() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(full(vec![task("1", "a")]), 100);
+        let day = 24 * 60 * 60 * 1000;
+        snapshot.record_close(task("1", "old"), 1_000);
+        snapshot.record_close(task("2", "yesterday"), 1_000 + day);
+        snapshot.record_close(task("3", "now"), 1_000 + 2 * day);
+        let kept: Vec<&str> = snapshot.closed_here.iter().map(|each| each.task.id.as_str()).collect();
+        assert_eq!(kept, ["2", "3"]);
+        // A full sync replaces what Todoist holds; what was done here is this widget's own.
+        snapshot.apply(full(vec![]), 200);
+        assert_eq!(snapshot.closed_here.len(), 2);
+    }
+
+    #[test]
+    fn a_cache_from_before_done_today_still_loads() {
+        // What milestone 7 wrote: no `closed_here`.
+        let path = std::env::temp_dir().join(format!("tickpane-cache-m7-{}.json", std::process::id()));
+        fs::write(&path, r#"{"version":2,"snapshot":{"sync_token":"t1","tasks":{},"synced_at":100}}"#).unwrap();
+        let loaded = load(&path);
+        let _ = fs::remove_file(&path);
+        assert!(loaded.is_loaded());
+        assert!(loaded.closed_here.is_empty());
     }
 
     #[test]

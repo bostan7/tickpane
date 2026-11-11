@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Manager};
 
-use super::{emit, sentence, task_data, Auth, FilterResult, Inner, SyncEngine, Touched, DATA_EVENT};
+use super::{emit, now_ms, sentence, task_data, Auth, FilterResult, Inner, SyncEngine, Touched, DATA_EVENT};
 use crate::store::Snapshot;
 use crate::todoist::{ApiError, Command, DueInput, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
 
@@ -125,6 +125,11 @@ impl Closings {
         true
     }
 
+    /// Whether the task is ticked and on its way out.
+    pub(super) fn contains(&self, task_id: &str) -> bool {
+        self.0.iter().any(|closing| closing.task_id == task_id)
+    }
+
     /// Drops every task Todoist has not been told about. Returns how many.
     fn undo(&mut self) -> usize {
         let before = self.0.len();
@@ -191,6 +196,9 @@ struct Sent {
     name: String,
     /// The task and its subtasks: what a finished one-off task takes along.
     tree: Vec<String>,
+    /// The task as it was when it was sent: what "done today" lists, and the
+    /// date a repeating task goes back to if the completion is taken back.
+    before: Option<Task>,
 }
 
 impl SyncEngine {
@@ -243,10 +251,11 @@ impl SyncEngine {
             let sent: Vec<Sent> = due
                 .into_iter()
                 .map(|(task_id, command)| {
-                    let name = find_task(&inner, &task_id).map(|task| task.content.clone()).unwrap_or_default();
+                    let before = find_task(&inner, &task_id).cloned();
+                    let name = before.as_ref().map(|task| task.content.clone()).unwrap_or_default();
                     let mut tree = inner.snapshot.descendants(&task_id);
                     tree.push(task_id.clone());
-                    Sent { task_id, command, name, tree }
+                    Sent { task_id, command, name, tree, before }
                 })
                 .collect();
             (sent, task_data(&inner))
@@ -464,10 +473,18 @@ impl SyncEngine {
         match tokio::time::timeout(EXIT_TIMEOUT, self.client.send(&token, &commands)).await {
             Ok(Ok(refused)) => {
                 let mut inner = self.lock();
+                let now = now_ms();
                 for (task_id, command) in &pending {
+                    if refused.contains_key(command.id()) {
+                        continue;
+                    }
+                    // Kept for "done today", in the cache the next start reads.
+                    if let Some(before) = inner.snapshot.tasks.get(task_id).cloned() {
+                        inner.snapshot.record_close(before, now);
+                    }
                     // A finished one-off task should not be in the cache the next start
                     // shows. A repeating one stays, and gets its new date from the first sync.
-                    if !refused.contains_key(command.id()) && !repeats(inner.snapshot.tasks.get(task_id)) {
+                    if !repeats(inner.snapshot.tasks.get(task_id)) {
                         inner.snapshot.remove_tree(task_id);
                     }
                 }
@@ -481,7 +498,7 @@ impl SyncEngine {
     /// Sends commands together with a sync. When Todoist answers, the answer is
     /// folded in and `settle` updates whatever was waiting on the commands, in
     /// one step. Returns the commands Todoist refused.
-    async fn run(
+    pub(super) async fn run(
         &self,
         app: &AppHandle,
         commands: &[Command],
@@ -546,8 +563,13 @@ fn incremental_only(delta: SyncDelta, asked_with: &str) -> (SyncDelta, bool) {
 /// With Todoist's answer in: the confirmed tasks are done with and the refused ones come back.
 fn settle_closes(inner: &mut Inner, sent: &[Sent], refused: &Refusals, mentioned: &HashSet<String>) -> Touched {
     let mut touched = Touched::default();
+    let now = now_ms();
     for each in sent {
         let accepted = !refused.contains_key(each.command.id());
+        // Done: kept for "done today" as it was before, whatever happens to it below.
+        if let Some(before) = each.before.clone().filter(|_| accepted) {
+            inner.snapshot.record_close(before, now);
+        }
         if accepted && !mentioned.contains(&each.task_id) && repeats(inner.snapshot.tasks.get(&each.task_id)) {
             // The answer normally describes the task itself. Where it does not,
             // only Todoist knows a repeating task's next date: keep the task
@@ -689,7 +711,7 @@ fn put_back(snapshot: &mut Snapshot, changed: &[(Task, Task)], except: &HashSet<
 }
 
 /// Changes need a token that Todoist still accepts. Returns that token.
-fn connected(inner: &Inner) -> Result<String, String> {
+pub(super) fn connected(inner: &Inner) -> Result<String, String> {
     match &inner.token {
         Some(token) if inner.auth == Auth::Ok => Ok(token.clone()),
         _ => Err("Connect your Todoist account first.".to_string()),
@@ -720,7 +742,7 @@ fn looks_like_a_date(text: &str) -> bool {
 }
 
 /// Why a change did not go through, in a few words for the user.
-fn why(error: &ApiError) -> String {
+pub(super) fn why(error: &ApiError) -> String {
     match error {
         ApiError::Unauthorized => "Todoist no longer accepts the saved token.".to_string(),
         ApiError::RateLimited(_) => "Todoist is limiting requests. Try again in a minute.".to_string(),
@@ -765,7 +787,8 @@ mod tests {
     fn sent_for(task_id: &str, command: &Command, snapshot: &Snapshot) -> Sent {
         let mut tree = snapshot.descendants(task_id);
         tree.push(task_id.to_string());
-        Sent { task_id: task_id.to_string(), command: command.clone(), name: task_id.to_string(), tree }
+        let before = snapshot.tasks.get(task_id).cloned();
+        Sent { task_id: task_id.to_string(), command: command.clone(), name: task_id.to_string(), tree, before }
     }
 
     #[test]
@@ -998,6 +1021,27 @@ mod tests {
         assert_eq!(listed, ["3"]);
         assert!(touched.filter);
         assert!(!touched.stale);
+        // What was done is remembered for "done today"; what was refused is not.
+        let remembered: Vec<&str> = inner.snapshot.closed_here.iter().map(|each| each.task.content.as_str()).collect();
+        assert_eq!(remembered, ["done"]);
+    }
+
+    #[test]
+    fn a_repeating_task_is_remembered_with_the_date_that_was_done() {
+        let repeating = task(json!({
+            "id": "1", "content": "Water the plants", "project_id": "home",
+            "due": { "date": "2026-11-09", "string": "every day", "is_recurring": true }
+        }));
+        let mut inner = Inner::new(Some("token".into()), snapshot_of(vec![repeating]), None);
+        inner.closing.add("1", Instant::now());
+        let due = inner.closing.start_due(Instant::now());
+        let sent = vec![sent_for("1", &due[0].1, &inner.snapshot)];
+        // The answer already moved the task on before the closes are settled.
+        inner.snapshot.tasks.get_mut("1").unwrap().due.as_mut().unwrap().date = "2026-11-10".into();
+        settle_closes(&mut inner, &sent, &Refusals::new(), &HashSet::from(["1".to_string()]));
+        assert_eq!(inner.snapshot.closed_here.len(), 1);
+        assert_eq!(inner.snapshot.closed_here[0].task.due.as_ref().unwrap().date, "2026-11-09");
+        assert!(inner.closing.contains("1") == false);
     }
 
     #[test]

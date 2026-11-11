@@ -69,6 +69,11 @@
   --row-focus: color-mix(in srgb, var(--accent) 75%, transparent);
   /* The check mark on a tick that is being pressed. */
   --on-tick: #101014;
+
+  /* The list of what was completed today. */
+  --done-mark: var(--ok);
+  --done-surface: rgba(0, 0, 0, 0.16);
+  --done-edge: rgba(255, 255, 255, 0.07);
 }
 
 *,

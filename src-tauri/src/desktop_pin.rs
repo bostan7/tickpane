@@ -47,7 +47,7 @@ use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, 
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowExW, GetForegroundWindow, GetShellWindow, GetWindow,
+    CreateWindowExW, DefWindowProcW, FindWindowExW, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
     GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE,
@@ -353,13 +353,16 @@ fn finish_peek(keyboard: KeyboardTo) {
 }
 
 /// Hands the keyboard to the window that had it before the peek. If that
-/// window has gone, the desktop gets it, as after a click on the wallpaper.
+/// window has gone, the window in front gets it, or the desktop when there is
+/// none, as when a window closes.
 fn give_keyboard_back(widget: HWND, previous: HWND) {
     if previous == widget {
         // The widget had it before the peek, and keeps it.
         return;
     }
-    let target = if is_on_screen(previous) { previous } else { find_icon_host() };
+    // A window that is gone, or only hidden by the window manager (the
+    // notification a reminder was clicked in), goes to the window in front.
+    let target = if is_on_screen(previous) && is_shown(previous) { previous } else { front_window(widget) };
     if target.is_null() {
         eprintln!("peek: there is no window to give the keyboard back to");
         return;
@@ -468,6 +471,23 @@ fn keep_in_front(widget: HWND) {
         }
         above = unsafe { GetWindow(above, GW_HWNDPREV) };
     }
+}
+
+/// The first window in front that someone works in (shown, not kept on top,
+/// not a tool window, not owned, not the widget), or else the desktop, as
+/// Windows hands on the keyboard when a window closes.
+fn front_window(widget: HWND) -> HWND {
+    let host = find_icon_host();
+    let mut window = unsafe { GetTopWindow(null_mut()) };
+    while !window.is_null() && window != host {
+        let style = unsafe { GetWindowLongPtrW(window, GWL_EXSTYLE) } as u32;
+        let owned = !unsafe { GetWindow(window, GW_OWNER) }.is_null();
+        if window != widget && !owned && style & (WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE) == 0 && is_shown(window) {
+            return window;
+        }
+        window = unsafe { GetWindow(window, GW_HWNDNEXT) };
+    }
+    host
 }
 
 /// Visible on screen: shown, not minimized, and not hidden by the window

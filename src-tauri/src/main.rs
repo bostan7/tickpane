@@ -14,10 +14,12 @@ mod hotkey;
 mod links;
 mod quick_add;
 mod registry;
+mod reminders;
 mod settings;
 mod settings_window;
 mod store;
 mod sync;
+mod toasts;
 mod todoist;
 mod tray;
 mod win;
@@ -26,6 +28,7 @@ use std::time::Duration;
 
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+use crate::reminders::Reminders;
 use crate::sync::SyncEngine;
 
 /// How long to wait for the page before showing the widget regardless.
@@ -73,6 +76,7 @@ async fn connect_todoist(app: AppHandle, token: String) -> Result<(), String> {
 #[tauri::command]
 async fn disconnect(app: AppHandle) -> Result<Option<String>, String> {
     let note = app.state::<SyncEngine>().disconnect(&app).await?;
+    app.state::<Reminders>().forget();
     // The settings and the widget window belong to the main thread.
     let handle = app.clone();
     app.run_on_main_thread(move || app::after_disconnect(&handle)).map_err(|error| error.to_string())?;
@@ -219,6 +223,60 @@ fn set_due_counts(app: AppHandle, counts: Option<app::DueCounts>) {
     app::set_due_counts(&app, counts);
 }
 
+/// The widget's page hands over the tasks with a time of day, with when each
+/// is due as the page reads its date, for the reminders to keep time by;
+/// `synced_at` is when the tasks it read them from were synced. No `entries`:
+/// the list is the one handed over last.
+#[tauri::command]
+fn set_reminder_schedule(app: AppHandle, entries: Option<Vec<reminders::Entry>>, synced_at: Option<u64>) {
+    app.state::<Reminders>().set_schedule(entries, synced_at);
+}
+
+#[tauri::command]
+fn set_reminders(app: AppHandle, enabled: bool) {
+    app::set_reminders(&app, enabled);
+}
+
+/// How long before a task's time its reminder comes, in minutes. Any number
+/// is taken, and becomes the nearest lead time on offer.
+#[tauri::command]
+fn set_reminder_lead(app: AppHandle, minutes: f64) {
+    app::set_reminder_lead(&app, minutes.clamp(0.0, f64::from(u16::MAX)).round() as u16);
+}
+
+/// Shows a notification for a try, from the settings screen.
+#[tauri::command]
+fn test_reminder(app: AppHandle) {
+    app.state::<Reminders>().test();
+}
+
+/// Asks Windows again whether it shows Tickpane's notifications; the answer
+/// comes with the next state sent to the pages, if it changed.
+#[tauri::command]
+fn check_reminders(app: AppHandle) {
+    app.state::<Reminders>().check();
+}
+
+/// What was completed lately, from Todoist's list and from this widget; the
+/// page keeps what falls on its today.
+#[tauri::command]
+fn get_done_today(app: AppHandle) -> sync::DoneToday {
+    app.state::<SyncEngine>().done_today()
+}
+
+/// Has Todoist's list of completed tasks read again, as the list is opened.
+#[tauri::command]
+fn refresh_done_today(app: AppHandle) {
+    app.state::<SyncEngine>().refresh_done(&app);
+}
+
+/// Takes a completion back in Todoist. The error is a message for the user.
+#[tauri::command]
+async fn restore_task(app: AppHandle, key: String) -> Result<(), String> {
+    let engine = app.state::<SyncEngine>();
+    engine.restore(&app, key).await
+}
+
 /// Whether Windows starts Tickpane when the user signs in, read from the registry.
 #[tauri::command]
 fn get_autostart() -> autostart::Autostart {
@@ -302,6 +360,14 @@ fn main() {
             set_text_size,
             set_compact,
             set_due_counts,
+            set_reminder_schedule,
+            set_reminders,
+            set_reminder_lead,
+            test_reminder,
+            check_reminders,
+            get_done_today,
+            refresh_done_today,
+            restore_task,
             get_autostart,
             set_autostart,
             glass_note,
@@ -343,6 +409,10 @@ fn main() {
                     // Tasks ticked in the last few seconds are still waiting out their Undo window.
                     engine.finish_closes();
                     engine.flush();
+                }
+                // Until when reminders could be shown: what comes due after this was missed.
+                if let Some(reminders) = app.try_state::<Reminders>() {
+                    reminders.flush();
                 }
                 // At the end of a Windows session this event comes from inside
                 // the message that announces it, and the event loop is left
@@ -391,10 +461,15 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     }
     let locked = loaded.settings.locked;
     let opacity = loaded.settings.opacity;
+    let (reminders_on, reminder_lead) = (loaded.settings.reminders, loaded.settings.reminder_lead);
 
     let cache_path = cache_dir.join("cache.json");
     app.manage(SyncEngine::new(cache_path, loaded.settings.view.filter_query())?);
     app.manage(app::AppState::new(loaded, settings_path));
+    // Windows shows notifications under the app ID of the Start menu shortcut
+    // that setup makes, which is the identifier (Tauri's template sets it).
+    let app_id = app.config().identifier.clone();
+    app.manage(Reminders::start(app, cache_dir.join("reminders.json"), app_id, reminders_on, reminder_lead));
 
     // Created hidden; `desktop_pin` shows it once it is styled, placed and painted.
     let window = WebviewWindowBuilder::new(app, app::WIDGET_LABEL, WebviewUrl::App("index.html".into()))

@@ -1,0 +1,246 @@
+<script lang="ts">
+  // The list of what was completed today, shown in place of the tasks. Each
+  // completion has its time and, when it can be taken back from here, a
+  // Restore button; the backend shows the task again at once and tells
+  // Todoist. Esc closes the list (handled by the widget, which layers Esc).
+  import { onMount } from "svelte";
+  import type { DoneRow } from "../lib/done";
+  import { colorOf, type Project } from "../lib/todoist";
+
+  interface Props {
+    rows: DoneRow[];
+    projects: Project[];
+    /** Where the list comes from, when it is not simply Todoist's. */
+    note: string | null;
+    onrestore: (row: DoneRow) => void;
+    onclose: () => void;
+  }
+
+  let { rows, projects, note, onrestore, onclose }: Props = $props();
+
+  /** Restores asked for, so that a second click does not ask again while the first is on its way. */
+  let asked = $state<string[]>([]);
+  let closeButton = $state<HTMLButtonElement>();
+
+  const projectOf = (id: string | null) => projects.find((project) => project.id === id) ?? null;
+
+  function restore(row: DoneRow) {
+    if (asked.includes(row.key)) return;
+    asked = [...asked, row.key];
+    onrestore(row);
+  }
+
+  // A row that comes back after a failed restore can be tried again.
+  $effect(() => {
+    const keys = new Set(rows.map((row) => row.key));
+    if (asked.some((key) => !keys.has(key))) asked = asked.filter((key) => keys.has(key));
+  });
+
+  // Opened from the keyboard (during a peek, say), the keyboard comes along.
+  onMount(() => {
+    if (document.activeElement?.closest("footer")) closeButton?.focus();
+  });
+</script>
+
+<section class="done" aria-labelledby="done-title">
+  <header class="done-head">
+    <h2 id="done-title">Done today</h2>
+    <span class="count">{rows.length}</span>
+    <button class="close" type="button" aria-label="Back to the tasks" title="Back to the tasks (Esc)" bind:this={closeButton} onclick={onclose}>
+      <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
+        <path d="M3 3l6 6M9 3l-6 6" />
+      </svg>
+    </button>
+  </header>
+
+  {#if rows.length === 0}
+    <p class="empty">Nothing completed yet today.</p>
+  {:else}
+    <ul class="done-rows">
+      {#each rows as row (row.key)}
+        {@const project = projectOf(row.projectId)}
+        <li class="done-row">
+          <svg class="mark" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="6.2" />
+            <path d="M5.3 8.2l1.8 1.8 3.6-3.9" />
+          </svg>
+          <span class="text">
+            <span class="name" title={row.name}>{row.name}</span>
+            <span class="meta">
+              <span class="time">{row.time}</span>
+              {#if project}<span class="dot" style:background={colorOf(project.color)}></span><span class="project">{project.name}</span>{/if}
+              {#if row.repeats}<span class="repeats">repeats</span>{/if}
+            </span>
+          </span>
+          {#if row.noRestore}
+            <span class="elsewhere" title={row.noRestore}>In Todoist</span>
+          {:else}
+            <button class="restore" type="button" disabled={asked.includes(row.key)} title="Bring it back as not done, in Todoist too" onclick={() => restore(row)}>Restore</button>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
+  {#if note}<p class="note">{note}</p>{/if}
+</section>
+
+<style>
+  .done {
+    padding-bottom: 4px;
+  }
+
+  .done-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: 0 0 4px;
+    padding: 4px 0;
+    border-bottom: 1px solid var(--hairline);
+  }
+
+  h2 {
+    margin: 0;
+    font-size: var(--text-size-small);
+    font-weight: 600;
+    color: var(--text-2);
+  }
+
+  .count {
+    flex: 1;
+    font-size: var(--text-size-small);
+    color: var(--text-3);
+  }
+
+  .close {
+    display: grid;
+    flex: none;
+    place-items: center;
+    width: 22px;
+    height: 22px;
+    padding: 0;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    color: var(--text-2);
+    cursor: default;
+  }
+
+  .close:hover {
+    background: var(--fill-hover);
+    color: var(--text);
+  }
+
+  .empty {
+    margin: 0;
+    padding: 18px 0 8px;
+    font-size: var(--text-size-small);
+    color: var(--text-2);
+    text-align: center;
+  }
+
+  .done-rows {
+    margin: 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .done-row {
+    display: flex;
+    align-items: center;
+    gap: 9px;
+    padding: 5px 0;
+  }
+
+  .done-row + .done-row {
+    border-top: 1px solid var(--done-edge);
+  }
+
+  .mark {
+    flex: none;
+    color: var(--done-mark);
+  }
+
+  .text {
+    display: flex;
+    flex: 1;
+    flex-direction: column;
+    min-width: 0;
+  }
+
+  .name {
+    overflow: hidden;
+    color: var(--text-2);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .meta {
+    display: flex;
+    align-items: center;
+    gap: 5px;
+    min-width: 0;
+    font-size: var(--text-size-caption);
+    color: var(--text-3);
+    white-space: nowrap;
+  }
+
+  /* The project's name gives way first; the time never wraps. */
+  .time {
+    flex: none;
+  }
+
+  .dot {
+    flex: none;
+    width: 6px;
+    height: 6px;
+    border-radius: 50%;
+  }
+
+  .project {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .repeats {
+    flex: none;
+  }
+
+  .restore {
+    flex: none;
+    padding: 2px 9px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+    background: var(--done-surface);
+    font-size: var(--text-size-small);
+    color: var(--accent);
+    cursor: default;
+  }
+
+  .restore:hover:not(:disabled) {
+    background: var(--fill-hover);
+  }
+
+  .restore:disabled {
+    opacity: 0.45;
+  }
+
+  .elsewhere {
+    flex: none;
+    font-size: var(--text-size-caption);
+    color: var(--text-3);
+  }
+
+  .note {
+    margin: 8px 0 0;
+    font-size: var(--text-size-caption);
+    color: var(--warn);
+  }
+
+  .close:focus-visible,
+  .restore:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+</style>

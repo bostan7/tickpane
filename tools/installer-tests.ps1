@@ -13,7 +13,7 @@
 # sign-in. It installs into .installer-test\app in the project.
 #
 #   tools\installer-tests.ps1 -Build     builds the test installers 0.7.0 and
-#                                        0.7.1, a minute or two each
+#                                        0.8.0, a minute or two each
 #   tools\installer-tests.ps1            the silent tests: a first install over a
 #                                        copy run from a build folder, an upgrade,
 #                                        the startup entry in each state, uninstall
@@ -40,8 +40,10 @@ param(
     # The pages only, without the silent tests first.
     [switch]$PagesOnly,
     [switch]$Cleanup,
+    # The version the user has installed, and the one that updates it. Both
+    # are built from this tree: the installer's own logic is the same.
     [string]$First = '0.7.0',
-    [string]$Second = '0.7.1',
+    [string]$Second = '0.8.0',
     [int]$CdpPort = 9222
 )
 
@@ -80,6 +82,10 @@ $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) "$product.lnk"
 $settingsFile = Join-Path $env:APPDATA "$identifier\mock\settings.json"
 $cacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache.json"
+# What the reminders have announced, so that a restart does not repeat it (since 0.8.0).
+$remindersFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\reminders.json"
+# Where the installer puts the program unless told otherwise; the tests use another folder, as the user does.
+$defaultDir = Join-Path $env:LOCALAPPDATA $product
 $dataDirs = @((Join-Path $env:APPDATA $identifier), (Join-Path $env:LOCALAPPDATA $identifier))
 
 $env:CDP_PORT = "$CdpPort"
@@ -379,6 +385,18 @@ function Test-Installed([string]$version) {
     Check "published by $publisher, installed in that folder" ($null -ne $entry -and $entry.Publisher -eq $publisher -and $entry.InstallLocation -eq "`"$appDir`"") "$($entry.Publisher), $($entry.InstallLocation)"
     $target = Get-ShortcutTarget $shortcut
     Check 'a Start menu shortcut starts it' ($target -eq $program) $target
+    # Windows shows a notification under the name and icon of the shortcut with the program's app ID.
+    $appId = Get-ShortcutAppId $shortcut
+    Check "the shortcut carries the app ID $identifier, which the reminders are shown under" ($appId -eq $identifier) $appId
+}
+
+# The AppUserModelID a shortcut carries (System.AppUserModel.ID), as the Shell reads it.
+function Get-ShortcutAppId([string]$file) {
+    if (-not (Test-Path -LiteralPath $file)) { return $null }
+    $shell = New-Object -ComObject Shell.Application
+    $item = $shell.NameSpace((Split-Path -Parent $file)).ParseName((Split-Path -Leaf $file))
+    if ($null -eq $item) { return $null }
+    "$($item.ExtendedProperty('System.AppUserModel.ID'))"
 }
 
 # ------------------------------------------------------------------ the real setup
@@ -457,7 +475,6 @@ function Remove-TestTraces {
     }
     # The installer's own suggestion, used when a run did not get to choose the
     # folder; it is named after the test build.
-    $defaultDir = Join-Path $env:LOCALAPPDATA $product
     foreach ($dir in $appDir, $oldDir, $defaultDir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
@@ -506,18 +523,30 @@ function Test-Silent {
     $startup = Invoke-Backend 'get_autostart'
     Check 'its settings screen says Windows starts this copy' ($startup.state -eq 'on') "$($startup.state) $($startup.otherProgram)"
 
-    Section "An upgrade to $Second over the running copy, without saying where"
+    Section "An upgrade to $Second over the running copy in a folder of the user's choosing, without saying where"
+    Check "the copy is installed in a folder of its own, not the installer's default ($defaultDir)" ($appDir -ne $defaultDir -and -not (Test-Path -LiteralPath $defaultDir))
+    Check 'the reminders have written down what they announced' (Test-Path -LiteralPath $remindersFile)
     $ticked = Tick 'Renew passport'
     $code = Invoke-Setup $Second '/S'
     Check 'the installer finishes' ($code -eq 0) "exit code $code"
     Check 'the running copy was closed' ((Get-TestCopies).Count -eq 0)
     Check-SentOnQuit 't1' $ticked
     Test-Installed $Second
+    Check 'nothing was installed in the default folder instead' (-not (Test-Path -LiteralPath $defaultDir))
     Check 'the startup entry still starts the installed copy' ((Get-Value $runKey $runValue) -eq "`"$program`"") (Get-Value $runKey $runValue)
     $settings = if (Test-Path -LiteralPath $settingsFile) { Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json } else { $null }
     Check 'the settings are kept' ($null -ne $settings -and $settings.opacity -eq 35)
     Check 'the cached tasks are kept' (Test-Path -LiteralPath $cacheFile)
+    Check "the reminders' record is kept" (Test-Path -LiteralPath $remindersFile)
     Check 'the token entry is kept' ((Get-CredentialNames) -contains $tokenEntry)
+    Start-Copy $program 'after-upgrade' -Cdp
+    Wait-Page
+    $ui = Invoke-Backend 'get_ui_state'
+    Check "the updated copy is $Second, still connected to the mock with its token, settings kept" ($ui.version -eq $Second -and $ui.mockApi -and $ui.tokenEntry -eq $tokenEntry -and $ui.opacity -eq 35) "$($ui.version), $($ui.tokenEntry), opacity $($ui.opacity)"
+    Check 'reminders are on, at the time, as a copy from before them starts' ($ui.reminders -and $ui.reminderLead -eq 0) "$($ui.reminders), $($ui.reminderLead)"
+    $startup = Invoke-Backend 'get_autostart'
+    Check 'its settings screen says Windows starts this copy at sign-in' ($startup.state -eq 'on') "$($startup.state) $($startup.otherProgram)"
+    Stop-Copy $program
 
     Section 'The startup entry, from what an earlier install left'
     Set-Note 3

@@ -1,14 +1,20 @@
 // A stand-in for the Todoist API v1, for testing Tickpane without a real account.
+// Nothing here talks to Todoist.
 //   node mock-todoist.mjs [port] [demo]
 // Accepts the token "test-token" and keeps everything in memory. Its tasks are
 // made to try odd cases; with "demo" it starts with ordinary-looking tasks
-// instead, for pictures such as the README's (tools/screenshots.ps1).
+// instead, three of them completed earlier today, for pictures such as the
+// README's (tools/screenshots.ps1).
 //
 // What it understands
 //   POST /api/v1/sync          reads (sync_token, resource_types) and commands
-//                              (item_close, item_update, item_move) in one request
+//                              (item_close, item_update, item_move, item_uncomplete,
+//                              item_update_date_complete) in one request
 //   GET  /api/v1/tasks/filter  the queries "p1" and "@phone"; "bad..." is refused
 //   POST /api/v1/tasks/quick   Quick Add: today/tomorrow, a time, #Project, @label, p1-p4
+//   GET  /api/v1/tasks/completed/by_completion_date
+//                              since (included) to until (left out), both RFC 3339
+//                              instants; limit (50, at most 200) and cursor
 //
 // Control endpoints (GET, no token), for driving tests
 //   /control/add       a new urgent task due today, as if added from another app
@@ -28,6 +34,18 @@
 //                      request; id= alone lifts all such refusals
 //   /control/overdue   three more overdue tasks: one with a time of day, one
 //                      that repeats, one fixed to a time zone
+//   /control/due-soon?minutes=N|seconds=N[&id=T][&fixed=1][&repeat=1]
+//                      a task due that long from now ("r1" unless an id is
+//                      given; an existing one is moved), as if added on the
+//                      phone: a floating time, or with fixed=1 an instant in
+//                      UTC fixed to Europe/Madrid; repeat=1 makes it "every day"
+//   /control/reschedule?id=T&minutes=N   moves a task to that long from now, elsewhere
+//   /control/done-elsewhere?id=T   completes a task elsewhere: it goes to the
+//                      history (a repeating one moves to its next date)
+//   /control/completed?mode=ok|403|500|drop   how the completed-tasks endpoint
+//                      answers from now on: normally, refused as a plan limit
+//                      might be, a server error, or a dropped connection
+//   /control/history   the completed tasks the mock holds
 //   /control/state     the open tasks as the mock holds them
 //   /control/log       the writes received so far, with their bodies
 //   /control/reset     back to the starting tasks
@@ -162,6 +180,69 @@ let echo = "on";
 let slowMs = 0;
 // Ids of the tasks every change to which is refused.
 const refusing = new Set();
+// Completed tasks, oldest first: each a copy of the task as it was, and when.
+// A repeating task's completion is here too, with the date that was done.
+let history = baseHistory();
+
+/** The demo has a few tasks done earlier today, for the pictures of "done today"; the test tasks have none. */
+function baseHistory() {
+  if (!DEMO) return [];
+  const now = Date.now();
+  const midnight = new Date();
+  midnight.setHours(0, 1, 0, 0);
+  const earlier = (minutes) => new Date(Math.max(now - minutes * 60_000, midnight.getTime())).toISOString().replace(/\.\d{3}Z$/, ".000000Z");
+  return [
+    { task: item("d20", "Pay the electricity bill", "home"), completed_at: earlier(190) },
+    { task: item("d21", "Send the slides to Maria", "work"), completed_at: earlier(95) },
+    { task: item("d22", "Book a table for Friday", "personal"), completed_at: earlier(25) },
+  ];
+}
+// How the completed-tasks endpoint answers: "ok", "403", "500" or "drop".
+let completedMode = "ok";
+
+/** Puts a completion in the history: the task as it was just before. */
+function remember(task) {
+  history.push({ task: structuredClone(task), completed_at: new Date().toISOString().replace(/\.\d{3}Z$/, ".000000Z") });
+}
+
+/** Local wall-clock time as Todoist writes a floating time, to the second. */
+function floating(date) {
+  return `${dayOf(date)}T${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`;
+}
+
+/** Completes a task as Todoist's apps do: a repeating one moves on, any other goes to the history with its subtasks. */
+function close(task) {
+  remember(task);
+  if (task.due?.is_recurring) {
+    task.due = { ...task.due, date: nextOccurrence(task.due) };
+    changed(task);
+    return;
+  }
+  for (const each of [task, ...descendants(task.id)]) {
+    if (each !== task) remember(each);
+    items = items.filter((other) => other !== each);
+    changed({ ...each, checked: true });
+  }
+}
+
+/** Brings a completed task back, and the completed tasks it is under: last in their parent or project. */
+function uncomplete(id) {
+  const record = [...history].reverse().find((each) => each.task.id === id);
+  if (!record) throw refusal("ITEM_NOT_FOUND", "Item not found");
+  const chain = [];
+  for (let current = record.task; current; ) {
+    if (!find(current.id)) chain.unshift(current);
+    const parent = current.parent_id;
+    current = parent && !find(parent) ? [...history].reverse().find((each) => each.task.id === parent)?.task : null;
+  }
+  for (const each of chain) {
+    const siblings = items.filter((other) => other.project_id === each.project_id && other.parent_id === each.parent_id);
+    const back = { ...structuredClone(each), checked: false, child_order: Math.max(0, ...siblings.map((other) => other.child_order ?? 0)) + 1 };
+    items.push(back);
+    changed(back);
+    history = history.filter((other) => other.task.id !== each.id);
+  }
+}
 
 /** Queues a task's present state for the next incremental sync. */
 function changed(task) {
@@ -208,20 +289,33 @@ function dueFrom(input) {
 }
 
 function execute({ type, args = {} }) {
+  if (refusing.has(args.id)) throw refusal("FORBIDDEN", "You are not allowed to change this task");
+  if (type === "item_uncomplete") {
+    // An open task that does not repeat has nothing to take back.
+    if (find(args.id) && !find(args.id).due?.is_recurring) return;
+    return uncomplete(args.id);
+  }
+
   const task = find(args.id);
   if (!task) throw refusal("ITEM_NOT_FOUND", "Item not found");
-  if (refusing.has(args.id)) throw refusal("FORBIDDEN", "You are not allowed to change this task");
 
   if (type === "item_close") {
-    if (task.due?.is_recurring) {
-      task.due = { ...task.due, date: nextOccurrence(task.due) };
+    close(task);
+    return;
+  }
+
+  if (type === "item_update_date_complete") {
+    if (!task.due?.is_recurring) throw refusal("INVALID_ARGUMENT_VALUE", "The task does not repeat", { argument: "id" });
+    if (args.is_forward === false || args.is_forward === 0) {
+      // "Undo": back to the date given, and that completion leaves the history.
+      if (args.due) task.due = { ...dueFrom(args.due), is_recurring: true, string: args.due.string ?? task.due.string };
+      const latest = history.findLastIndex((each) => each.task.id === task.id);
+      if (latest !== -1) history.splice(latest, 1);
       changed(task);
     } else {
-      // A finished task goes to history, and its subtasks with it.
-      for (const each of [task, ...descendants(task.id)]) {
-        items = items.filter((other) => other !== each);
-        changed({ ...each, checked: true });
-      }
+      remember(task);
+      task.due = args.due ? { ...dueFrom(args.due), is_recurring: true } : { ...task.due, date: nextOccurrence(task.due) };
+      changed(task);
     }
     return;
   }
@@ -324,9 +418,43 @@ function control(path, url, res) {
     changed(added);
     console.log("control: queued a new task");
   } else if (path === "/control/complete") {
+    const t5 = find("t5");
+    if (t5) remember(t5);
     items = items.filter((each) => each.id !== "t5");
     changed(item("t5", "Water the plants", "home", { checked: true }));
     console.log("control: queued a completion");
+  } else if (path === "/control/due-soon") {
+    const seconds = Number(url.searchParams.get("seconds") ?? 0) + 60 * Number(url.searchParams.get("minutes") ?? 0);
+    const id = url.searchParams.get("id") ?? "r1";
+    const when = new Date(Date.now() + seconds * 1000);
+    const fixed = url.searchParams.get("fixed") === "1";
+    const repeat = url.searchParams.get("repeat") === "1";
+    const date = fixed ? when.toISOString().replace(/\.\d{3}Z$/, "Z") : floating(when);
+    const dueNow = due(date, { timezone: fixed ? "Europe/Madrid" : null, string: repeat ? "every day" : "soon", is_recurring: repeat });
+    const existing = find(id);
+    if (existing) existing.due = dueNow;
+    else items.push(item(id, `Reminder test ${id}`, "home", { due: dueNow, child_order: 20 }));
+    changed(find(id));
+    console.log(`control: ${id} is due at ${date}`);
+    return send(res, 200, find(id));
+  } else if (path === "/control/reschedule") {
+    const task = find(url.searchParams.get("id"));
+    if (!task) return send(res, 404, { error: "No such task" });
+    const when = new Date(Date.now() + 60_000 * Number(url.searchParams.get("minutes") ?? 0));
+    task.due = due(floating(when), { string: task.due?.string ?? "", is_recurring: task.due?.is_recurring ?? false });
+    changed(task);
+    console.log(`control: ${task.id} moved to ${task.due.date}`);
+    return send(res, 200, task);
+  } else if (path === "/control/done-elsewhere") {
+    const task = find(url.searchParams.get("id"));
+    if (!task) return send(res, 404, { error: "No such task" });
+    close(task);
+    console.log(`control: ${task.id} completed elsewhere`);
+  } else if (path === "/control/completed") {
+    completedMode = url.searchParams.get("mode") ?? "ok";
+    console.log(`control: the completed tasks are answered: ${completedMode}`);
+  } else if (path === "/control/history") {
+    return send(res, 200, history);
   } else if (path === "/control/fail") {
     const mode = url.searchParams.get("mode") ?? "command";
     const times = Number(url.searchParams.get("times") ?? 1);
@@ -366,6 +494,8 @@ function control(path, url, res) {
     log.length = 0;
     done.clear();
     refusing.clear();
+    history = baseHistory();
+    completedMode = "ok";
     echo = "on";
     slowMs = 0;
     console.log("control: reset");
@@ -495,6 +625,31 @@ const server = http.createServer(async (req, res) => {
     if (query === "p1") results = open.filter((each) => each.priority === 4);
     else if (query === "@phone") results = open.filter((each) => each.labels.includes("phone"));
     return send(res, 200, { results, next_cursor: null });
+  }
+
+  if (req.method === "GET" && path === "/api/v1/tasks/completed/by_completion_date") {
+    const instant = (name) => {
+      const text = url.searchParams.get(name) ?? "";
+      return /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d+)?(Z|[+-]\d{2}:\d{2})$/.test(text) ? Date.parse(text) : NaN;
+    };
+    const [since, until] = [instant("since"), instant("until")];
+    const limit = Math.min(200, Number(url.searchParams.get("limit") ?? 50));
+    const offset = Number(/^c(\d+)\.x$/.exec(url.searchParams.get("cursor") ?? "")?.[1] ?? 0);
+    console.log(`GET ${path} since=${url.searchParams.get("since")} until=${url.searchParams.get("until")} -> ${completedMode}`);
+    if (completedMode === "drop") return req.socket.destroy();
+    if (completedMode === "403") return send(res, 403, { error: "Forbidden", error_tag: "FORBIDDEN", http_code: 403 });
+    if (completedMode === "500") return send(res, 500, { error: "Internal server error", http_code: 500 });
+    if (Number.isNaN(since) || Number.isNaN(until) || until <= since) {
+      return send(res, 400, { error: "Invalid date range", error_tag: "INVALID_ARGUMENT_VALUE", http_code: 400 });
+    }
+    const matching = history
+      .filter((each) => Date.parse(each.completed_at) >= since && Date.parse(each.completed_at) < until)
+      .reverse()
+      .map((each) => ({ ...each.task, checked: true, completed_at: each.completed_at, completed_by_uid: "1" }));
+    const page = matching.slice(offset, offset + limit);
+    const answer = { items: page };
+    if (offset + limit < matching.length) answer.next_cursor = `c${offset + limit}.x`;
+    return send(res, 200, answer);
   }
 
   console.log(`${req.method} ${path} -> 404`);
