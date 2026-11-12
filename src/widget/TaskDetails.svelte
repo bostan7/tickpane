@@ -5,8 +5,10 @@
   // only, never as HTML, and its web addresses are buttons that ask the
   // backend to open them, which opens nothing but http and https.
   import { slide } from "svelte/transition";
-  import { SOURCE_NAME } from "../lib/backend";
+  import { onMount } from "svelte";
+  import { taskDescription, type Capabilities } from "../lib/backend";
   import { descriptionParts } from "../lib/description";
+  import { repeatRule, shownLevel } from "../lib/source";
   import { isCompletable, plainText, priorityLevel, type Task } from "../lib/todoist";
   import type { SubtaskRow } from "../lib/views";
   import Tick from "./Tick.svelte";
@@ -14,21 +16,46 @@
   let {
     task,
     subtasks,
+    caps,
+    sourceName,
     oncomplete,
     onopenlink,
     onopentask,
   }: {
     task: Task;
     subtasks: SubtaskRow[];
+    /** What the source can do: what is shown here follows from it. */
+    caps: Capabilities;
+    /** What the service is called, for "Open in …". */
+    sourceName: string;
     /** Completes a subtask, with the usual Undo. */
     oncomplete: (task: Task) => void;
     onopenlink: (url: string) => void;
     onopentask: () => void;
   } = $props();
 
-  const parts = $derived(descriptionParts(task.description ?? ""));
+  // A source whose descriptions come on demand is asked once, when the task is opened.
+  let fetched = $state<{ state: "loading" } | { state: "done"; text: string } | { state: "failed"; reason: string }>({ state: "loading" });
+  const onDemand = $derived(caps.descriptions === "onDemand");
+
+  onMount(() => {
+    if (!onDemand) return;
+    let disposed = false;
+    taskDescription(task.id).then(
+      (text) => {
+        if (!disposed) fetched = { state: "done", text: text ?? "" };
+      },
+      (reason) => {
+        if (!disposed) fetched = { state: "failed", reason: typeof reason === "string" ? reason : "The description could not be read." };
+      },
+    );
+    return () => (disposed = true);
+  });
+
+  const written = $derived(caps.descriptions === "none" ? "" : onDemand ? (fetched.state === "done" ? fetched.text : "") : (task.description ?? ""));
+  const parts = $derived(descriptionParts(written));
   /** The rule of a repeating task, such as "every weekday 9:30", which the row only marks with an icon. */
-  const repeats = $derived(task.due?.is_recurring && task.due.string.trim() !== "" ? task.due.string.trim() : null);
+  const repeats = $derived(repeatRule(task, caps));
 
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   const leave = calm ? 0 : 150;
@@ -47,6 +74,11 @@
 </script>
 
 <div class="details" id="details-{task.id}">
+  {#if onDemand && fetched.state === "loading"}
+    <p class="quiet-line" role="status">Loading…</p>
+  {:else if onDemand && fetched.state === "failed"}
+    <p class="quiet-line problem" role="alert">{fetched.reason}</p>
+  {/if}
   {#if parts.length > 0}
     <!-- On one line: the text keeps its own line breaks, and the template must add none. -->
     <p class="description" class:whole bind:this={text}>{#each parts as part, index (index)}{#if part.kind === "link"}<button class="link" type="button" role="link" title={part.url} onclick={() => onopenlink(part.url)}>{part.text}</button>{:else}{part.text}{/if}{/each}</p>
@@ -81,7 +113,7 @@
           style:--depth={subtask.depth}
           out:slide={{ duration: leave }}
         >
-          <Tick level={priorityLevel(subtask.task)} label={plainText(subtask.task.content)} completable={isCompletable(subtask.task)} oncomplete={() => oncomplete(subtask.task)} />
+          <Tick level={shownLevel(priorityLevel(subtask.task), caps)} label={plainText(subtask.task.content)} completable={isCompletable(subtask.task)} oncomplete={() => oncomplete(subtask.task)} />
           <span class="name" title={plainText(subtask.task.content)}>{plainText(subtask.task.content)}</span>
           {#if subtask.due}
             <span class="due" class:overdue={subtask.due.overdue}>{subtask.due.text}</span>
@@ -92,7 +124,7 @@
   {/if}
 
   <button class="open" type="button" onclick={onopentask}>
-    Open in {SOURCE_NAME}
+    Open in {sourceName}
     <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M9.5 2.5h4v4" />
       <path d="M13.5 2.5 7.5 8.5" />
@@ -154,6 +186,15 @@
   .link:hover {
     color: var(--link-hover);
     text-decoration-color: currentColor;
+  }
+
+  .quiet-line {
+    margin: 0;
+    color: var(--text-3);
+  }
+
+  .quiet-line.problem {
+    color: var(--overdue);
   }
 
   .repeats {

@@ -1,18 +1,22 @@
 //! Todoist API v1: the objects this app reads, the changes it sends, and a small HTTP client.
 //!
 //! Field names follow the API (snake_case), so the same structs serve the
-//! wire, the on-disk cache and the page.
+//! wire, the on-disk cache and the page. The model itself lives in
+//! `source::model` and is re-exported here, so `todoist::Task` and the rest
+//! keep their old names; `source::todoist` puts this client behind the
+//! `Source` trait.
 
 use std::collections::HashMap;
-use std::fmt;
 use std::time::Duration;
 
 use reqwest::header::RETRY_AFTER;
 use reqwest::StatusCode;
 use serde::de::DeserializeOwned;
-use serde::{Deserialize, Deserializer, Serialize};
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
-use uuid::Uuid;
+
+pub use crate::source::model::*;
+use crate::source::{self, Change, ChangeKind, SourceKind};
 
 const API_BASE: &str = "https://api.todoist.com";
 /// Where a task opens in the web app: this, then the task's id. The form
@@ -21,111 +25,12 @@ const WEB_TASK_BASE: &str = "https://app.todoist.com/app/task/";
 /// The scheme the Todoist desktop app registers with Windows, when installed.
 pub const APP_SCHEME: &str = "todoist";
 const RESOURCE_TYPES: [&str; 5] = ["items", "projects", "sections", "labels", "filters"];
-/// Passing this as the sync token asks for everything.
-pub const FULL_SYNC_TOKEN: &str = "*";
 const FILTER_PAGE_SIZE: &str = "200";
 /// Stop paging a filter after this many pages (2,000 tasks).
 const MAX_FILTER_PAGES: usize = 10;
 const COMPLETED_PAGE_SIZE: &str = "200";
 /// Stop paging the completed tasks after this many pages (1,000 tasks).
 const MAX_COMPLETED_PAGES: usize = 5;
-
-/// An open task ("item" in the Sync API).
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Task {
-    pub id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub content: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub description: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default)]
-    pub section_id: Option<String>,
-    #[serde(default)]
-    pub parent_id: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub child_order: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub day_order: i64,
-    /// 1 (normal) to 4 (urgent). The apps show 4 as "P1".
-    #[serde(default = "normal_priority", deserialize_with = "priority")]
-    pub priority: u8,
-    #[serde(default, deserialize_with = "lenient")]
-    pub due: Option<Due>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub labels: Vec<String>,
-    /// Completed. Completed and deleted tasks are dropped from the snapshot.
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub checked: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_deleted: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Due {
-    /// `YYYY-MM-DD`, or a date-time when the task has a time of day.
-    pub date: String,
-    #[serde(default)]
-    pub datetime: Option<String>,
-    /// Set when the time is fixed to a time zone rather than "floating".
-    #[serde(default)]
-    pub timezone: Option<String>,
-    /// The text the date was entered as, such as "every monday".
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub string: String,
-    /// The language `string` is in. Todoist needs it to work out a repeating task's next date.
-    #[serde(default)]
-    pub lang: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_recurring: bool,
-}
-
-/// A due date to give a task, in the shape the sync endpoint takes. Todoist
-/// fills in whatever is left out.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct DueInput {
-    /// `YYYY-MM-DD` for a whole day, `YYYY-MM-DDTHH:MM:SS` for a wall-clock
-    /// time, or the same ending in `Z` for a fixed instant in UTC.
-    pub date: String,
-    /// Kept when the time is fixed to a time zone.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub timezone: Option<String>,
-    /// For a repeating task: the rule as it was typed. Sent back with `lang` and
-    /// `is_recurring`, so that moving one occurrence does not stop the repeating.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub string: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub lang: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default", skip_serializing_if = "is_false")]
-    pub is_recurring: bool,
-}
-
-impl DueInput {
-    /// The due date a task had, in the shape that gives it back to the task
-    /// as it was: a repeating task goes on repeating.
-    pub fn from_due(due: &Due) -> DueInput {
-        DueInput {
-            date: due.date.clone(),
-            timezone: due.timezone.clone(),
-            string: Some(due.string.clone()).filter(|string| !string.is_empty()),
-            lang: due.lang.clone(),
-            is_recurring: due.is_recurring,
-        }
-    }
-
-    /// The due date as it will read once Todoist has accepted it; close enough to show until then.
-    pub fn preview(&self) -> Due {
-        Due {
-            date: self.date.clone(),
-            datetime: None,
-            timezone: self.timezone.clone(),
-            string: self.string.clone().unwrap_or_else(|| self.date.clone()),
-            lang: self.lang.clone(),
-            is_recurring: self.is_recurring,
-        }
-    }
-}
 
 /// One change for the sync endpoint to carry out.
 #[derive(Clone, Debug, PartialEq, Serialize)]
@@ -138,79 +43,78 @@ pub struct Command {
 }
 
 impl Command {
-    fn new(kind: &'static str, args: Value) -> Command {
-        Command { kind, uuid: Uuid::new_v4().to_string(), args }
-    }
-
     pub fn id(&self) -> &str {
         &self.uuid
     }
+}
 
-    /// Completes a task the way the Todoist apps do: a repeating task moves to
-    /// its next date instead.
+/// A change as the sync endpoint takes it, under the change's own id, so that
+/// every attempt to send one change is the same command.
+impl From<&Change> for Command {
+    fn from(change: &Change) -> Command {
+        let (kind, args) = match &change.kind {
+            // Completes a task the way the Todoist apps do: a repeating task
+            // moves to its next date instead.
+            ChangeKind::Close { task_id } => ("item_close", json!({ "id": task_id })),
+            ChangeKind::Update { task_id, content, priority, due } => {
+                ("item_update", update_args(task_id, content.as_deref(), *priority, due.as_ref().map(Option::as_ref)))
+            }
+            // Makes the task the last top-level task of another project.
+            ChangeKind::Move { task_id, project_id } => ("item_move", json!({ "id": task_id, "project_id": project_id })),
+            // Brings a completed task back, and the tasks it is under with it. It
+            // comes back last among the open tasks of its parent or project.
+            ChangeKind::Uncomplete { task_id } => ("item_uncomplete", json!({ "id": task_id })),
+            // Takes back the completion of a repeating task: it goes back to
+            // `due`, the date that was done, the way "Undo" does in Todoist's
+            // apps (`item_update_date_complete` with `is_forward` off).
+            ChangeKind::UncompleteOccurrence { task_id, due } => {
+                ("item_update_date_complete", json!({ "id": task_id, "due": due, "is_forward": false }))
+            }
+        };
+        Command { kind, uuid: change.id.clone(), args }
+    }
+}
+
+/// The arguments of `item_update`: the given fields of a task, and nothing
+/// else. For `due`, `Some(None)` removes the date.
+fn update_args(task_id: &str, content: Option<&str>, priority: Option<u8>, due: Option<Option<&DueInput>>) -> Value {
+    let mut args = Map::new();
+    if let Some(content) = content {
+        args.insert("content".into(), json!(content));
+    }
+    if let Some(priority) = priority {
+        args.insert("priority".into(), json!(priority.clamp(1, 4)));
+    }
+    if let Some(due) = due {
+        args.insert("due".into(), json!(due));
+    }
+    args.insert("id".into(), json!(task_id));
+    Value::Object(args)
+}
+
+/// The commands as the tests below name them, each made from the change it stands for.
+#[cfg(test)]
+impl Command {
     pub fn close(task_id: &str) -> Command {
-        Command::new("item_close", json!({ "id": task_id }))
+        Command::from(&Change::close(task_id))
     }
 
-    /// Changes the given fields of a task and leaves the rest alone. For `due`,
-    /// `Some(None)` removes the date. Returns `None` when there is nothing to change.
-    pub fn update(
-        task_id: &str,
-        content: Option<&str>,
-        priority: Option<u8>,
-        due: Option<Option<&DueInput>>,
-    ) -> Option<Command> {
-        let mut args = Map::new();
-        if let Some(content) = content {
-            args.insert("content".into(), json!(content));
-        }
-        if let Some(priority) = priority {
-            args.insert("priority".into(), json!(priority.clamp(1, 4)));
-        }
-        if let Some(due) = due {
-            args.insert("due".into(), json!(due));
-        }
-        if args.is_empty() {
-            return None;
-        }
-        args.insert("id".into(), json!(task_id));
-        Some(Command::new("item_update", Value::Object(args)))
+    /// `None` when there is nothing to change.
+    pub fn update(task_id: &str, content: Option<&str>, priority: Option<u8>, due: Option<Option<&DueInput>>) -> Option<Command> {
+        Change::update(task_id, content, priority, due).as_ref().map(Command::from)
     }
 
-    /// Makes the task the last top-level task of another project.
     pub fn move_to_project(task_id: &str, project_id: &str) -> Command {
-        Command::new("item_move", json!({ "id": task_id, "project_id": project_id }))
+        Command::from(&Change::move_to_project(task_id, project_id))
     }
 
-    /// Brings a completed task back, and the tasks it is under with it. It
-    /// comes back last among the open tasks of its parent or project.
     pub fn uncomplete(task_id: &str) -> Command {
-        Command::new("item_uncomplete", json!({ "id": task_id }))
+        Command::from(&Change::uncomplete(task_id))
     }
 
-    /// Takes back the completion of a repeating task: it goes back to `due`,
-    /// the date that was done, the way "Undo" does in Todoist's apps
-    /// (`item_update_date_complete` with `is_forward` off).
     pub fn uncomplete_occurrence(task_id: &str, due: &DueInput) -> Command {
-        Command::new("item_update_date_complete", json!({ "id": task_id, "due": due, "is_forward": false }))
+        Command::from(&Change::uncomplete_occurrence(task_id, due))
     }
-}
-
-/// The moment a due date names, as the page reads it: its date and time when
-/// Todoist gives them apart, otherwise its date, which then holds the time if
-/// there is one. What tells one occurrence of a repeating task from the next.
-pub fn moment_of(due: &Due) -> &str {
-    due.datetime.as_deref().filter(|datetime| !datetime.is_empty()).unwrap_or(&due.date)
-}
-
-/// A task as Todoist's list of completed tasks describes it.
-#[derive(Clone, Debug, PartialEq, Deserialize)]
-pub struct CompletedTask {
-    #[serde(flatten)]
-    pub task: Task,
-    /// When it was completed, in Unix milliseconds; `None` if that could not be read.
-    #[serde(default, deserialize_with = "instant")]
-    pub completed_at: Option<u64>,
 }
 
 #[derive(Deserialize)]
@@ -221,10 +125,6 @@ struct CompletedPage {
     next_cursor: Option<String>,
 }
 
-/// The commands Todoist refused, by command id, each with the reason it gave.
-/// A command that is not in here took effect.
-pub type Refusals = HashMap<String, String>;
-
 /// Where a task opens: in the Todoist desktop app when it is installed, which
 /// Todoist's own link library reads as `todoist://task?id=…`, otherwise in
 /// the web app. The error is a message for the user.
@@ -233,85 +133,6 @@ pub fn task_link(id: &str, app_installed: bool) -> Result<String, String> {
         return Err("That is not a Todoist task.".to_string());
     }
     Ok(if app_installed { format!("{APP_SCHEME}://task?id={id}") } else { format!("{WEB_TASK_BASE}{id}") })
-}
-
-/// Todoist's ids are letters and digits, older ones digits only; nothing that
-/// could change the address an id is put into.
-pub fn is_id(id: &str) -> bool {
-    (1..=64).contains(&id.len()) && id.chars().all(|character| character.is_ascii_alphanumeric() || character == '_' || character == '-')
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Project {
-    pub id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub name: String,
-    /// A Todoist colour name such as `berry_red`.
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub color: String,
-    #[serde(default)]
-    pub parent_id: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub child_order: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub inbox_project: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_archived: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_deleted: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Section {
-    pub id: String,
-    #[serde(default)]
-    pub project_id: Option<String>,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub section_order: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_archived: bool,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_deleted: bool,
-}
-
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct Label {
-    pub id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub color: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_deleted: bool,
-}
-
-/// A filter the user saved in Todoist.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
-pub struct SavedFilter {
-    pub id: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub name: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub query: String,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub item_order: i64,
-    #[serde(default, deserialize_with = "null_as_default")]
-    pub is_deleted: bool,
-}
-
-/// What one call to the sync endpoint returned: everything on a full sync,
-/// otherwise only what changed since the previous token.
-#[derive(Debug, Default)]
-pub struct SyncDelta {
-    pub sync_token: String,
-    pub full_sync: bool,
-    pub tasks: Vec<Task>,
-    pub projects: Vec<Project>,
-    pub sections: Vec<Section>,
-    pub labels: Vec<Label>,
-    pub filters: Vec<SavedFilter>,
 }
 
 #[derive(Deserialize)]
@@ -346,6 +167,8 @@ impl From<RawSync> for SyncDelta {
             sections: lenient_list(raw.sections, "sections"),
             labels: lenient_list(raw.labels, "labels"),
             filters: lenient_list(raw.filters, "filters"),
+            // Every answer of Todoist's sync endpoint is a read, with or without commands.
+            writes_only: false,
         }
     }
 }
@@ -358,46 +181,26 @@ struct FilterPage {
     next_cursor: Option<String>,
 }
 
-#[derive(Debug)]
-pub enum ApiError {
-    /// The token was rejected.
-    Unauthorized,
-    /// Too many requests; the number is how many seconds Todoist asked us to wait.
-    RateLimited(Option<u64>),
-    /// Todoist understood the request and refused it, for example an invalid filter.
-    Rejected { status: u16, message: String },
-    /// Todoist failed, or answered with something unreadable.
-    Server(String),
-    /// The request never completed: no connection, DNS, TLS, timeout.
-    Network(String),
-}
-
-impl fmt::Display for ApiError {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            ApiError::Unauthorized => write!(f, "Todoist did not accept the API token"),
-            ApiError::RateLimited(_) => write!(f, "Todoist is limiting requests; trying again shortly"),
-            ApiError::Rejected { status, message } => write!(f, "Todoist refused the request ({status}): {message}"),
-            ApiError::Server(message) => write!(f, "Todoist had a problem: {message}"),
-            ApiError::Network(message) => write!(f, "could not reach Todoist: {message}"),
-        }
-    }
-}
-
 pub struct Client {
     http: reqwest::Client,
-    base: String,
+    /// Where requests go; an error is the reason none may be made at all.
+    base: Result<String, String>,
 }
 
 impl Client {
+    /// A client for Todoist, or for its stand-in in a test run (`source::MockAddresses`).
     pub fn new() -> Result<Client, String> {
+        Client::with_base(source::mock_addresses().base(SourceKind::Todoist, API_BASE))
+    }
+
+    pub fn with_base(base: Result<String, String>) -> Result<Client, String> {
         let http = reqwest::Client::builder()
             .user_agent(concat!("Tickpane/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
             .build()
             .map_err(|error| format!("could not set up networking: {error}"))?;
-        Ok(Client { http, base: mock_base().unwrap_or_else(|| API_BASE.to_string()) })
+        Ok(Client { http, base })
     }
 
     /// One sync request. `sync_token` is `FULL_SYNC_TOKEN` or the token from the previous response.
@@ -417,7 +220,7 @@ impl Client {
         if !commands.is_empty() {
             body["commands"] = json!(commands);
         }
-        let response = self.http.post(self.url("sync")).bearer_auth(token).json(&body).send().await.map_err(network)?;
+        let response = self.http.post(self.url("sync")?).bearer_auth(token).json(&body).send().await.map_err(network)?;
         let raw: RawSync = read(response, true).await?;
         let refused = refusals(commands, &raw.sync_status);
         Ok((raw.into(), refused))
@@ -427,7 +230,7 @@ impl Client {
     /// and only the sending matters.
     pub async fn send(&self, token: &str, commands: &[Command]) -> Result<Refusals, ApiError> {
         let body = json!({ "commands": commands });
-        let response = self.http.post(self.url("sync")).bearer_auth(token).json(&body).send().await.map_err(network)?;
+        let response = self.http.post(self.url("sync")?).bearer_auth(token).json(&body).send().await.map_err(network)?;
         let raw: RawSync = read(response, true).await?;
         Ok(refusals(commands, &raw.sync_status))
     }
@@ -437,7 +240,7 @@ impl Client {
     /// the task was added but Todoist's description of it could not be read.
     pub async fn quick_add(&self, token: &str, text: &str) -> Result<Option<Task>, ApiError> {
         let body = json!({ "text": text });
-        let response = self.http.post(self.url("tasks/quick")).bearer_auth(token).json(&body).send().await.map_err(network)?;
+        let response = self.http.post(self.url("tasks/quick")?).bearer_auth(token).json(&body).send().await.map_err(network)?;
         // A 403 here can be a plan limit rather than a bad token.
         let response = check(response, false).await?;
         let added = response.text().await.unwrap_or_default();
@@ -451,7 +254,7 @@ impl Client {
         for _ in 0..MAX_FILTER_PAGES {
             let mut request = self
                 .http
-                .get(self.url("tasks/filter"))
+                .get(self.url("tasks/filter")?)
                 .bearer_auth(token)
                 .query(&[("query", query), ("limit", FILTER_PAGE_SIZE)]);
             if let Some(cursor) = &cursor {
@@ -477,7 +280,7 @@ impl Client {
         for _ in 0..MAX_COMPLETED_PAGES {
             let mut request = self
                 .http
-                .get(self.url("tasks/completed/by_completion_date"))
+                .get(self.url("tasks/completed/by_completion_date")?)
                 .bearer_auth(token)
                 .query(&[("since", since.as_str()), ("until", until.as_str()), ("limit", COMPLETED_PAGE_SIZE)]);
             if let Some(cursor) = &cursor {
@@ -494,32 +297,14 @@ impl Client {
         Ok(tasks)
     }
 
-    fn url(&self, path: &str) -> String {
-        format!("{}/api/v1/{path}", self.base)
+    /// The address of an endpoint; in a test run with no stand-in for Todoist,
+    /// the reason no request may be made.
+    fn url(&self, path: &str) -> Result<String, ApiError> {
+        match &self.base {
+            Ok(base) => Ok(format!("{base}/api/v1/{path}")),
+            Err(reason) => Err(ApiError::Network(reason.clone())),
+        }
     }
-}
-
-/// Debug builds can be pointed at a local stand-in for the API with
-/// `TICKPANE_API_BASE`. Release builds always talk to Todoist.
-pub fn uses_mock_api() -> bool {
-    mock_base().is_some()
-}
-
-/// The stand-in's address: `TICKPANE_API_BASE` when the program starts, or
-/// `TICKPANE_BUILT_IN_API_BASE` when it was built, which comes first. The
-/// installer's test build has it built in (tools/installer-tests.ps1), so the
-/// copy it installs keeps to the stand-in however it is started: from the
-/// installer's last page, a shortcut or Windows at sign-in, none of which
-/// pass the variable on.
-fn mock_base() -> Option<String> {
-    if !cfg!(debug_assertions) {
-        return None;
-    }
-    let built_in = option_env!("TICKPANE_BUILT_IN_API_BASE").filter(|base| !base.trim().is_empty()).map(str::to_string);
-    built_in
-        .or_else(|| std::env::var("TICKPANE_API_BASE").ok())
-        .map(|base| base.trim().trim_end_matches('/').to_string())
-        .filter(|base| !base.is_empty())
 }
 
 async fn read<T: DeserializeOwned>(response: reqwest::Response, forbidden_means_bad_token: bool) -> Result<T, ApiError> {
@@ -556,7 +341,7 @@ async fn check(response: reqwest::Response, forbidden_means_bad_token: bool) -> 
 fn refusals(commands: &[Command], statuses: &HashMap<String, Value>) -> Refusals {
     let mut refused = Refusals::new();
     for command in commands {
-        let reason = match statuses.get(&command.uuid) {
+        let reason = match statuses.get(command.id()) {
             Some(Value::String(status)) if status == "ok" => continue,
             Some(status) => status.get("error").and_then(Value::as_str).unwrap_or("no reason given").to_string(),
             None => "Todoist did not confirm it".to_string(),
@@ -598,130 +383,6 @@ fn lenient_list<T: DeserializeOwned>(values: Vec<Value>, what: &str) -> Vec<T> {
         eprintln!("todoist: skipped {} unreadable {what}", total - parsed.len());
     }
     parsed
-}
-
-/// Reads `null` as the type's default (a missing field is covered by `#[serde(default)]`).
-fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
-where
-    D: Deserializer<'de>,
-    T: Default + Deserialize<'de>,
-{
-    Ok(Option::<T>::deserialize(deserializer)?.unwrap_or_default())
-}
-
-fn normal_priority() -> u8 {
-    1
-}
-
-fn is_false(value: &bool) -> bool {
-    !*value
-}
-
-fn priority<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u8, D::Error> {
-    Ok(Option::<i64>::deserialize(deserializer)?.unwrap_or(1).clamp(1, 4) as u8)
-}
-
-/// A nested object in a shape we do not understand becomes `None` instead of failing its parent.
-fn lenient<'de, D, T>(deserializer: D) -> Result<Option<T>, D::Error>
-where
-    D: Deserializer<'de>,
-    T: DeserializeOwned,
-{
-    Ok(Option::<Value>::deserialize(deserializer)?.and_then(|value| serde_json::from_value(value).ok()))
-}
-
-/// An instant as Todoist writes one, read into Unix milliseconds; anything
-/// else becomes `None` instead of failing its parent.
-fn instant<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<u64>, D::Error> {
-    Ok(Option::<Value>::deserialize(deserializer)?.as_ref().and_then(Value::as_str).and_then(parse_instant))
-}
-
-/// Reads an instant such as `2025-01-16T10:30:00Z`, `2025-01-16T10:30:00.123456Z`
-/// or `2025-01-16T12:30:00+02:00` as Unix milliseconds. Times of day without
-/// an offset name no instant, so they give `None`.
-pub fn parse_instant(text: &str) -> Option<u64> {
-    let text = text.trim();
-    let bytes = text.as_bytes();
-    let number = |from: usize, to: usize| -> Option<i64> {
-        let part = text.get(from..to)?;
-        if part.is_empty() || !part.bytes().all(|byte| byte.is_ascii_digit()) {
-            return None;
-        }
-        part.parse().ok()
-    };
-    if bytes.len() < 20 || bytes[4] != b'-' || bytes[7] != b'-' || !matches!(bytes[10], b'T' | b't' | b' ') || bytes[13] != b':' || bytes[16] != b':' {
-        return None;
-    }
-    let (year, month, day) = (number(0, 4)?, number(5, 7)?, number(8, 10)?);
-    let (hour, minute, second) = (number(11, 13)?, number(14, 16)?, number(17, 19)?);
-    if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
-        return None;
-    }
-
-    let mut rest = &text[19..];
-    let mut millis = 0;
-    if let Some(fraction) = rest.strip_prefix('.') {
-        let digits = fraction.bytes().take_while(u8::is_ascii_digit).count();
-        if digits == 0 {
-            return None;
-        }
-        let first = &fraction[..digits.min(3)];
-        millis = first.parse::<i64>().ok()? * 10_i64.pow(3 - first.len() as u32);
-        rest = &fraction[digits..];
-    }
-    let offset_minutes = match rest {
-        "Z" | "z" => 0,
-        _ => {
-            let sign = match rest.as_bytes().first()? {
-                b'+' => 1,
-                b'-' => -1,
-                _ => return None,
-            };
-            let zone = rest[1..].replace(':', "");
-            if zone.len() != 4 || !zone.bytes().all(|byte| byte.is_ascii_digit()) {
-                return None;
-            }
-            let (hours, minutes): (i64, i64) = (zone[..2].parse().ok()?, zone[2..].parse().ok()?);
-            sign * (hours * 60 + minutes)
-        }
-    };
-
-    let seconds = days_from_civil(year, month, day) * 86_400 + hour * 3_600 + minute * 60 + second - offset_minutes * 60;
-    u64::try_from(seconds).ok().map(|seconds| seconds * 1_000 + millis as u64)
-}
-
-/// Unix milliseconds as an instant in UTC to the second, the way Todoist's
-/// own examples write one: `2025-02-01T00:00:00Z`.
-pub fn format_instant(ms: u64) -> String {
-    let seconds = (ms / 1_000) as i64;
-    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
-    let (year, month, day) = civil_from_days(days);
-    format!("{year:04}-{month:02}-{day:02}T{:02}:{:02}:{:02}Z", of_day / 3_600, of_day % 3_600 / 60, of_day % 60)
-}
-
-/// Days from 1970-01-01 to a date of the proleptic Gregorian calendar
-/// (Howard Hinnant's `days_from_civil`, a public-domain algorithm).
-fn days_from_civil(year: i64, month: i64, day: i64) -> i64 {
-    let year = if month <= 2 { year - 1 } else { year };
-    let era = (if year >= 0 { year } else { year - 399 }) / 400;
-    let year_of_era = year - era * 400;
-    let day_of_year = (153 * ((month + 9) % 12) + 2) / 5 + day - 1;
-    let day_of_era = year_of_era * 365 + year_of_era / 4 - year_of_era / 100 + day_of_year;
-    era * 146_097 + day_of_era - 719_468
-}
-
-/// The other way round: the date that many days after 1970-01-01.
-fn civil_from_days(days: i64) -> (i64, i64, i64) {
-    let shifted = days + 719_468;
-    let era = (if shifted >= 0 { shifted } else { shifted - 146_096 }) / 146_097;
-    let day_of_era = shifted - era * 146_097;
-    let year_of_era = (day_of_era - day_of_era / 1_460 + day_of_era / 36_524 - day_of_era / 146_096) / 365;
-    let day_of_year = day_of_era - (365 * year_of_era + year_of_era / 4 - year_of_era / 100);
-    let month_index = (5 * day_of_year + 2) / 153;
-    let day = day_of_year - (153 * month_index + 2) / 5 + 1;
-    let month = if month_index < 10 { month_index + 3 } else { month_index - 9 };
-    let year = year_of_era + era * 400 + i64::from(month <= 2);
-    (year, month, day)
 }
 
 #[cfg(test)]

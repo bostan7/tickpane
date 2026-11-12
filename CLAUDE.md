@@ -14,14 +14,16 @@ brief.
 
 ## Safety rules (not negotiable, for sessions and subagents alike)
 
-- **The user's real Todoist account is connected.** Never create, change,
-  complete or restore tasks in it by any route, including the Todoist
-  connector. Test against the mock only (see `/tickpane-test-rig`).
-- **Never ask for or handle the Todoist token.** Never read out, change or
-  delete the Credential Manager entry "Tickpane: Todoist API token". Listing
-  entry *names* with `cmdkey /list` is fine.
-- **Never start a debug build without `TICKPANE_API_BASE`** pointing at the
-  mock. Without it, the build uses the real token and the real files.
+- **The user's real Todoist and Notion accounts are connected.** Never
+  create, change, complete or restore tasks or pages in them by any route,
+  including the Todoist and Notion connectors. Test against the mocks only
+  (`tools/mock-todoist.mjs`, `tools/mock-notion.mjs`; see `/tickpane-test-rig`).
+- **Never ask for or handle a token.** Never read out, change or delete the
+  Credential Manager entries "Tickpane: Todoist API token" and "Tickpane:
+  Notion integration token". Listing entry *names* with `cmdkey /list` is fine.
+- **Never start a debug build without `TICKPANE_API_BASE` and
+  `TICKPANE_NOTION_API_BASE`** pointing at the mocks. Without them, the build
+  uses the real tokens and the real files.
 - **The user's copy is the installed one.** Its folder is the uninstall
   entry's `InstallLocation`; read it through WMI. The real Run value "Tickpane"
   starts it at sign-in.

@@ -1,7 +1,7 @@
 //! The last known state of the account: the open tasks and what is needed to
-//! show them. Todoist stays the source of truth; this is only a copy, held in
-//! memory and mirrored to a cache file so the widget has something to show
-//! while offline and right after it starts.
+//! show them. The source stays the source of truth; this is only a copy, held
+//! in memory and mirrored to a cache file (one per source) so the widget has
+//! something to show while offline and right after it starts.
 
 use std::collections::HashMap;
 use std::fs;
@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Deserialize, Serialize};
 
-use crate::todoist::{Label, Project, SavedFilter, Section, SyncDelta, Task, FULL_SYNC_TOKEN};
+use crate::source::model::{Label, Project, SavedFilter, Section, SyncDelta, Task, FULL_SYNC_TOKEN};
 
 /// 2: due dates carry their language. Later fields are optional, so a cache
 /// from before them reads as it is, and an older version reads a newer one.
@@ -69,8 +69,11 @@ impl Snapshot {
         self.synced_at.is_some()
     }
 
-    /// Folds a sync response in. Returns whether anything the page shows changed.
+    /// Folds a sync response in. Returns whether anything the page shows
+    /// changed. The time of the last sync moves only for a response that read
+    /// from the source, not for one that only answers changes.
     pub fn apply(&mut self, delta: SyncDelta, now_ms: u64) -> bool {
+        let read = !delta.writes_only;
         let mut changed = false;
         if delta.full_sync {
             changed = self.is_loaded() || !delta.tasks.is_empty();
@@ -104,7 +107,9 @@ impl Snapshot {
         }
 
         self.sync_token = delta.sync_token;
-        self.synced_at = Some(now_ms);
+        if read {
+            self.synced_at = Some(now_ms);
+        }
         changed
     }
 
@@ -313,6 +318,21 @@ mod tests {
         snapshot.apply(full(vec![task("1", "a")]), 100);
         assert!(!snapshot.apply(incremental(vec![]), 200));
         assert!(!snapshot.apply(incremental(vec![task("1", "a")]), 300));
+        assert_eq!(snapshot.synced_at, Some(300));
+    }
+
+    #[test]
+    fn the_answers_to_changes_alone_do_not_count_as_a_sync() {
+        let mut snapshot = Snapshot::default();
+        snapshot.apply(full(vec![task("1", "a")]), 100);
+        let answers = SyncDelta { sync_token: "t1".into(), tasks: vec![task("1", "renamed")], writes_only: true, ..SyncDelta::default() };
+        assert!(snapshot.apply(answers, 200));
+        assert_eq!(snapshot.tasks["1"].content, "renamed");
+        // Still the time of the last read.
+        assert_eq!(snapshot.synced_at, Some(100));
+        assert_eq!(snapshot.next_sync_token(), "t1");
+        // A read moves it on.
+        snapshot.apply(incremental(vec![]), 300);
         assert_eq!(snapshot.synced_at, Some(300));
     }
 

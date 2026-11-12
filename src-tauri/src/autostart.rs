@@ -16,7 +16,7 @@ use std::path::Path;
 use serde::Serialize;
 
 use crate::registry;
-use crate::todoist;
+use crate::source;
 
 const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// Where Windows notes that the user switched an entry off in Task Manager or
@@ -31,7 +31,7 @@ const ENTRY: &str = "Tickpane";
 const MOCK_ENTRY: &str = "Tickpane (mock API)";
 
 fn entry_name() -> &'static str {
-    if todoist::uses_mock_api() {
+    if source::mock_mode() {
         MOCK_ENTRY
     } else {
         ENTRY

@@ -14,6 +14,8 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::geometry::SavedGeometry;
 use crate::hotkey;
 use crate::skins;
+use crate::source::notion::NotionMapping;
+use crate::source::SourceKind;
 
 /// The glass the widget has always had: 60% of the way to a solid colour.
 pub const DEFAULT_OPACITY: u8 = 60;
@@ -97,6 +99,41 @@ pub struct Settings {
     /// The skin in use: `builtin:<name>` or `installed:<file name>` (see skins.rs).
     #[serde(deserialize_with = "skin_or_default")]
     pub skin: String,
+    /// Where the tasks come from. A file from before there was a choice has
+    /// none, and stays with Todoist.
+    #[serde(deserialize_with = "source_or_default")]
+    pub source: SourceKind,
+    /// What Tickpane keeps about Notion that is not secret.
+    #[serde(deserialize_with = "notion_or_default")]
+    pub notion: NotionSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct NotionSettings {
+    /// The database the tasks are read from and what its properties stand
+    /// for. It stays when Notion is disconnected, so a new token goes straight
+    /// back to the same database.
+    #[serde(deserialize_with = "mapping_or_none")]
+    pub mapping: Option<NotionMapping>,
+}
+
+/// A source this version does not know, or something that is not a source
+/// at all, is read as Todoist; the other settings stay.
+fn source_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<SourceKind, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
+}
+
+fn notion_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<NotionSettings, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
+}
+
+/// A mapping that cannot be read is no mapping: Settings asks for one again.
+fn mapping_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<NotionMapping>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
 impl Default for Settings {
@@ -116,6 +153,8 @@ impl Default for Settings {
             reminders: true,
             reminder_lead: 0,
             skin: skins::DEFAULT_ID.to_string(),
+            source: SourceKind::Todoist,
+            notion: NotionSettings::default(),
         }
     }
 }
@@ -413,6 +452,50 @@ mod tests {
         let written = serde_json::to_string(&Settings { skin: "builtin:contrast".into(), ..Settings::default() }).unwrap();
         assert!(written.contains(r#""skin":"builtin:contrast""#), "{written}");
         assert!(serde_json::to_string(&Settings::default()).unwrap().contains(r#""skin":"builtin:default""#));
+    }
+
+    #[test]
+    fn a_file_from_before_sources_stays_with_todoist_and_odd_values_lose_nothing_else() {
+        // What milestone 9 wrote: no source, no Notion.
+        let old: Settings = serde_json::from_str(r#"{"locked":true,"skin":"builtin:paper"}"#).unwrap();
+        assert_eq!(old.source, SourceKind::Todoist);
+        assert_eq!(old.notion.mapping, None);
+        assert_eq!(old.skin, "builtin:paper");
+
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        assert_eq!(read(r#"{"source":"notion"}"#).source, SourceKind::Notion);
+        for odd in [r#""google""#, r#""Notion""#, "null", "7", r#"{"kind":"notion"}"#] {
+            let settings = read(&format!(r#"{{"locked":true,"source":{odd}}}"#));
+            assert_eq!(settings.source, SourceKind::Todoist, "{odd}");
+            assert!(settings.locked, "{odd}");
+        }
+        // A mapping that cannot be read is none, and nothing else is lost.
+        for odd in [r#"{"mapping":{"dataSourceId":"ds1"}}"#, r#"{"mapping":42}"#, "[]", "null", r#""notion""#] {
+            let settings = read(&format!(r#"{{"locked":true,"source":"notion","notion":{odd}}}"#));
+            assert_eq!(settings.notion.mapping, None, "{odd}");
+            assert_eq!(settings.source, SourceKind::Notion, "{odd}");
+            assert!(settings.locked, "{odd}");
+        }
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(written.contains(r#""source":"todoist","notion":{"mapping":null}"#), "{written}");
+    }
+
+    #[test]
+    fn a_notion_mapping_is_kept_as_the_page_sent_it() {
+        let mapping = serde_json::json!({
+            "dataSourceId": "ds1", "databaseId": "db1", "databaseName": "Tasks",
+            "title": { "id": "title", "name": "Name" }, "date": { "id": "d%3A", "name": "Due" },
+            "done": { "kind": "checkbox", "property": { "id": "x", "name": "Done" } },
+            "priority": null, "project": { "kind": "select", "property": { "id": "p", "name": "Project" } },
+            "tags": { "property": { "id": "t", "name": "Tags" } }
+        });
+        let text = serde_json::json!({ "source": "notion", "notion": { "mapping": mapping.clone() } }).to_string();
+        let settings: Settings = serde_json::from_str(&text).unwrap();
+        let kept = settings.notion.mapping.clone().unwrap();
+        assert_eq!(kept.database_name, "Tasks");
+        let back = serde_json::to_value(&settings).unwrap();
+        assert_eq!(back["notion"]["mapping"], mapping);
+        assert_eq!(back["source"], "notion");
     }
 
     #[test]

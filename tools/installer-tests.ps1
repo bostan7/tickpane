@@ -12,11 +12,22 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.9.0 and
-#                                        0.9.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.10.0 and
+#                                        0.10.1, a minute or two each
+#   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
+#                                        builds the test installer of the version
+#                                        the user has installed (0.9.0, commit
+#                                        2edc081) in a detached git worktree with
+#                                        a target folder of its own (a first
+#                                        build takes several minutes), keeps the
+#                                        setup file in .installer-test\setup and
+#                                        removes the worktree and its target
 #   tools\installer-tests.ps1            the silent tests: a first install over a
 #                                        copy run from a build folder, an upgrade,
-#                                        the startup entry in each state, uninstall
+#                                        the startup entry in each state,
+#                                        --remove-token, uninstall, and, once
+#                                        -BuildPrevious has run, an update over
+#                                        the version the user has installed
 #   tools\installer-tests.ps1 -Gui       also clicks through the installer's and
 #                                        the uninstaller's pages, found with UI
 #                                        Automation; their windows show on screen
@@ -27,8 +38,9 @@
 #
 # Before anything it checks, from what was built, that the installers are the
 # test build, and notes the real startup entry, the real uninstall entry, the
-# real token entry and the running copies of the real program; at the end it
-# checks that they are as they were. It removes what it made. A silent install
+# real token entries (Todoist's, and that there is no Notion one) and the
+# running copies of the real program; at the end it checks that they are as
+# they were. It removes what it made, the mock Notion token entry included. A silent install
 # puts "Tickpane Installer Test.lnk" on the real desktop for a moment: Tauri's
 # template makes it, and the hooks remove it, which is one of the checks. A copy started
 # outside this shell's view of the user's folders (Windows, or the installer's
@@ -40,10 +52,18 @@ param(
     # The pages only, without the silent tests first.
     [switch]$PagesOnly,
     [switch]$Cleanup,
-    # The version the user has installed, and the one that updates it. Both
-    # are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.9.0',
-    [string]$Second = '0.9.1',
+    # Builds the installer test build of $Previous from $PreviousCommit.
+    [switch]$BuildPrevious,
+    # A version installed over a copy of an earlier one, and the one that
+    # updates it. Both are built from this tree: the installer's own logic is the same.
+    [string]$First = '0.10.0',
+    [string]$Second = '0.10.1',
+    # The version the user has installed, built from its commit, which $First
+    # must update without losing the setup.
+    [string]$Previous = '0.9.0',
+    [string]$PreviousCommit = '2edc081',
+    # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
+    [string]$PreviousTree = '',
     [int]$CdpPort = 9222
 )
 
@@ -56,6 +76,8 @@ $exeName = 'tickpane-installer-test.exe'
 $identifier = 'com.bostan7.tickpane.installer-test'
 $runValue = 'Tickpane (mock API)'
 $tokenEntry = 'Tickpane (mock API): Todoist API token'
+# Notion's, since 0.10.0 (src-tauri/src/source/mod.rs, credential_target).
+$notionTokenEntry = 'Tickpane (mock API): Notion integration token'
 $publisher = 'Antonie Bostan'
 # Where tools/mock-todoist.mjs listens; the test build has this address built in.
 $mockBase = 'http://127.0.0.1:8787'
@@ -63,6 +85,7 @@ $mockBase = 'http://127.0.0.1:8787'
 # The real ones, which nothing here may change.
 $realRunValue = 'Tickpane'
 $realToken = 'Tickpane: Todoist API token'
+$realNotionToken = 'Tickpane: Notion integration token'
 
 $root = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $root '.installer-test'
@@ -82,6 +105,8 @@ $shortcut = Join-Path ([Environment]::GetFolderPath('Programs')) "$product.lnk"
 $desktopShortcut = Join-Path ([Environment]::GetFolderPath('Desktop')) "$product.lnk"
 $settingsFile = Join-Path $env:APPDATA "$identifier\mock\settings.json"
 $cacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache.json"
+# Notion's tasks, since 0.10.0; Todoist's stay in cache.json.
+$notionCacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache-notion.json"
 # What the reminders have announced, so that a restart does not repeat it (since 0.8.0).
 $remindersFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\reminders.json"
 # Installed skins live beside the settings (since 0.9.0); the example skin installs as forest.tickpane-skin.json.
@@ -129,6 +154,21 @@ public static class InstallerTests {
         if (CredDeleteW(target, 1, 0)) return;
         int code = Marshal.GetLastWin32Error();
         if (code != 1168) throw new System.ComponentModel.Win32Exception(code); // 1168: not found
+    }
+    [DllImport("advapi32.dll", CharSet = CharSet.Unicode, SetLastError = true)]
+    static extern bool CredReadW(string target, uint type, uint flags, out IntPtr credential);
+    [DllImport("advapi32.dll")] static extern void CredFree(IntPtr buffer);
+    // When a test entry was last written (a FILETIME), or -1 when there is
+    // none; nothing is done with its secret. Only for the mock entries.
+    public static long CredentialWritten(string target) {
+        IntPtr pointer;
+        if (!CredReadW(target, 1, 0, out pointer)) return -1;
+        try {
+            var credential = (CREDENTIAL)Marshal.PtrToStructure(pointer, typeof(CREDENTIAL));
+            return ((long)(uint)credential.LastWritten.dwHighDateTime << 32) | (uint)credential.LastWritten.dwLowDateTime;
+        } finally {
+            CredFree(pointer);
+        }
     }
 
     [StructLayout(LayoutKind.Sequential)] public struct LASTINPUTINFO { public uint cbSize; public uint dwTime; }
@@ -251,7 +291,7 @@ function Test-MockBuiltIn([string]$file) {
 # Nothing that would point a program anywhere: the copies must find the mock
 # by themselves.
 function Clear-Pointers([System.Diagnostics.ProcessStartInfo]$start) {
-    foreach ($name in 'TICKPANE_API_BASE', 'TICKPANE_BUILT_IN_API_BASE', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'TICKPANE_PIN', 'TICKPANE_BACKDROP') {
+    foreach ($name in 'TICKPANE_API_BASE', 'TICKPANE_BUILT_IN_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_BUILT_IN_NOTION_API_BASE', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'TICKPANE_PIN', 'TICKPANE_BACKDROP') {
         [void]$start.Environment.Remove($name)
     }
 }
@@ -413,29 +453,36 @@ function Get-RealSetup {
         'the uninstall entry "Tickpane"' = "$(Test-Path -LiteralPath $realUninstallKey)"
         'the installer key "Tickpane"' = "$(Test-Path -LiteralPath "$publisherKey\Tickpane")"
         'the token entry "Tickpane: Todoist API token"' = "$((Get-CredentialNames) -contains $realToken)"
+        'the token entry "Tickpane: Notion integration token"' = "$((Get-CredentialNames) -contains $realNotionToken)"
         'the running copies of tickpane.exe' = ($copies -join ' | ')
     }
 }
 
 # The setup files, the script they were made from and the program in them must
-# all be the test build's. Throws before anything is installed if not.
-function Assert-TestBuild([string]$version) {
-    $dir = Join-Path $setupDir $version
+# all be the test build's. Throws before anything is installed if not. The
+# setup of an earlier version ($folder "previous-<version>") was made in a
+# worktree that is gone by now, so its hooks are checked in the copy kept
+# beside it.
+function Assert-TestBuild([string]$version, [string]$folder = $version) {
+    $dir = Join-Path $setupDir $folder
     $setup = Join-Path $dir 'setup.exe'
     $script = Join-Path $dir 'installer.nsi'
     $built = Join-Path $dir $exeName
     foreach ($file in $setup, $script, $built) {
-        if (-not (Test-Path -LiteralPath $file)) { throw "No test installer $version ($file is missing); run tools\installer-tests.ps1 -Build first." }
+        if (-not (Test-Path -LiteralPath $file)) { throw "No test installer $version ($file is missing); run tools\installer-tests.ps1 -Build (or -BuildPrevious) first." }
     }
     $info = (Get-Item -LiteralPath $setup).VersionInfo
     $nsi = Get-Content -LiteralPath $script -Raw
     $hooks = [regex]::Match($nsi, '(?m)^!include "([^"]*hooks\.nsh)"').Groups[1].Value
     $testHooks = Join-Path $PSScriptRoot 'installer-test\hooks.nsh'
-    $hooksText = if (Test-Path -LiteralPath $testHooks) { Get-Content -LiteralPath $testHooks -Raw } else { '' }
+    $earlier = $folder -ne $version
+    $hooksCopy = if ($earlier) { Join-Path $dir 'hooks.nsh' } else { $testHooks }
+    $hooksText = if (Test-Path -LiteralPath $hooksCopy) { Get-Content -LiteralPath $hooksCopy -Raw } else { '' }
+    $hooksUsed = if ($earlier) { $hooks.EndsWith('\tools\installer-test\hooks.nsh', [StringComparison]::OrdinalIgnoreCase) } else { $hooks -ieq $testHooks }
     $facts = [ordered]@{
         "setup $version calls itself `"$product`", so its uninstall entry is `"$product`" and the template's own startup entry too" = ($info.ProductName -eq $product -and $info.ProductVersion -eq $version)
         "it was made with the test names: PRODUCTNAME, MAINBINARYNAME tickpane-installer-test, BUNDLEID $identifier" = ($nsi.Contains("!define PRODUCTNAME `"$product`"") -and $nsi.Contains('!define MAINBINARYNAME "tickpane-installer-test"') -and $nsi.Contains("!define BUNDLEID `"$identifier`""))
-        "with the test hooks, which write and remove only `"$runValue`" and close or wait for only $exeName" = ($hooks -ieq $testHooks -and $hooksText.Contains("!define TICKPANE_RUN_VALUE `"$runValue`"") -and $hooksText.Contains("!define TICKPANE_EXE `"$exeName`""))
+        "with the test hooks, which write and remove only `"$runValue`" and close or wait for only $exeName" = ($hooksUsed -and $hooksText.Contains("!define TICKPANE_RUN_VALUE `"$runValue`"") -and $hooksText.Contains("!define TICKPANE_EXE `"$exeName`""))
         "the program in it has $mockBase and $identifier built in, so it reads `"$tokenEntry`" whichever way it starts" = (Test-MockBuiltIn $built)
     }
     $ok = $true
@@ -467,6 +514,7 @@ function Remove-TestTraces {
     Remove-ItemProperty -LiteralPath $approvedKey -Name $runValue -ErrorAction SilentlyContinue
     foreach ($file in $shortcut, $desktopShortcut) { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
     [InstallerTests]::DeleteCredential($tokenEntry)
+    [InstallerTests]::DeleteCredential($notionTokenEntry)
     foreach ($dir in $dataDirs) {
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
         # The same folder as the rest of Windows sees it, in case a copy ran there.
@@ -569,6 +617,21 @@ function Test-Silent {
     Check 'an entry that starts another copy, switched on: it now starts this one' ($code -eq 0 -and (Get-Value $runKey $runValue) -eq "`"$program`"") (Get-Value $runKey $runValue)
     Check "and Windows' note about it is gone" ($null -eq (Get-Value $approvedKey $runValue))
 
+    Section 'Removing the tokens, as the uninstaller does when the data is to go (--remove-token)'
+    # Every source's token of the build's mode goes (since 0.10.0): Todoist's and Notion's.
+    [InstallerTests]::SaveCredential($notionTokenEntry, 'Notion', 'test-notion-token')
+    Check 'before: both mock token entries are there' (((Get-CredentialNames) -contains $tokenEntry) -and ((Get-CredentialNames) -contains $notionTokenEntry))
+    & $program --remove-token | Out-Null
+    $code = $LASTEXITCODE
+    Check 'the program says it removed them (exit code 0)' ($code -eq 0) "exit code $code"
+    Check "the Todoist entry `"$tokenEntry`" is gone" (-not ((Get-CredentialNames) -contains $tokenEntry))
+    Check "the Notion entry `"$notionTokenEntry`" is gone" (-not ((Get-CredentialNames) -contains $notionTokenEntry))
+    & $program --remove-token | Out-Null
+    Check 'with nothing left to remove it still says all is well' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE"
+    Check 'and no copy was started' ((Get-TestCopies).Count -eq 0)
+    # The uninstall below ticks a task, so it needs the token again.
+    [InstallerTests]::SaveCredential($tokenEntry, 'Todoist', 'test-token')
+
     Section 'Uninstalling with the copy running'
     Start-Copy $program 'before-uninstall' -Cdp
     Wait-Page
@@ -590,6 +653,74 @@ function Test-Silent {
     Check 'the settings and the cached tasks are kept' ((Test-Path -LiteralPath $settingsFile) -and (Test-Path -LiteralPath $cacheFile))
     Check 'the installed skins are kept' (Test-Path -LiteralPath $skinFile)
     Check 'the token entry is kept' ((Get-CredentialNames) -contains $tokenEntry)
+}
+
+# ------------------------------------------------------------------ the update over the version the user has
+
+# $First over $Previous as the user has it: connected to Todoist, a setting
+# changed, the tasks cached, Windows starting it at sign-in. Everything must
+# carry over, and the update must not make anything of Notion's.
+function Test-Update {
+    $folder = "previous-$Previous"
+    Section "An update from $Previous, the version the user has installed, to $First"
+    Remove-TestTraces
+    $code = Invoke-Setup $folder "/S /D=$appDir"
+    Check "the $Previous installer finishes" ($code -eq 0) "exit code $code"
+    Test-Installed $Previous
+    Start-Copy $program 'previous' -Cdp
+    Wait-Page
+    $ui = Invoke-Backend 'get_ui_state'
+    Check "the $Previous copy uses the mock API and its token entry, not connected yet" ($ui.mockApi -and $ui.tokenEntry -eq $tokenEntry -and -not ((Get-CredentialNames) -contains $tokenEntry)) "mockApi $($ui.mockApi), $($ui.tokenEntry)"
+    $answer = Invoke-Page "window.__TAURI_INTERNALS__.invoke('connect_todoist', { token: 'test-token' }).then(() => 'connected', (error) => 'refused: ' + error)"
+    Check 'connecting it to the mock Todoist works' ($answer -eq 'connected') $answer
+    [void](Invoke-Backend 'set_opacity' '{ opacity: 40, keep: true }')
+    $startup = Invoke-Backend 'set_autostart' '{ enabled: true }'
+    Check 'Windows starts it at sign-in' ($startup.state -eq 'on' -and (Get-Value $runKey $runValue) -eq "`"$program`"") "$($startup.state), $(Get-Value $runKey $runValue)"
+    Check 'it has cached its tasks' (Wait-Until { Test-Path -LiteralPath $cacheFile } 20)
+    $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+    Check "its settings know nothing of sources (as $Previous writes them), opacity 40" ($null -eq $settings.PSObject.Properties['source'] -and $settings.opacity -eq 40)
+    $written = [InstallerTests]::CredentialWritten($tokenEntry)
+    $ticked = Tick 'Water the plants'
+
+    $code = Invoke-Setup $First '/S'
+    Check "the $First installer finishes over it" ($code -eq 0) "exit code $code"
+    Check 'the running copy was closed' ((Get-TestCopies).Count -eq 0)
+    Check-SentOnQuit 't5' $ticked
+    Test-Installed $First
+    Check 'in the same folder: nothing was installed in the default one' (-not (Test-Path -LiteralPath $defaultDir))
+    Check 'the startup entry still starts the installed program' ((Get-Value $runKey $runValue) -eq "`"$program`"") (Get-Value $runKey $runValue)
+    $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+    Check 'the settings are kept (opacity 40)' ($settings.opacity -eq 40) $settings.opacity
+    Check 'the cached tasks are kept' (Test-Path -LiteralPath $cacheFile)
+    Check 'the token entry was not touched' ([InstallerTests]::CredentialWritten($tokenEntry) -eq $written)
+    Check 'no Notion token entry was made' (-not ((Get-CredentialNames) -contains $notionTokenEntry))
+
+    # With the mock stopped, what the updated copy shows can only come from its cache.
+    Stop-Mock
+    Check 'the mock is stopped for the start' (Wait-Until { try { Invoke-RestMethod "$mockBase/control/state" -TimeoutSec 1 | Out-Null; $false } catch { $true } } 10)
+    Start-Copy $program 'updated' -Cdp
+    Wait-Page
+    $data = Invoke-Backend 'get_data'
+    Check "the updated copy shows Todoist's tasks at once, from the cache" ($data.status.hasSnapshot -and @($data.data.tasks).Count -gt 0 -and $data.status.auth -eq 'ok') "$(@($data.data.tasks).Count) tasks, snapshot $($data.status.hasSnapshot), $($data.status.auth)"
+    $ui = Invoke-Backend 'get_ui_state'
+    $notion = @($ui.sources | Where-Object { $_.kind -eq 'notion' })[0]
+    Check "settings without a source are read as Todoist, with Todoist's token entry" ($ui.source.kind -eq 'todoist' -and $ui.source.connected -and $ui.tokenEntry -eq $tokenEntry) "$($ui.source.kind), $($ui.tokenEntry)"
+    Check 'and Notion is not connected' ($null -ne $notion -and -not $notion.connected -and $notion.tokenEntry -eq $notionTokenEntry) "$($notion.connected), $($notion.tokenEntry)"
+    Check "the settings were kept (opacity 40, program version $($ui.version))" ($ui.opacity -eq 40) $ui.opacity
+    # A fresh mock, which knows the same test token.
+    Start-Mock
+    [void](Invoke-Page "window.__TAURI_INTERNALS__.invoke('refresh').then(() => 'asked')")
+    Check 'the token still works: with the mock back, it syncs' (Wait-Until { (Get-MockSyncCount) -gt 0 } 60)
+    $status = (Invoke-Backend 'get_data').status
+    Check 'and stays connected' ($status.auth -eq 'ok') "$($status.auth), $($status.error)"
+    $startup = Invoke-Backend 'get_autostart'
+    Check 'its settings screen says Windows starts this copy at sign-in' ($startup.state -eq 'on' -and $startup.entry -eq $runValue) "$($startup.state), $($startup.entry)"
+    Stop-Copy $program
+    Check 'the token entry was still not rewritten' ([InstallerTests]::CredentialWritten($tokenEntry) -eq $written)
+    Check 'no Notion token entry and no Notion cache were made' (-not ((Get-CredentialNames) -contains $notionTokenEntry) -and -not (Test-Path -LiteralPath $notionCacheFile))
+    $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+    Check "the settings now name Todoist as the source, if they say one" ($null -eq $settings.PSObject.Properties['source'] -or $settings.source -eq 'todoist') "$($settings.source)"
+    Check 'the startup entry still starts the installed program' ((Get-Value $runKey $runValue) -eq "`"$program`"") (Get-Value $runKey $runValue)
 }
 
 # ------------------------------------------------------------------ the pages
@@ -766,6 +897,9 @@ function Test-Pages {
     New-Item -ItemType Directory -Force -Path $skinsDir | Out-Null
     Copy-Item -LiteralPath $exampleSkin -Destination $skinFile -Force
     Check 'before: an installed skin is in the skins folder' (Test-Path -LiteralPath $skinFile)
+    # A Notion token as well, as connecting Notion leaves it (since 0.10.0).
+    [InstallerTests]::SaveCredential($notionTokenEntry, 'Notion', 'test-notion-token')
+    Check 'before: both mock token entries are there' (((Get-CredentialNames) -contains $tokenEntry) -and ((Get-CredentialNames) -contains $notionTokenEntry))
     $uninstall = Start-Setup (Join-Path $appDir 'uninstall.exe')
     $uninstaller = Find-Window "$product Uninstall"
     $data = Find-Control $uninstaller 'Delete the application data'
@@ -781,6 +915,7 @@ function Test-Pages {
     Check 'the settings and the cached tasks are gone' (-not (Test-Path -LiteralPath $settingsFile) -and -not (Test-Path -LiteralPath $cacheFile))
     Check 'the skins folder and its skins are gone' (-not (Test-Path -LiteralPath $skinsDir))
     Check 'the token entry is gone, removed by the program with --remove-token' (-not ((Get-CredentialNames) -contains $tokenEntry))
+    Check 'and so is the Notion token entry' (-not ((Get-CredentialNames) -contains $notionTokenEntry))
 }
 
 # ------------------------------------------------------------------ main
@@ -798,6 +933,8 @@ if ($Build) {
         [IO.File]::WriteAllText($versionFile, "{ `"version`": `"$version`" }")
         $log = Join-Path $logDir "build-$version.txt"
         $env:TICKPANE_BUILT_IN_API_BASE = $mockBase
+        # Notion gets no stand-in: in a test build its requests fail without reaching anything.
+        Remove-Item Env:\TICKPANE_BUILT_IN_NOTION_API_BASE -ErrorAction SilentlyContinue
         Push-Location $root
         try {
             & npx tauri build --debug --config (Join-Path $PSScriptRoot 'installer-test\tauri.test.json') --config $versionFile *> $log
@@ -818,6 +955,57 @@ if ($Build) {
     exit 0
 }
 
+if ($BuildPrevious) {
+    if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
+        $toolchain = Join-Path $env:USERPROFILE '.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin'
+        if (Test-Path -LiteralPath $toolchain) { $env:PATH = "$toolchain;$env:PATH" }
+    }
+    Section "Building the test installer $Previous from commit $PreviousCommit"
+    $tree = if ($PreviousTree) { $PreviousTree } else { Join-Path ([IO.Path]::GetTempPath()) "tickpane-$Previous" }
+    # A short target folder: a build inside a deep worktree makes paths longer than 260 characters.
+    $previousTarget = Join-Path ([IO.Path]::GetTempPath()) "tp-$Previous-target"
+    if (Test-Path -LiteralPath $tree) { throw "$tree is in the way; it must not exist yet." }
+    & git -C $root worktree add --detach $tree $PreviousCommit
+    if ($LASTEXITCODE -ne 0) { throw "git could not make a worktree of $PreviousCommit at $tree." }
+    $link = Join-Path $tree 'node_modules'
+    try {
+        $treeVersion = (Get-Content -LiteralPath (Join-Path $tree 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
+        if ($treeVersion -ne $Previous) { throw "Commit $PreviousCommit is version $treeVersion, not $Previous." }
+        # The same packages as this tree's, which only changed versions since.
+        New-Item -ItemType Junction -Path $link -Target (Join-Path $root 'node_modules') | Out-Null
+        $log = Join-Path $logDir "build-previous-$Previous.txt"
+        $env:TICKPANE_BUILT_IN_API_BASE = $mockBase
+        $env:CARGO_TARGET_DIR = $previousTarget
+        Push-Location $tree
+        try {
+            & npx tauri build --debug --config (Join-Path $tree 'tools\installer-test\tauri.test.json') *> $log
+            $code = $LASTEXITCODE
+        } finally {
+            Pop-Location
+            Remove-Item Env:\TICKPANE_BUILT_IN_API_BASE, Env:\CARGO_TARGET_DIR -ErrorAction SilentlyContinue
+        }
+        if ($code -ne 0) { Get-Content -LiteralPath $log -Tail 30; throw "The build of $Previous failed; see $log." }
+        $target = Join-Path $setupDir "previous-$Previous"
+        New-Item -ItemType Directory -Force -Path $target | Out-Null
+        $debug = Join-Path $previousTarget 'debug'
+        Copy-Item -LiteralPath (Join-Path $debug "bundle\nsis\$($product)_$($Previous)_x64-setup.exe") -Destination (Join-Path $target 'setup.exe') -Force
+        Copy-Item -LiteralPath (Join-Path $debug 'nsis\x64\installer.nsi') -Destination $target -Force
+        Copy-Item -LiteralPath (Join-Path $debug $exeName) -Destination $target -Force
+        # The tests check the hooks it was made with after the worktree is gone.
+        Copy-Item -LiteralPath (Join-Path $tree 'tools\installer-test\hooks.nsh') -Destination (Join-Path $target 'hooks.nsh') -Force
+        Write-Host "built $target"
+    } finally {
+        # The link goes first and alone (a junction is removed without what it
+        # points at), so that removing the worktree cannot reach this tree's packages.
+        if (Test-Path -LiteralPath $link) { [IO.Directory]::Delete($link) }
+        & git -C $root worktree remove --force $tree
+        & git -C $root worktree prune
+        if (Test-Path -LiteralPath $tree) { Remove-Item -LiteralPath $tree -Recurse -Force }
+        if (Test-Path -LiteralPath $previousTarget) { Remove-Item -LiteralPath $previousTarget -Recurse -Force }
+    }
+    exit 0
+}
+
 if ($Cleanup) {
     Remove-TestTraces
     Write-Host 'Removed what the installer tests leave.'
@@ -827,6 +1015,8 @@ if ($Cleanup) {
 Section 'Proving that the tests cannot reach the real Tickpane'
 Assert-TestBuild $First
 Assert-TestBuild $Second
+$hasPrevious = Test-Path -LiteralPath (Join-Path $setupDir "previous-$Previous\setup.exe")
+if ($hasPrevious) { Assert-TestBuild $Previous "previous-$Previous" }
 Check "the tests install into $appDir, inside the project" ($appDir.StartsWith($root))
 $before = Get-RealSetup
 foreach ($item in $before.GetEnumerator()) { Note "$($item.Key): $($item.Value)" }
@@ -835,7 +1025,15 @@ Remove-TestTraces
 Start-Mock
 [InstallerTests]::SaveCredential($tokenEntry, 'Todoist', 'test-token')
 try {
-    if (-not $PagesOnly) { Test-Silent }
+    if (-not $PagesOnly) {
+        Test-Silent
+        if ($hasPrevious) {
+            Test-Update
+        } else {
+            Write-Host ''
+            Write-Host "SKIP the update from ${Previous}: no test installer of it; run tools\installer-tests.ps1 -BuildPrevious first."
+        }
+    }
     if ($Gui -or $PagesOnly) {
         Remove-TestTraces
         [InstallerTests]::SaveCredential($tokenEntry, 'Todoist', 'test-token')
@@ -853,7 +1051,7 @@ try {
     foreach ($item in $before.GetEnumerator()) {
         Check "unchanged: $($item.Key)" ($item.Value -eq $after[$item.Key]) "before: $($item.Value); after: $($after[$item.Key])"
     }
-    Check 'no test entry is left' (-not (Test-Path -LiteralPath $uninstallKey) -and $null -eq (Get-Value $runKey $runValue) -and -not ((Get-CredentialNames) -contains $tokenEntry))
+    Check 'no test entry is left' (-not (Test-Path -LiteralPath $uninstallKey) -and $null -eq (Get-Value $runKey $runValue) -and -not ((Get-CredentialNames) -contains $tokenEntry) -and -not ((Get-CredentialNames) -contains $notionTokenEntry))
 }
 
 Write-Host ''

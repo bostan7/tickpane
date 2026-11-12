@@ -1,20 +1,44 @@
 <script lang="ts">
   import { onMount } from "svelte";
+  import type { Day } from "../lib/dates";
+  import type { DueInput } from "../lib/todoist";
+  import { addBoxDue } from "../lib/source";
+  import DuePicker from "./DuePicker.svelte";
 
   let {
     onadd,
     onclose,
     hint = "",
     text = $bindable(""),
+    plainDate = false,
+    timesOfDay = false,
+    today = "",
+    weekStart = 1,
+    title = "Todoist reads dates, #project, @label and p1 to p4 from the text.",
+    placeholder = "Add a task, e.g. Dentist tomorrow 9am p1",
   }: {
-    /** Resolves to a line saying what was added; rejects with a message for the user. */
-    onadd: (text: string) => Promise<string>;
+    /** Resolves to a line saying what was added; rejects with a message for the user. `due` is only given with `plainDate`. */
+    onadd: (text: string, due: DueInput | null) => Promise<string>;
     onclose: () => void;
     /** Shown under the field while there is nothing else to say. */
     hint?: string;
     /** What the field holds. Bound by a parent that must not lose it when the box goes away. */
     text?: string;
+    /** The source does not read the text for a date: a day, and a time, are chosen under the field instead. */
+    plainDate?: boolean;
+    /** With `plainDate`: the source takes a time of day. */
+    timesOfDay?: boolean;
+    /** With `plainDate`: today, and the day weeks start on, for the date buttons. */
+    today?: Day;
+    weekStart?: number;
+    /** The tooltip on the field, and what the field says while it is empty. */
+    title?: string;
+    placeholder?: string;
   } = $props();
+
+  /** The day and the time chosen under the field, with `plainDate`. */
+  let day = $state<Day | null>(null);
+  let time = $state("");
 
   /** How long "Added to …" stays up. */
   const CONFIRMATION_MS = 8000;
@@ -37,6 +61,8 @@
   /** Forgets what was typed and what was said about it. */
   export function clear() {
     text = "";
+    day = null;
+    time = "";
     dropNote();
   }
 
@@ -54,13 +80,24 @@
     event.preventDefault();
     const typed = text.trim();
     if (busy || typed === "") return;
-    busy = true;
     note = null;
     clearTimeout(noteTimer);
+    let due: DueInput | null = null;
+    if (plainDate) {
+      const chosen = addBoxDue(day, time, today, timesOfDay);
+      if (chosen.problem) {
+        note = { tone: "error", text: chosen.problem };
+        return;
+      }
+      due = chosen.due;
+    }
+    busy = true;
     try {
-      const added = await onadd(typed);
+      const added = await onadd(typed, due);
       // Ready for the next one; the text stays if adding failed.
       text = "";
+      day = null;
+      time = "";
       note = { tone: "ok", text: added };
       noteTimer = setTimeout(() => (note = null), CONFIRMATION_MS);
     } catch (reason) {
@@ -88,8 +125,8 @@
       bind:value={text}
       type="text"
       aria-label="New task"
-      placeholder="Add a task, e.g. Dentist tomorrow 9am p1"
-      title="Todoist reads dates, #project, @label and p1 to p4 from the text."
+      {placeholder}
+      {title}
       autocomplete="off"
       spellcheck="false"
       readonly={busy}
@@ -101,6 +138,14 @@
       </svg>
     </button>
   </div>
+  {#if plainDate}
+    <div class="when">
+      <DuePicker {day} {today} {weekStart} onpick={(next) => (day = next)} />
+      {#if timesOfDay}
+        <input class="time" bind:value={time} type="text" aria-label="Due time" placeholder="time" title="For example 14:30 or 2pm. Leave empty for no time." autocomplete="off" spellcheck="false" readonly={busy} />
+      {/if}
+    </div>
+  {/if}
   {#if note}
     <p class="note {note.tone}" role={note.tone === "error" ? "alert" : "status"}>{note.text}</p>
   {:else if hint}
@@ -122,6 +167,25 @@
   input {
     flex: 1;
     min-width: 0;
+  }
+
+  .when {
+    display: flex;
+    align-items: flex-start;
+    gap: 6px;
+    margin-top: 6px;
+  }
+
+  .when :global(.picker) {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .time {
+    flex: none;
+    width: 74px;
+    padding: 3px 8px;
+    font-size: var(--text-size-small);
   }
 
   .go {

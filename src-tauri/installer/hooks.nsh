@@ -14,12 +14,12 @@
 ;    install, which shows no box, makes no desktop shortcut.
 ; 3. A running Tickpane is closed with `tickpane.exe --quit` before files are
 ;    replaced and before uninstalling. That is Quit in its tray menu: tasks
-;    ticked off a moment ago are sent to Todoist first. Tauri's own check,
+;    ticked off a moment ago are sent to the task source first. Tauri's own check,
 ;    which offers to end the program by force, then finds nothing running.
 ; 4. Uninstalling removes the startup entry, Windows' note about it and the
 ;    template's note of the install folder. When "Delete the application
 ;    data" is ticked (the template's box, whose label a hooks file cannot
-;    change), the Todoist token is removed too, by `tickpane.exe
+;    change), the tokens of every task source are removed too, by `tickpane.exe
 ;    --remove-token`, which is the code Disconnect uses.
 ;
 ; Where this file sits: Tauri's template reads it near its top, before it
@@ -63,7 +63,7 @@ Var TickpaneHadDesktopShortcut
 ; Pages (Modern UI settings, read when the template inserts its pages)
 
 ; The welcome page carries the startup box.
-!define MUI_WELCOMEPAGE_TEXT "Setup will install $(^NameDA) for your Windows account only. It does not need administrator rights.$\r$\n$\r$\nIf $(^NameDA) is running, Setup closes it first. A task you ticked off a moment ago is still sent to Todoist.$\r$\n$\r$\n$_CLICK"
+!define MUI_WELCOMEPAGE_TEXT "Setup will install $(^NameDA) for your Windows account only. It does not need administrator rights.$\r$\n$\r$\nIf $(^NameDA) is running, Setup closes it first. A task you ticked off a moment ago is still sent to Todoist or Notion.$\r$\n$\r$\n$_CLICK"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW TickpaneWelcomeShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE TickpaneWelcomeLeave
 ; Before the first page, so before an older version is removed (the page that
@@ -252,9 +252,9 @@ FunctionEnd
     nsExec::ExecToLog /TIMEOUT=15000 '"$INSTDIR\${TICKPANE_EXE}" --remove-token'
     Pop $0
     ${If} $0 == 0
-      DetailPrint "Removed the Todoist token from Windows Credential Manager."
+      DetailPrint "Removed the Todoist and Notion tokens from Windows Credential Manager."
     ${Else}
-      DetailPrint "Could not remove the Todoist token from Windows Credential Manager ($0)."
+      DetailPrint "Could not remove every Tickpane token from Windows Credential Manager ($0)."
     ${EndIf}
   ${EndIf}
 !macroend

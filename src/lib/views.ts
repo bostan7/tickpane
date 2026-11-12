@@ -50,12 +50,29 @@ export interface ViewModel {
   emptyMessage: string;
 }
 
+/**
+ * What a view needs to know about the source of the tasks. The defaults are
+ * Todoist's: every task is in a project that is listed.
+ */
+export interface ViewOptions {
+  /** False when the source has no projects: no project on rows, and the "projects" view lists every open task in one group. */
+  projects?: boolean;
+  /** Tasks that are in no listed project stay in the lists, and have a group of their own in the "projects" view. */
+  unfiled?: boolean;
+  /** What the service is called, for the messages that name it. */
+  sourceName?: string;
+}
+
 /** Today plus the six days after it. */
 export const UPCOMING_DAYS = 7;
 /** The id of the group that lists overdue tasks, in the views that have one. */
 export const OVERDUE_GROUP = "overdue";
 
 interface Context {
+  /** Rows say which project a task is in, where the group does not. */
+  showProjects: boolean;
+  unfiled: boolean;
+  sourceName: string;
   today: Day;
   now: number;
   projects: Map<string, Project>;
@@ -98,12 +115,16 @@ export function hiddenIds(data: TaskData): Set<string> {
   return hidden;
 }
 
-function createContext(data: TaskData, now: Date): Context {
+function createContext(data: TaskData, now: Date, options: ViewOptions = {}): Context {
+  const showProjects = options.projects ?? true;
+  const unfiled = options.unfiled ?? false;
   const projects = new Map(data.projects.map((project) => [project.id, project]));
   const hidden = hiddenIds(data);
-  // With no project list at all, hiding by project would hide everything.
+  // With no project list at all, hiding by project would hide everything; nor does a source without projects hide any.
   const visible = data.tasks.filter(
-    (task) => !hidden.has(task.id) && (projects.size === 0 || (task.project_id !== null && projects.has(task.project_id))),
+    (task) =>
+      !hidden.has(task.id) &&
+      (projects.size === 0 || !showProjects || unfiled || (task.project_id !== null && projects.has(task.project_id))),
   );
 
   const subtasks = new Map<string, number>();
@@ -111,6 +132,9 @@ function createContext(data: TaskData, now: Date): Context {
     if (task.parent_id) subtasks.set(task.parent_id, (subtasks.get(task.parent_id) ?? 0) + 1);
   }
   return {
+    showProjects,
+    unfiled,
+    sourceName: options.sourceName ?? "Todoist",
     today: dayOf(now),
     now: now.getTime(),
     projects,
@@ -146,7 +170,7 @@ function row(context: Context, task: Task, style: "full" | "time" | "none", show
   return {
     task,
     due: style === "none" ? null : dueChip(context, task, style),
-    project: showProject && task.project_id ? (context.projects.get(task.project_id) ?? null) : null,
+    project: showProject && context.showProjects && task.project_id ? (context.projects.get(task.project_id) ?? null) : null,
     subtasks: context.subtasks.get(task.id) ?? 0,
   };
 }
@@ -164,8 +188,8 @@ export interface SubtaskRow {
  * and in Todoist's order. Those being completed are left out, and, under a
  * one-off one, the subtasks Todoist completes along with it.
  */
-export function subtaskRows(data: TaskData, parentId: string, now: Date): SubtaskRow[] {
-  const context = createContext(data, now);
+export function subtaskRows(data: TaskData, parentId: string, now: Date, options: ViewOptions = {}): SubtaskRow[] {
+  const context = createContext(data, now, options);
   const children = new Map<string, Task[]>();
   for (const task of context.visible) {
     if (task.parent_id) children.set(task.parent_id, [...(children.get(task.parent_id) ?? []), task]);
@@ -271,8 +295,8 @@ function dueNow(context: Context): { overdue: Task[]; dueToday: Task[] } {
  * How many tasks are due today and how many are overdue: the two lists of the
  * Today view, counted the same way, for the tray icon's tooltip.
  */
-export function dueCounts(data: TaskData, now: Date): { today: number; overdue: number } {
-  const { overdue, dueToday } = dueNow(createContext(data, now));
+export function dueCounts(data: TaskData, now: Date, options: ViewOptions = {}): { today: number; overdue: number } {
+  const { overdue, dueToday } = dueNow(createContext(data, now, options));
   return { today: dueToday.length, overdue: overdue.length };
 }
 
@@ -291,8 +315,8 @@ export interface TimedTask {
  * left out: those being completed, those of archived projects, and headings,
  * which cannot be completed.
  */
-export function timedTasks(data: TaskData, now: Date): TimedTask[] {
-  const context = createContext(data, now);
+export function timedTasks(data: TaskData, now: Date, options: ViewOptions = {}): TimedTask[] {
+  const context = createContext(data, now, options);
   const timed: TimedTask[] = [];
   for (const task of context.visible) {
     const due = dueOf(context, task);
@@ -349,6 +373,12 @@ function bySectionThenOrder(data: TaskData) {
   return (a: Task, b: Task) => position(a) - position(b) || a.child_order - b.child_order;
 }
 
+/** Every open task in one group, sorted as the other views sort: for a source with no projects. */
+function allTasksView(context: Context, collapsed: ReadonlySet<string>): ViewModel {
+  const tasks = topLevel(context).sort(byDue(context));
+  return model(tasks.length > 0 ? [group("all", null, tasks.map((task) => row(context, task, "full", false)), collapsed)] : [], "No open tasks");
+}
+
 function allProjectsView(context: Context, data: TaskData, collapsed: ReadonlySet<string>): ViewModel {
   const tasks = topLevel(context).sort(bySectionThenOrder(data));
   const groups: Group[] = [];
@@ -363,11 +393,17 @@ function allProjectsView(context: Context, data: TaskData, collapsed: ReadonlySe
       }),
     );
   }
+  if (context.unfiled) {
+    const loose = tasks.filter((task) => task.project_id === null || !context.projects.has(task.project_id));
+    if (loose.length > 0) {
+      groups.push(group("project:none", "No project", loose.map((task) => row(context, task, "full", false)), collapsed, { tone: "muted", collapsible: true }));
+    }
+  }
   return model(groups, "No open tasks");
 }
 
 function oneProjectView(context: Context, data: TaskData, projectId: string, collapsed: ReadonlySet<string>): ViewModel {
-  if (!context.projects.has(projectId)) return model([], "This project is no longer in Todoist");
+  if (!context.projects.has(projectId)) return model([], `This project is no longer in ${context.sourceName}`);
 
   const tasks = topLevel(context).filter((task) => task.project_id === projectId).sort((a, b) => a.child_order - b.child_order);
   const sections = data.sections.filter((section) => section.project_id === projectId).sort((a, b) => a.section_order - b.section_order);
@@ -397,17 +433,24 @@ function filterView(context: Context, tasks: Task[], collapsed: ReadonlySet<stri
  * Builds what `view` shows. `filterTasks` is the filter endpoint's answer and is
  * only used by the filter view; `collapsed` holds the ids of folded groups.
  */
-export function buildView(view: View, data: TaskData, filterTasks: Task[] | null, collapsed: ReadonlySet<string>, now: Date): ViewModel {
-  const context = createContext(data, now);
+export function buildView(
+  view: View,
+  data: TaskData,
+  filterTasks: Task[] | null,
+  collapsed: ReadonlySet<string>,
+  now: Date,
+  options: ViewOptions = {},
+): ViewModel {
+  const context = createContext(data, now, options);
   switch (view.kind) {
     case "today":
       return todayView(context, collapsed);
     case "upcoming":
       return upcomingView(context, data, collapsed);
     case "projects":
-      return allProjectsView(context, data, collapsed);
+      return context.showProjects ? allProjectsView(context, data, collapsed) : allTasksView(context, collapsed);
     case "project":
-      return oneProjectView(context, data, view.projectId, collapsed);
+      return !context.showProjects ? allTasksView(context, collapsed) : oneProjectView(context, data, view.projectId, collapsed);
     case "filter":
       return filterView(context, filterTasks ?? [], collapsed);
   }
@@ -479,7 +522,8 @@ export function addedSummary(task: Task | null, data: TaskData, now: Date): stri
   return parts.join(" · ");
 }
 
-export function viewTitle(view: View, data: TaskData): string {
+export function viewTitle(view: View, data: TaskData, options: ViewOptions = {}): string {
+  if (options.projects === false && (view.kind === "projects" || view.kind === "project")) return "All tasks";
   switch (view.kind) {
     case "today":
       return "Today";

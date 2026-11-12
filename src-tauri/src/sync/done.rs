@@ -1,7 +1,7 @@
-//! What was completed today: Todoist's own list of completed tasks, which
+//! What was completed today: the source's own list of completed tasks, which
 //! counts what was done anywhere (the web app, the phone), together with the
 //! tasks completed from this widget, which also stand in for that list when
-//! Todoist will not give it. Restoring takes a completion back in Todoist.
+//! the source will not give it. Restoring takes a completion back in the source.
 //!
 //! "Today" is decided by the page, with the same rule as its Today view; this
 //! side lists the last day and a half, which holds today in any time zone.
@@ -10,39 +10,40 @@ use std::collections::{HashMap, HashSet};
 use std::time::{Duration, Instant};
 
 use serde::Serialize;
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
 use super::actions::why;
 use super::{emit, now_ms, sentence, task_data, Auth, Inner, SyncEngine, Touched, DATA_EVENT};
+use crate::source::model::{ApiError, CompletedTask, DueInput, Refusals, Task};
+use crate::source::{Change, SourceKind};
 use crate::store::{ClosedHere, Snapshot};
-use crate::todoist::{ApiError, Command, CompletedTask, DueInput, Refusals, Task};
 
 pub(super) const DONE_EVENT: &str = "done-today";
 
 /// How far back the list reaches. The page keeps what falls on its own
 /// today, which began at most a day and an hour (daylight saving) ago.
 const LOOK_BACK_MS: u64 = 36 * 60 * 60 * 1000;
-/// And how far ahead, for a PC whose clock is a little behind Todoist's.
+/// And how far ahead, for a PC whose clock is a little behind the source's.
 const LOOK_AHEAD_MS: u64 = 60 * 60 * 1000;
-/// A completion from this widget and one in Todoist's list are the same one
+/// A completion from this widget and one in the source's list are the same one
 /// when they are this close in time.
 const SAME_COMPLETION_MS: u64 = 10 * 60 * 1000;
-/// Todoist is not asked for the list more often than this.
-const MIN_GAP: Duration = Duration::from_secs(15);
 /// It is asked again at least this often, for completions the syncs gave no sign of.
 pub(super) const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
 /// What is known about today's completions, kept by the sync engine.
 #[derive(Default)]
 pub(super) struct Done {
-    /// Todoist's list as last read, and when it was asked for (Unix ms).
+    /// The source whose completions these are, which the texts name.
+    source: SourceKind,
+    /// The source's list as last read, and when it was asked for (Unix ms).
     listed: Option<(Vec<CompletedTask>, u64)>,
     /// Why the list could not be read the last time it was asked for.
     problem: Option<Problem>,
-    /// Restores on their way: left out of the list until Todoist has answered.
+    /// Restores on their way: left out of the list until the source has answered.
     restoring: HashSet<String>,
     /// Completions taken back from here, by task id and completion time. They
-    /// stay out of the list even while Todoist's copy of it still has them.
+    /// stay out of the list even while the source's copy of it still has them.
     restored: Vec<(String, u64)>,
     fetching: bool,
     fetched: Option<Instant>,
@@ -53,6 +54,10 @@ pub(super) struct Done {
 }
 
 impl Done {
+    pub(super) fn for_source(source: SourceKind) -> Done {
+        Done { source, ..Done::default() }
+    }
+
     /// Whether the list is due to be read again by now.
     pub(super) fn is_stale(&self) -> bool {
         self.fetched.is_none_or(|at| at.elapsed() >= MAX_AGE)
@@ -60,10 +65,10 @@ impl Done {
 }
 
 enum Problem {
-    /// Todoist refused, which can be the plan: only what was completed here
-    /// can be listed. The text says what Todoist said.
+    /// The source refused, which can be the plan: only what was completed here
+    /// can be listed. The text says what the source said.
     Refused(String),
-    /// Todoist could not be reached. The list from before stands, if any.
+    /// The source could not be reached. The list from before stands, if any.
     Unreachable(String),
 }
 
@@ -74,20 +79,20 @@ pub struct DoneToday {
     /// Newest first. The page keeps those that fall on its today.
     pub items: Vec<DoneEntry>,
     pub source: DoneSource,
-    /// Why the list is not, or not quite, Todoist's, as a sentence for the user.
+    /// Why the list is not, or not quite, the source's, as a sentence for the user.
     pub problem: Option<String>,
-    /// When Todoist's list was read, if Todoist could not be reached since (Unix ms).
+    /// When the source's list was read, if the source could not be reached since (Unix ms).
     pub stale_since: Option<u64>,
-    /// False until Todoist has been asked once: there is no count to show yet.
+    /// False until the source has been asked once: there is no count to show yet.
     pub ready: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
 pub enum DoneSource {
-    /// Todoist's list: what was completed anywhere.
-    Todoist,
-    /// Only what was completed from this widget, because Todoist's list could not be read.
+    /// The source's list: what was completed anywhere.
+    Source,
+    /// Only what was completed from this widget, because the source's list could not be read.
     Widget,
 }
 
@@ -99,7 +104,7 @@ pub struct DoneEntry {
     /// from another of the same repeating task.
     pub key: String,
     pub id: String,
-    /// The task's name, as Todoist holds it.
+    /// The task's name, as the source holds it.
     pub content: String,
     pub project_id: Option<String>,
     /// When it was completed, in Unix milliseconds.
@@ -112,7 +117,7 @@ pub struct DoneEntry {
 /// How one completion is taken back.
 #[derive(Clone, Debug, PartialEq)]
 enum Restore {
-    /// Completed for good: `item_uncomplete`. The task as it was, to show again at once.
+    /// Completed for good: uncompleted. The task as it was, to show again at once.
     Uncomplete(Task),
     /// A repeating task: back to the date that was done. The task as it was before.
     BackTo(Task),
@@ -123,12 +128,17 @@ struct Listed {
     restore: Option<Restore>,
 }
 
-const REPEATS_ELSEWHERE: &str =
-    "It repeats, and it was completed outside this widget, so the date that was done is not known here. Restore it in Todoist.";
+/// Why a repeating task completed elsewhere cannot be restored from here.
+fn repeats_elsewhere(source: SourceKind) -> String {
+    format!(
+        "It repeats, and it was completed outside this widget, so the date that was done is not known here. Restore it in {}.",
+        source.name()
+    )
+}
 const REPEATS_AGAIN: &str = "It was completed again after this. Only its latest completion can be taken back here.";
 
-/// What the list holds now: Todoist's, with the completions from here that it
-/// does not have yet, or only the completions from here.
+/// What the list holds now: the source's, with the completions from here that
+/// it does not have yet, or only the completions from here.
 fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>, now: u64) -> (DoneToday, Vec<Listed>) {
     let since = now.saturating_sub(LOOK_BACK_MS);
     let refused = matches!(done.problem, Some(Problem::Refused(_)));
@@ -185,7 +195,7 @@ fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>
             (true, Some(each)) => Some(Restore::BackTo(each.task.clone())),
             (true, None) => None,
         };
-        let no_restore = restore.is_none().then(|| REPEATS_ELSEWHERE.to_string());
+        let no_restore = restore.is_none().then(|| repeats_elsewhere(done.source));
         let entry = DoneEntry { key, id: task.id.clone(), content: task.content.clone(), project_id: task.project_id.clone(), completed_at: at, repeats, no_restore };
         listed.push(Listed { entry, restore });
     }
@@ -202,9 +212,9 @@ fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>
 
     let (source, problem, stale_since) = match (&done.problem, &done.listed) {
         (Some(Problem::Refused(reason)), _) => (DoneSource::Widget, Some(reason.clone()), None),
-        (Some(Problem::Unreachable(reason)), Some((_, read_at))) => (DoneSource::Todoist, Some(reason.clone()), Some(*read_at)),
+        (Some(Problem::Unreachable(reason)), Some((_, read_at))) => (DoneSource::Source, Some(reason.clone()), Some(*read_at)),
         (Some(Problem::Unreachable(reason)), None) => (DoneSource::Widget, Some(reason.clone()), None),
-        (None, _) => (DoneSource::Todoist, None, None),
+        (None, _) => (DoneSource::Source, None, None),
     };
     let ready = done.listed.is_some() || done.problem.is_some();
     let view = DoneToday { items: listed.iter().map(|each| each.entry.clone()).collect(), source, problem, stale_since, ready };
@@ -215,7 +225,7 @@ fn view_of(inner: &Inner, now: u64) -> DoneToday {
     listing(&inner.done, &inner.snapshot.closed_here, &inner.snapshot.tasks, now).0
 }
 
-/// What a restore showed before Todoist answered, to take back if it does not go through.
+/// What a restore showed before the source answered, to take back if it does not go through.
 enum Shown {
     /// The task was not among the open ones and was put back in.
     Inserted(Task),
@@ -239,12 +249,14 @@ fn unshow(snapshot: &mut Snapshot, shown: &Option<Shown>, except: &HashSet<Strin
     }
 }
 
-/// Why Todoist's list could not be used, as a sentence for the user.
-fn refusal(status: u16, message: &str) -> String {
+/// Why the source's list could not be used, as a sentence for the user.
+fn refusal(source: SourceKind, status: u16, message: &str) -> String {
     let said = message.trim().trim_end_matches('.');
-    let first = format!("Todoist did not give its list of completed tasks ({said}, {status}).");
-    if status == 403 {
-        format!("{first} Some Todoist plans do not include it.")
+    let name = source.name();
+    let first = format!("{name} did not give its list of completed tasks ({said}, {status}).");
+    // Todoist keeps the list from some of its plans.
+    if status == 403 && source == SourceKind::Todoist {
+        format!("{first} Some {name} plans do not include it.")
     } else {
         first
     }
@@ -256,13 +268,14 @@ impl SyncEngine {
         view_of(&self.lock(), now_ms())
     }
 
-    /// Has Todoist's list of completed tasks read again, unless it was read a
-    /// moment ago, in which case it is read once that moment has passed.
-    pub fn refresh_done(&self, app: &AppHandle) {
+    /// Has the source's list of completed tasks read again, unless it was read
+    /// a moment ago, in which case it is read once that moment has passed.
+    pub fn refresh_done<R: Runtime>(&self, app: &AppHandle<R>) {
         self.want_done(app);
     }
 
-    pub(super) fn want_done(&self, app: &AppHandle) {
+    pub(super) fn want_done<R: Runtime>(&self, app: &AppHandle<R>) {
+        let gap = self.timings.done_gap;
         let wait = {
             let mut inner = self.lock();
             if inner.token.is_none() || inner.auth != Auth::Ok {
@@ -277,7 +290,7 @@ impl SyncEngine {
                 return;
             }
             done.queued = true;
-            done.fetched.map_or(Duration::ZERO, |at| MIN_GAP.saturating_sub(at.elapsed()))
+            done.fetched.map_or(Duration::ZERO, |at| gap.saturating_sub(at.elapsed()))
         };
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
@@ -288,11 +301,11 @@ impl SyncEngine {
         });
     }
 
-    async fn fetch_done(&self, app: &AppHandle) {
-        let token = {
+    async fn fetch_done<R: Runtime>(&self, app: &AppHandle<R>) {
+        let session = {
             let mut inner = self.lock();
             inner.done.queued = false;
-            let Some(token) = inner.token.clone().filter(|_| inner.auth == Auth::Ok) else {
+            let Some(session) = inner.session().filter(|_| inner.auth == Auth::Ok) else {
                 return;
             };
             if inner.done.fetching {
@@ -300,20 +313,22 @@ impl SyncEngine {
                 return;
             }
             inner.done.fetching = true;
-            token
+            session
         };
         let now = now_ms();
-        let answer = self.client.completed_between(&token, now.saturating_sub(LOOK_BACK_MS), now + LOOK_AHEAD_MS).await;
+        let source = self.sources.get(session.kind);
+        let answer = source.completed_between(&session.token, now.saturating_sub(LOOK_BACK_MS), now + LOOK_AHEAD_MS).await;
 
         let rejected = matches!(answer, Err(ApiError::Unauthorized));
         let (view, again) = {
             let mut inner = self.lock();
-            inner.done.fetching = false;
-            inner.done.fetched = Some(Instant::now());
-            // Another account by now: what was asked is not this one's.
-            if inner.token.as_deref() != Some(token.as_str()) {
+            // Another account or source by now: what was asked is not this one's,
+            // and its own `Done` has its own bookkeeping.
+            if !inner.holds(&session) {
                 return;
             }
+            inner.done.fetching = false;
+            inner.done.fetched = Some(Instant::now());
             match answer {
                 Ok(list) => {
                     inner.done.listed = Some((list, now));
@@ -321,10 +336,10 @@ impl SyncEngine {
                 }
                 Err(ApiError::Rejected { status, message }) => {
                     inner.done.listed = None;
-                    inner.done.problem = Some(Problem::Refused(refusal(status, &message)));
+                    inner.done.problem = Some(Problem::Refused(refusal(session.kind, status, &message)));
                 }
                 Err(error) => {
-                    let reason = format!("Todoist's list of completed tasks could not be read: {}", why(&error));
+                    let reason = format!("{}'s list of completed tasks could not be read: {}", session.kind.name(), why(&error, session.kind));
                     inner.done.problem = Some(Problem::Unreachable(reason));
                 }
             }
@@ -332,7 +347,7 @@ impl SyncEngine {
             (view_of(&inner, now), std::mem::take(&mut inner.done.again))
         };
         if rejected {
-            self.token_rejected(app, &token);
+            self.token_rejected(app, &session);
         }
         emit(app, DONE_EVENT, view);
         if again {
@@ -340,22 +355,21 @@ impl SyncEngine {
         }
     }
 
-    /// Takes a completion back: the task shows again at once, and Todoist is
-    /// told. A task completed for good is brought back (`item_uncomplete`); a
-    /// repeating one completed from here goes back to the date that was done.
-    /// The error is a message for the user, and then the task is put back as
-    /// it was.
-    pub async fn restore(&self, app: &AppHandle, key: String) -> Result<(), String> {
+    /// Takes a completion back: the task shows again at once, and the source
+    /// is told. A task completed for good is brought back; a repeating one
+    /// completed from here goes back to the date that was done. The error is
+    /// a message for the user, and then the task is put back as it was.
+    pub async fn restore<R: Runtime>(&self, app: &AppHandle<R>, key: String) -> Result<(), String> {
         let now = now_ms();
-        let (command, shown, id, completed_at, data, view) = {
+        let (session, change, shown, id, completed_at, data, view) = {
             let mut inner = self.lock();
-            super::actions::connected(&inner)?;
+            let session = super::actions::connected(&inner)?;
             let (_, listed) = listing(&inner.done, &inner.snapshot.closed_here, &inner.snapshot.tasks, now);
             let found = listed.into_iter().find(|each| each.entry.key == key).ok_or("That task is no longer among the ones completed lately.")?;
             let Some(restore) = found.restore else {
-                return Err(found.entry.no_restore.unwrap_or_else(|| REPEATS_ELSEWHERE.to_string()));
+                return Err(found.entry.no_restore.unwrap_or_else(|| repeats_elsewhere(session.kind)));
             };
-            let (command, shown) = match restore {
+            let (change, shown) = match restore {
                 Restore::Uncomplete(mut task) => {
                     task.checked = false;
                     task.is_deleted = false;
@@ -363,7 +377,7 @@ impl SyncEngine {
                         inner.snapshot.tasks.insert(task.id.clone(), task.clone());
                         Shown::Inserted(task.clone())
                     });
-                    (Command::uncomplete(&task.id), shown)
+                    (Change::uncomplete(&task.id), shown)
                 }
                 Restore::BackTo(before) => {
                     let due = before.due.as_ref().map(DueInput::from_due).ok_or("The date that was done is not known.")?;
@@ -373,11 +387,11 @@ impl SyncEngine {
                         inner.snapshot.tasks.insert(back.id.clone(), back.clone());
                         Shown::Changed(current, back)
                     });
-                    (Command::uncomplete_occurrence(&before.id, &due), shown)
+                    (Change::uncomplete_occurrence(&before.id, &due), shown)
                 }
             };
             inner.done.restoring.insert(key.clone());
-            (command, shown, found.entry.id, found.entry.completed_at, task_data(&inner), view_of(&inner, now))
+            (session, change, shown, found.entry.id, found.entry.completed_at, task_data(&inner), view_of(&inner, now))
         };
         emit(app, DATA_EVENT, data);
         emit(app, DONE_EVENT, view);
@@ -385,7 +399,7 @@ impl SyncEngine {
         let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
             let mut touched = Touched::default();
             inner.done.restoring.remove(&key);
-            if refused.contains_key(command.id()) {
+            if refused.contains_key(change.id()) {
                 unshow(&mut inner.snapshot, &shown, mentioned);
             } else {
                 inner.done.restored.push((id.clone(), completed_at));
@@ -397,22 +411,26 @@ impl SyncEngine {
             }
             touched
         };
-        let outcome = self.run(app, std::slice::from_ref(&command), settle).await;
+        let outcome = self.run(app, &session, std::slice::from_ref(&change), settle).await;
         let result = match outcome {
-            Ok(refused) => match refused.get(command.id()) {
+            Ok(refused) => match refused.get(change.id()) {
                 None => Ok(()),
                 Some(reason) => Err(format!("Not restored. {}", sentence(reason))),
             },
             Err(error) => {
                 let data = {
                     let mut inner = self.lock();
-                    inner.done.restoring.remove(&key);
-                    unshow(&mut inner.snapshot, &shown, &HashSet::new()).then(|| task_data(&inner))
+                    if inner.holds(&session) {
+                        inner.done.restoring.remove(&key);
+                        unshow(&mut inner.snapshot, &shown, &HashSet::new()).then(|| task_data(&inner))
+                    } else {
+                        None
+                    }
                 };
                 if let Some(data) = data {
                     emit(app, DATA_EVENT, data);
                 }
-                Err(format!("Not restored. {}", why(&error)))
+                Err(format!("Not restored. {}", self.why_for(&session, &error)))
             }
         };
         emit(app, DONE_EVENT, self.done_today());
@@ -467,7 +485,7 @@ mod tests {
         let closed = [here("b", NOW - HOUR + 3_000, json!({})), here("c", NOW - 60_000, json!({}))];
         let view = listed(&done, &closed, &[]);
         assert_eq!(ids(&view), ["c", "b", "a"]);
-        assert_eq!(view.source, DoneSource::Todoist);
+        assert_eq!(view.source, DoneSource::Source);
         assert!(view.ready && view.problem.is_none());
         // Each is told from the others by its task and its time.
         assert_eq!(view.items[2].key, format!("a@{}", NOW - 2 * HOUR));
@@ -483,7 +501,7 @@ mod tests {
 
     #[test]
     fn without_todoist_s_list_only_the_completions_from_here_are_listed_and_it_says_why() {
-        let done = Done { problem: Some(Problem::Refused(refusal(403, "Forbidden"))), ..Done::default() };
+        let done = Done { problem: Some(Problem::Refused(refusal(SourceKind::Todoist, 403, "Forbidden"))), ..Done::default() };
         let closed = [here("a", NOW - HOUR, json!({})), here("old", NOW - 40 * HOUR, json!({}))];
         let view = listed(&done, &closed, &[]);
         assert_eq!(ids(&view), ["a"]);
@@ -504,7 +522,7 @@ mod tests {
         };
         let view = listed(&done, &[], &[]);
         assert_eq!(ids(&view), ["a"]);
-        assert_eq!(view.source, DoneSource::Todoist);
+        assert_eq!(view.source, DoneSource::Source);
         assert_eq!(view.stale_since, Some(NOW - 20 * 60 * 1000));
         // With nothing read before, only what was done here.
         let never = Done { problem: Some(Problem::Unreachable("Todoist could not be reached.".into())), ..Done::default() };
@@ -540,7 +558,7 @@ mod tests {
         assert!(matches!(&by_id("here").restore, Some(Restore::BackTo(task)) if task.due.as_ref().unwrap().date == "2026-11-11"));
         assert!(by_id("here").entry.repeats);
         assert_eq!(by_id("phone").restore, None);
-        assert_eq!(by_id("phone").entry.no_restore.as_deref(), Some(REPEATS_ELSEWHERE));
+        assert_eq!(by_id("phone").entry.no_restore.as_deref(), Some(repeats_elsewhere(SourceKind::Todoist).as_str()));
         assert_eq!(view.items.len(), 2);
     }
 
@@ -548,7 +566,7 @@ mod tests {
     fn of_a_repeating_task_done_twice_only_the_latest_completion_can_be_taken_back() {
         let hourly = |date: &str| json!({ "due": { "date": date, "string": "every hour", "is_recurring": true } });
         let closed = [here("h", NOW - 2 * HOUR, hourly("2026-11-11T08:00:00")), here("h", NOW - HOUR, hourly("2026-11-11T09:00:00"))];
-        let done = Done { problem: Some(Problem::Refused(refusal(403, "Forbidden"))), ..Done::default() };
+        let done = Done { problem: Some(Problem::Refused(refusal(SourceKind::Todoist, 403, "Forbidden"))), ..Done::default() };
         let (view, listed) = listing(&done, &closed, &HashMap::new(), NOW);
         assert_eq!(view.items.len(), 2);
         assert!(matches!(&listed[0].restore, Some(Restore::BackTo(task)) if task.due.as_ref().unwrap().date == "2026-11-11T09:00:00"));
@@ -580,5 +598,30 @@ mod tests {
         snapshot.tasks.insert("r".into(), after.clone());
         assert!(unshow(&mut snapshot, &Some(Shown::Changed(before.clone(), after)), &HashSet::new()));
         assert_eq!(snapshot.tasks["r"], before);
+    }
+
+    #[test]
+    fn the_texts_name_the_source_and_todoist_s_are_as_they_were() {
+        assert_eq!(
+            repeats_elsewhere(SourceKind::Todoist),
+            "It repeats, and it was completed outside this widget, so the date that was done is not known here. Restore it in Todoist."
+        );
+        assert!(repeats_elsewhere(SourceKind::Notion).ends_with("Restore it in Notion."));
+        assert_eq!(
+            refusal(SourceKind::Todoist, 403, "Forbidden."),
+            "Todoist did not give its list of completed tasks (Forbidden, 403). Some Todoist plans do not include it."
+        );
+        assert_eq!(refusal(SourceKind::Todoist, 400, "Bad request"), "Todoist did not give its list of completed tasks (Bad request, 400).");
+        // The plans are Todoist's.
+        assert_eq!(refusal(SourceKind::Notion, 403, "Forbidden"), "Notion did not give its list of completed tasks (Forbidden, 403).");
+        // The page reads "source" for a list the service gave.
+        assert_eq!(serde_json::to_value(DoneSource::Source).unwrap(), "source");
+        assert_eq!(serde_json::to_value(DoneSource::Widget).unwrap(), "widget");
+        // A done list of another source names it.
+        let done = Done::for_source(SourceKind::Notion);
+        let every_day = json!({ "due": { "date": "2026-11-12", "string": "every day", "is_recurring": true } });
+        let elsewhere = Done { listed: Some((vec![completed("r", NOW - HOUR, every_day)], NOW)), ..done };
+        let view = listed(&elsewhere, &[], &[]);
+        assert!(view.items[0].no_restore.as_deref().unwrap().ends_with("Restore it in Notion."));
     }
 }

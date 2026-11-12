@@ -9,7 +9,6 @@
   import {
     checkReminders,
     closeSettings,
-    disconnectAccount,
     dismissSettingsProblem,
     getAutostart,
     getData,
@@ -25,15 +24,14 @@
     setTextSize,
     setWidth,
     settingsReady,
-    SOURCE_NAME,
     testReminder,
     type Autostart,
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
-  import ConnectPanel from "../widget/ConnectPanel.svelte";
   import HotkeyField from "./HotkeyField.svelte";
   import SkinPicker from "./SkinPicker.svelte";
+  import SourceSection from "./SourceSection.svelte";
   import Toggle from "./Toggle.svelte";
 
   let ui = $state<UiState | null>(null);
@@ -60,15 +58,9 @@
   let testSent = $state(false);
   let testTimer: ReturnType<typeof setTimeout> | undefined;
 
-  /** The question before disconnecting is showing. */
-  let confirming = $state(false);
-  let disconnecting = $state(false);
-  let accountNote = $state<{ tone: "error" | "note"; text: string } | null>(null);
-
   const opacity = $derived(dragged.opacity ?? ui?.opacity ?? OPACITY.normal);
   const width = $derived(Math.round(dragged.width ?? ui?.width ?? WIDTH.min));
   const textSize = $derived(nearestTextSize(ui?.textSize ?? 100));
-  const auth = $derived(status?.auth ?? null);
 
   /** How far along its track a slider is, for colouring the part behind the thumb. */
   const filled = (value: number, range: { min: number; max: number }) =>
@@ -163,26 +155,6 @@
       autostartError = messageOf(reason);
       askWindows();
     }
-  }
-
-  async function disconnect() {
-    if (disconnecting) return;
-    disconnecting = true;
-    accountNote = null;
-    try {
-      const note = await disconnectAccount();
-      accountNote = note ? { tone: "note", text: note } : null;
-      confirming = false;
-    } catch (reason) {
-      accountNote = { tone: "error", text: messageOf(reason) };
-    } finally {
-      disconnecting = false;
-    }
-  }
-
-  /** What opens at the bottom of the screen, such as the question before disconnecting, must not open out of sight. */
-  function reveal(node: HTMLElement) {
-    node.scrollIntoView({ block: "nearest" });
   }
 
   function beginDrag(event: MouseEvent) {
@@ -329,41 +301,7 @@
         </div>
       </section>
 
-      <section aria-labelledby="account-heading">
-        <h2 id="account-heading">Account</h2>
-        {#if auth === "ok" || (auth === "invalid" && confirming)}
-          {#if confirming}
-            <div class="confirm" role="alertdialog" aria-labelledby="confirm-title" aria-describedby="confirm-text" use:reveal>
-              <p class="name" id="confirm-title">Disconnect from {SOURCE_NAME}?</p>
-              <p class="note" id="confirm-text">
-                The token and the copy of your tasks kept on this PC are removed, and the widget goes back to its connect screen. Nothing changes in {SOURCE_NAME}.
-              </p>
-              <div class="choices">
-                <button class="button danger" type="button" disabled={disconnecting} onclick={() => void disconnect()}>
-                  {disconnecting ? "Disconnecting…" : "Disconnect"}
-                </button>
-                <button class="button" type="button" disabled={disconnecting} onclick={() => (confirming = false)}>Cancel</button>
-              </div>
-            </div>
-          {:else}
-            <div class="row switch">
-              <div>
-                <p class="name">{SOURCE_NAME}</p>
-                <p class="note">Connected. The API token is kept in Windows Credential Manager as “{ui.tokenEntry}”.</p>
-              </div>
-              <button class="button" type="button" onclick={() => ((confirming = true), (accountNote = null))}>Disconnect…</button>
-            </div>
-          {/if}
-        {:else if auth !== null}
-          <ConnectPanel invalid={auth === "invalid"} />
-          {#if auth === "invalid"}
-            <button class="button quiet" type="button" onclick={() => ((confirming = true), (accountNote = null))}>Remove the saved token instead…</button>
-          {/if}
-        {/if}
-        {#if accountNote}
-          <p class="note {accountNote.tone === 'error' ? 'error' : 'warn'}" role="alert">{accountNote.text}</p>
-        {/if}
-      </section>
+      <SourceSection {ui} {status} />
     {/if}
   </div>
 </main>
@@ -648,37 +586,8 @@
     opacity: 0.45;
   }
 
-  .button.danger {
-    border-color: color-mix(in srgb, var(--overdue) 55%, transparent);
-    font-weight: 600;
-    color: var(--overdue);
-  }
-
-  .button.quiet {
-    margin-top: 4px;
-    border-color: transparent;
-    background: transparent;
-    font-size: var(--text-size-small);
-    color: var(--text-2);
-  }
-
   .row.switch .button {
     margin-top: 6px;
-  }
-
-  .confirm {
-    /* Room below it when it is scrolled into view. */
-    scroll-margin: 14px;
-    padding: 10px 12px 12px;
-    border-radius: var(--radius-control);
-    background: var(--surface-sunken);
-    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--overdue) 35%, transparent);
-  }
-
-  .choices {
-    display: flex;
-    gap: 8px;
-    margin-top: 10px;
   }
 
   .icon-button:focus-visible,

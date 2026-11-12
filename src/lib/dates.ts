@@ -35,11 +35,36 @@ export function parseDue(due: Due | null | undefined): DueMoment | null {
     const offset = zone === "Z" || zone.includes(":") ? zone : `${zone.slice(0, 3)}:${zone.slice(3)}`;
     date = new Date(`${year}-${month}-${day}T${hour}:${minute}:${second ?? "00"}${offset}`);
   } else {
+    // A wall time with a time zone named (Notion sends that): the time in that zone. An unknown zone is read as floating.
+    const instant = due.timezone ? wallTimeInZone(+year, +month, +day, +hour, +minute, +(second ?? 0), due.timezone) : null;
     // No zone: a "floating" time, meant as wall-clock time wherever the user is.
-    date = new Date(+year, +month - 1, +day, +hour, +minute, +(second ?? 0));
+    date = instant !== null ? new Date(instant) : new Date(+year, +month - 1, +day, +hour, +minute, +(second ?? 0));
   }
   if (Number.isNaN(date.getTime())) return null;
   return { day: dayOf(date), at: date.getTime() };
+}
+
+/**
+ * The instant, in milliseconds since the epoch, at which the clocks in the IANA
+ * zone `timeZone` show the given wall time; null when the zone is not known.
+ */
+function wallTimeInZone(year: number, month: number, day: number, hour: number, minute: number, second: number, timeZone: string): number | null {
+  let format: Intl.DateTimeFormat;
+  try {
+    format = new Intl.DateTimeFormat("en-US", { timeZone, hourCycle: "h23", year: "numeric", month: "2-digit", day: "2-digit", hour: "2-digit", minute: "2-digit", second: "2-digit" });
+  } catch {
+    return null;
+  }
+  // What the zone's clocks show at an instant, as if that were UTC; minus the instant is the zone's offset.
+  const offsetAt = (instant: number) => {
+    const parts: Record<string, number> = {};
+    for (const part of format.formatToParts(instant)) if (part.type !== "literal") parts[part.type] = Number(part.value);
+    return Date.UTC(parts.year, parts.month - 1, parts.day, parts.hour % 24, parts.minute, parts.second) - instant;
+  };
+  const wall = Date.UTC(year, month - 1, day, hour, minute, second);
+  // The offset at the wall time taken as UTC is close; the offset at the result settles it across a change of clocks.
+  const first = wall - offsetAt(wall);
+  return wall - offsetAt(first);
 }
 
 function dateOfDay(day: Day): Date {

@@ -1,12 +1,27 @@
 <script lang="ts">
-  import { connectTodoist } from "../lib/backend";
+  import { connectSource, openSettings, setSource, type SourceInfo, type SourceKind } from "../lib/backend";
 
-  /** Todoist rejected a token that used to work, as opposed to none being saved yet. */
-  let { invalid }: { invalid: boolean } = $props();
+  let {
+    invalid,
+    kind = "todoist",
+    other = null,
+  }: {
+    /** The service rejected a token that used to work, as opposed to none being saved yet. */
+    invalid: boolean;
+    /** The source being connected. */
+    kind?: SourceKind;
+    /** The other source, for a quiet "Use … instead"; null where there is nothing to switch to. */
+    other?: SourceInfo | null;
+  } = $props();
+
+  const notion = $derived(kind === "notion");
 
   let token = $state("");
   let busy = $state(false);
   let error = $state<string | null>(null);
+  /** Notion is connected; the database is chosen in Settings next. */
+  let connectedNow = $state(false);
+  let switching = $state(false);
 
   async function submit(event: SubmitEvent) {
     event.preventDefault();
@@ -15,12 +30,26 @@
     error = null;
     try {
       // On success the backend switches the widget to the task list.
-      await connectTodoist(token);
+      await connectSource(kind, token);
       token = "";
+      connectedNow = true;
     } catch (reason) {
       error = typeof reason === "string" ? reason : "Something went wrong. Try again.";
     } finally {
       busy = false;
+    }
+  }
+
+  async function useOther() {
+    if (!other || switching) return;
+    switching = true;
+    error = null;
+    try {
+      await setSource(other.kind);
+    } catch (reason) {
+      error = typeof reason === "string" ? reason : "Something went wrong. Try again.";
+    } finally {
+      switching = false;
     }
   }
 </script>
@@ -31,13 +60,21 @@
     <path d="M11 12l8.5-8.5" />
     <path d="M16 7l2.6 2.6" />
   </svg>
-  <h2>{invalid ? "Reconnect your Todoist account" : "Connect your Todoist account"}</h2>
-  <p class="help">
-    {invalid ? "Todoist no longer accepts the saved token. Paste a new one." : "Paste your personal API token."}
-    You can copy it in Todoist under Settings → Integrations → Developer.
-  </p>
+  {#if notion}
+    <h2>{invalid ? "Reconnect your Notion integration" : "Connect your Notion integration"}</h2>
+    <p class="help">
+      {invalid ? "Notion no longer accepts the saved token. Paste a new one." : "Paste your Notion integration token."}
+      In Notion, create an internal integration under Settings → Connections → Develop or manage integrations, and copy its secret. Then share your task database with it.
+    </p>
+  {:else}
+    <h2>{invalid ? "Reconnect your Todoist account" : "Connect your Todoist account"}</h2>
+    <p class="help">
+      {invalid ? "Todoist no longer accepts the saved token. Paste a new one." : "Paste your personal API token."}
+      You can copy it in Todoist under Settings → Integrations → Developer.
+    </p>
+  {/if}
 
-  <input type="password" bind:value={token} placeholder="API token" aria-label="Todoist API token" autocomplete="off" spellcheck="false" disabled={busy} />
+  <input type="password" bind:value={token} placeholder={notion ? "Integration token" : "API token"} aria-label={notion ? "Notion integration token" : "Todoist API token"} autocomplete="off" spellcheck="false" disabled={busy} />
   <button class="primary" type="submit" disabled={busy || token.trim() === ""}>
     {busy ? "Connecting…" : "Connect"}
   </button>
@@ -45,7 +82,14 @@
   {#if error}
     <p class="error" role="alert">{error}</p>
   {/if}
+  {#if notion && connectedNow}
+    <p class="help">Now choose the database in Settings.</p>
+    <button class="plain" type="button" onclick={() => void openSettings()}>Open settings</button>
+  {/if}
   <p class="note">The token is stored in Windows Credential Manager on this PC.</p>
+  {#if other}
+    <button class="quiet" type="button" disabled={switching || busy} onclick={() => void useOther()}>Use {other.name} instead</button>
+  {/if}
 </form>
 
 <style>
@@ -106,6 +150,42 @@
 
   .error {
     color: var(--overdue);
+  }
+
+  .plain,
+  .quiet {
+    padding: 4px 10px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+    background: var(--fill-hover);
+    font-size: var(--text-size-small);
+    color: var(--text);
+    cursor: default;
+  }
+
+  .quiet {
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-3);
+  }
+
+  .quiet:hover:not(:disabled) {
+    color: var(--text-2);
+    text-decoration: underline;
+  }
+
+  .plain:hover {
+    background: var(--fill-active);
+  }
+
+  .plain:focus-visible,
+  .quiet:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .quiet:disabled {
+    opacity: 0.45;
   }
 
   .note {

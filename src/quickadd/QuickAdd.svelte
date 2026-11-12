@@ -12,21 +12,29 @@
     onQuickAddHidden,
     onQuickAddShown,
     onSyncStatus,
+    onUiState,
     resizeQuickAdd,
     revealQuickAdd,
-    type Backdrop,
     type SyncStatus,
+    type UiState,
   } from "../lib/backend";
-  import { EMPTY_DATA } from "../lib/todoist";
+  import { dayOf, type Day } from "../lib/dates";
+  import { addPlaceholder, addTitle, capabilitiesOf, quickAddHint, sourceNameOf } from "../lib/source";
+  import { EMPTY_DATA, type DueInput } from "../lib/todoist";
   import { addedSummary } from "../lib/views";
   import AddBox from "../widget/AddBox.svelte";
 
   /** How long "Added to …" stays up before the popup closes by itself. */
   const CONFIRMATION_MS = 1600;
-  const HINT = "Enter adds it · Esc closes · Todoist reads dates, #project, @label and p1 to p4";
 
   let status = $state<SyncStatus | null>(null);
-  let backdrop = $state<Backdrop>("acrylic");
+  /** The window state: the backdrop, the source of the tasks and what it can do. */
+  let ui = $state<UiState | null>(null);
+  /** Today, for the date buttons of a source that does not read dates from the text; read again whenever the popup opens. */
+  let today = $state<Day>(dayOf(new Date()));
+  const backdrop = $derived(ui?.backdrop ?? "acrylic");
+  const caps = $derived(capabilitiesOf(ui?.source));
+  const sourceName = $derived(sourceNameOf(ui?.source));
   /** The popup has the keyboard. */
   let focused = $state(true);
   /**
@@ -45,15 +53,23 @@
   /** The height the window was last asked to take. */
   let fitted = 0;
 
-  const connected = $derived(status?.auth === "ok");
+  const connected = $derived(status?.auth === "ok" && !status.setup);
 
   // Without a working connection a field could only disappoint: say where to make one.
   const message = $derived.by(() => {
     if (!status) return { title: "Tickpane is still starting", text: "Try again in a moment." };
     const where = "into the Tickpane widget on your desktop (Win+D shows it), then add the task again.";
+    if (status.auth === "ok" && status.setup) {
+      return { title: `${sourceName} needs setting up first`, text: `${status.setup} Open Tickpane's settings (the cog in the widget), then add the task again.` };
+    }
+    if (sourceName === "Todoist") {
+      return status.auth === "invalid"
+        ? { title: "Todoist no longer accepts the saved token", text: `Paste a new API token ${where}` }
+        : { title: "Connect Tickpane to Todoist first", text: `Paste your API token ${where}` };
+    }
     return status.auth === "invalid"
-      ? { title: "Todoist no longer accepts the saved token", text: `Paste a new API token ${where}` }
-      : { title: "Connect Tickpane to Todoist first", text: `Paste your API token ${where}` };
+      ? { title: `${sourceName} no longer accepts the saved token`, text: `Paste a new token ${where}` }
+      : { title: `Connect Tickpane to ${sourceName} first`, text: `Paste your token ${where}` };
   });
 
   onMount(() => {
@@ -70,8 +86,10 @@
       // Unless an update has already come in, which is newer.
       .then((bundle) => (status ??= bundle.status))
       .catch((error) => console.error("could not read the sync status", error));
+    keep(onUiState((next) => (ui = next)));
     getUiState()
-      .then((ui) => (backdrop = ui.backdrop))
+      // Unless an update has already come in, which is newer.
+      .then((initial) => (ui ??= initial))
       .catch((error) => console.error("could not read the window state", error));
 
     // The window is as tall as what the page shows.
@@ -98,6 +116,7 @@
   /** The window came on screen, or got the keyboard while it was there. */
   function opened(hasKeyboard: boolean) {
     shown = true;
+    today = dayOf(new Date());
     focused = hasKeyboard;
     if (!hasKeyboard) return;
     // Here to type: not to be closed under their hands, nor shown old news.
@@ -124,11 +143,12 @@
     close();
   }
 
-  async function add(typed: string): Promise<string> {
+  async function add(typed: string, due: DueInput | null): Promise<string> {
     clearTimeout(closeTimer);
     sending = true;
     try {
-      const added = await addTask(typed);
+      // Todoist reads the text and ignores `due`; a source that does not read it takes the chosen day.
+      const added = await addTask(typed, due, null);
       // Only for the project's name in "Added to …"; failing to get it is not a failure to add.
       const data = await getData().then(
         (bundle) => bundle.data,
@@ -172,7 +192,14 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <main class="card" class:no-backdrop={backdrop === "none"} bind:this={card} onmousedown={keepCursor} oninput={stayOpen}>
   {#if connected}
-    <AddBox bind:this={box} bind:text onadd={add} onclose={dismiss} hint={focused ? HINT : "Click here to type."} />
+    <AddBox bind:this={box} bind:text onadd={add} onclose={dismiss} hint={focused ? quickAddHint(caps, sourceName) : "Click here to type."}
+      plainDate={!caps.naturalLanguageAdd}
+      timesOfDay={caps.timesOfDay}
+      {today}
+      weekStart={ui?.firstWeekday ?? 1}
+      title={addTitle(caps, sourceName)}
+      placeholder={addPlaceholder(caps)}
+    />
   {:else}
     <div class="message" role="alert">
       <p class="message-title">{message.title}</p>

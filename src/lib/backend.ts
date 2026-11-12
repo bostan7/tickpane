@@ -33,6 +33,41 @@ export interface DueCounts {
   done: number;
 }
 
+/** Where the tasks come from. Mirrors `SourceKind` in src-tauri/src/source/mod.rs. */
+export type SourceKind = "todoist" | "notion";
+/** How a source gives a task's description: with the task, when the task is opened, or not at all. */
+export type Descriptions = "inline" | "onDemand" | "none";
+
+/** What a source can do; the pages hide what it cannot. Mirrors `Capabilities` in src-tauri/src/source/mod.rs. */
+export interface Capabilities {
+  projects: boolean;
+  labels: boolean;
+  priorities: boolean;
+  timesOfDay: boolean;
+  repeating: boolean;
+  subtasks: boolean;
+  descriptions: Descriptions;
+  /** The text of a new task is read for dates, projects and so on by the service. */
+  naturalLanguageAdd: boolean;
+  completedToday: boolean;
+  filters: boolean;
+}
+
+/** One source of tasks. Mirrors `SourceInfo` in src-tauri/src/app.rs. */
+export interface SourceInfo {
+  kind: SourceKind;
+  /** "Todoist" or "Notion". */
+  name: string;
+  capabilities: Capabilities;
+  /** The name of its entry in Windows Credential Manager. */
+  tokenEntry: string;
+  /** A secret is saved for it. */
+  connected: boolean;
+  active: boolean;
+  /** What must be done in Settings before it can sync, as a sentence; null when nothing. */
+  setup: string | null;
+}
+
 /** Window and preference state. */
 export interface UiState {
   /** Position and size are frozen. */
@@ -83,8 +118,12 @@ export interface UiState {
   counts: DueCounts | null;
   /** Set when the settings file could not be read at startup, until it is dismissed. */
   settingsProblem: string | null;
-  /** The name of the token's entry in Windows Credential Manager. */
+  /** The name of the active source's token entry in Windows Credential Manager. */
   tokenEntry: string;
+  /** The source the tasks come from now. */
+  source: SourceInfo;
+  /** Every source, Todoist first. */
+  sources: SourceInfo[];
   /** A test run against a stand-in for the Todoist API. */
   mockApi: boolean;
   version: string;
@@ -117,6 +156,8 @@ export interface SyncStatus {
   syncedAt: number | null;
   /** False until the first successful sync, when there is nothing real to show. */
   hasSnapshot: boolean;
+  /** What must be done in Settings before the source can sync, as a sentence; null when nothing. */
+  setup: string | null;
 }
 
 /** What Todoist said about one filter query. */
@@ -173,8 +214,8 @@ export interface DoneEntry {
 export interface DoneToday {
   /** Newest first, over the last day and a half; the page keeps today's. */
   items: DoneEntry[];
-  /** "todoist" lists what was completed anywhere; "widget" only what was completed here. */
-  source: "todoist" | "widget";
+  /** "source" lists what was completed anywhere, as the service lists it; "widget" only what was completed here. */
+  source: "source" | "widget";
   /** Why the list is not, or not quite, Todoist's, as a sentence. */
   problem: string | null;
   /** When Todoist's list was read, if Todoist could not be reached since. */
@@ -225,18 +266,26 @@ export interface Notice {
   reason: string;
 }
 
-/**
- * The service the tasks come from, as the settings screen names it. The one
- * place to change once the tasks can come from another service as well.
- */
-export const SOURCE_NAME = "Todoist";
-
 export const getUiState = () => invoke<UiState>("get_ui_state");
 export const setLocked = (locked: boolean) => invoke<void>("set_locked", { locked });
 /** Tells the backend the first frame is ready, so it can show the window. */
 export const widgetReady = () => invoke<void>("widget_ready");
 
 export const getData = () => invoke<DataBundle>("get_data");
+/**
+ * Makes `kind` the source of the tasks; the one already in use changes
+ * nothing. Rejects with a message for the user, and then nothing has changed,
+ * as when tasks just ticked could not be sent to the source in use yet.
+ */
+export const setSource = (kind: SourceKind) => invoke<void>("set_source", { kind });
+/** Checks and saves a source's token; works for the source that is not in use too. Rejects with a message for the user. */
+export const connectSource = (kind: SourceKind, token: string) => invoke<void>("connect_source", { kind, token });
+/**
+ * Forgets one source's token and its copy of the tasks on this PC. Resolves
+ * to a note if something did not go cleanly, such as tasks just ticked that
+ * could not be sent first; rejects with a message for the user.
+ */
+export const disconnectSource = (kind: SourceKind) => invoke<string | null>("disconnect_source", { kind });
 /** Rejects with a message for the user if Todoist does not accept the token. */
 export const connectTodoist = (token: string) => invoke<void>("connect_todoist", { token });
 export const refresh = () => invoke<void>("refresh");
@@ -254,17 +303,25 @@ export const updateTask = (edit: TaskEdit) => invoke<void>("update_task", { edit
  */
 export const updateTasks = (edits: TaskEdit[]) => invoke<Unchanged[]>("update_tasks", { edits });
 /**
- * Adds a task from one line of text, read by Todoist's Quick Add. Resolves to
- * the task it made, or null if Todoist did not describe it. Rejects with a
- * message for the user.
+ * Adds a task from one line of text. Todoist reads it with its Quick Add and
+ * ignores `due` and `projectId`; a source that does not read the text takes
+ * them. Resolves to the task it made, or null if the service did not describe
+ * it. Rejects with a message for the user.
  */
-export const addTask = (text: string) => invoke<Task | null>("add_task", { text });
+export const addTask = (text: string, due?: DueInput | null, projectId?: string | null) =>
+  invoke<Task | null>("add_task", { text, due: due ?? null, projectId: projectId ?? null });
+/**
+ * The description of a task, for a source whose descriptions come on demand
+ * (`descriptions: "onDemand"`), in the light Markdown `description.ts` reads.
+ * Null when it has none. Rejects with a message for the user.
+ */
+export const taskDescription = (id: string) => invoke<string | null>("task_description", { id });
 
-/** What was completed lately, from Todoist's list and from this widget. */
+/** What was completed lately, from the service's list and from this widget. */
 export const getDoneToday = () => invoke<DoneToday>("get_done_today");
-/** Has Todoist's list of completed tasks read again; the answer comes as an event. */
+/** Has the service's list of completed tasks read again; the answer comes as an event. */
 export const refreshDoneToday = () => invoke<void>("refresh_done_today");
-/** Takes a completion back in Todoist. Rejects with a message for the user, and then the task is as it was. */
+/** Takes a completion back in the service. Rejects with a message for the user, and then the task is as it was. */
 export const restoreTask = (key: string) => invoke<void>("restore_task", { key });
 
 // Reminders.
@@ -326,7 +383,7 @@ export const setAutostart = (enabled: boolean) => invoke<Autostart>("set_autosta
 /** Why the glass is a solid colour for now, when Windows is the reason. */
 export const glassNote = () => invoke<string | null>("glass_note");
 /**
- * Forgets the connected account on this PC and takes the widget back to its
+ * Forgets the active source's account on this PC and takes the widget back to its
  * connect screen. Resolves to a note if something did not go cleanly; rejects
  * with a message for the user, and then nothing has changed.
  */
@@ -355,6 +412,73 @@ export const removeSkin = (id: string) => invoke<void>("remove_skin", { id });
 /** Opens the skins folder in Explorer, making it first if needed. Rejects with a message. */
 export const openSkinsFolder = () => invoke<void>("open_skins_folder");
 export const dismissSkinNotice = () => invoke<void>("dismiss_skin_notice");
+
+// Notion: the database and how its properties map onto tasks. Mirrors src-tauri/src/notion.
+
+/** A data source shared with the integration. */
+export interface NotionDatabase {
+  dataSourceId: string;
+  databaseId: string;
+  name: string;
+}
+export interface NotionOption {
+  id: string;
+  name: string;
+  color: string;
+}
+export interface NotionProperty {
+  id: string;
+  name: string;
+  /** Notion's type: "title", "date", "checkbox", "status", "select", "multi_select", "relation" and others. */
+  type: string;
+  /** For select, multi_select and status; else empty. */
+  options: NotionOption[];
+  /** For status; else empty. */
+  groups: { id: string; name: string; optionIds: string[] }[];
+}
+export interface NotionSchema {
+  dataSourceId: string;
+  databaseId: string;
+  name: string;
+  properties: NotionProperty[];
+  /** A mapping complete as far as the schema allows. */
+  suggested: NotionMapping;
+  /** What is missing, as sentences, such as "This database has no date property, which Tickpane needs.". */
+  problems: string[];
+}
+/** A property by Notion's id, which a rename does not change, with its name as last seen. */
+export interface PropertyRef {
+  id: string;
+  name: string;
+}
+export type DoneMapping =
+  | { kind: "checkbox"; property: PropertyRef }
+  | { kind: "status"; property: PropertyRef; doneOptionIds: string[]; setDoneOptionId: string; setOpenOptionId: string };
+export interface NotionMapping {
+  dataSourceId: string;
+  databaseId: string;
+  databaseName: string;
+  title: PropertyRef;
+  date: PropertyRef;
+  done: DoneMapping;
+  /** Level as the apps number it: 1 is P1, urgent. */
+  priority: { property: PropertyRef; levels: { optionId: string; level: 1 | 2 | 3 | 4 }[] } | null;
+  project: { kind: "select" | "relation"; property: PropertyRef } | null;
+  tags: { property: PropertyRef } | null;
+}
+
+/** The data sources shared with the integration. Notion must be connected. Rejects with a message for the user. */
+export const notionDatabases = () => invoke<NotionDatabase[]>("notion_databases");
+/** The properties of a data source and a suggested mapping. Rejects with a message for the user. */
+export const notionSchema = (dataSourceId: string) => invoke<NotionSchema>("notion_schema", { dataSourceId });
+/** The saved mapping, or null when none is chosen yet. */
+export const getNotionMapping = () => invoke<NotionMapping | null>("get_notion_mapping");
+/**
+ * Checks the mapping against Notion and saves it. Rejects with a message for
+ * the user, and then nothing has changed, as when another database is chosen
+ * while tasks just ticked could not be sent to Notion yet.
+ */
+export const setNotionMapping = (mapping: NotionMapping) => invoke<void>("set_notion_mapping", { mapping });
 
 // The settings window.
 export const openSettings = () => invoke<void>("open_settings");

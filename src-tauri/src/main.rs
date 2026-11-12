@@ -12,12 +12,14 @@ mod effects;
 mod geometry;
 mod hotkey;
 mod links;
+mod notion;
 mod quick_add;
 mod registry;
 mod reminders;
 mod settings;
 mod settings_window;
 mod skins;
+mod source;
 mod store;
 mod sync;
 mod toasts;
@@ -30,6 +32,9 @@ use std::time::Duration;
 use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
 use crate::reminders::Reminders;
+use crate::source::model::{DueInput, Task};
+use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema};
+use crate::source::SourceKind;
 use crate::sync::SyncEngine;
 
 /// How long to wait for the page before showing the widget regardless.
@@ -38,7 +43,7 @@ const REVEAL_TIMEOUT: Duration = Duration::from_secs(3);
 /// Quit in the tray menu: tasks ticked a moment ago are sent first. The
 /// installer uses it before it replaces or removes the program.
 const QUIT_SWITCH: &str = "--quit";
-/// `tickpane.exe --remove-token` removes the saved Todoist token from
+/// `tickpane.exe --remove-token` removes every source's saved token from
 /// Credential Manager, with the code Disconnect uses, and exits. For the
 /// uninstaller, when the user asks for Tickpane's data to be removed too.
 const REMOVE_TOKEN_SWITCH: &str = "--remove-token";
@@ -63,24 +68,66 @@ fn get_data(app: AppHandle) -> sync::DataBundle {
     app.state::<SyncEngine>().bundle()
 }
 
+/// Makes `kind` the source of the tasks. Tasks ticked in the last few seconds
+/// go to the old source first, and a project or filter view goes back to Today.
+/// Choosing the source already in use changes nothing.
+#[tauri::command]
+async fn set_source(app: AppHandle, kind: SourceKind) -> Result<(), String> {
+    if !app.state::<SyncEngine>().set_source(&app, kind).await? {
+        return Ok(());
+    }
+    // The settings and the tray belong to the main thread.
+    let handle = app.clone();
+    app.run_on_main_thread(move || app::after_source_switch(&handle, kind)).map_err(|error| error.to_string())
+}
+
+/// Checks a source's token with the service and saves it in Credential
+/// Manager if it is accepted; the source need not be the one in use.
+#[tauri::command]
+async fn connect_source(app: AppHandle, kind: SourceKind, token: String) -> Result<(), String> {
+    connect(app, kind, token).await
+}
+
 /// Checks the token with Todoist and saves it in Credential Manager if it is accepted.
 #[tauri::command]
 async fn connect_todoist(app: AppHandle, token: String) -> Result<(), String> {
-    let engine = app.state::<SyncEngine>();
-    engine.connect(&app, token).await
+    connect(app, SourceKind::Todoist, token).await
 }
 
-/// Forgets the Todoist account: the token leaves Credential Manager, the tasks
-/// leave memory and the cache, and the widget goes back to its connect screen.
+async fn connect(app: AppHandle, kind: SourceKind, token: String) -> Result<(), String> {
+    app.state::<SyncEngine>().connect_source(&app, kind, token).await?;
+    // The pages show which sources are connected.
+    let handle = app.clone();
+    app.run_on_main_thread(move || app::broadcast(&handle)).map_err(|error| error.to_string())
+}
+
+/// Forgets a source's account: its token leaves Credential Manager and its
+/// tasks the cache; for the source in use they leave memory too, and the
+/// widget goes back to its connect screen. The other sources are not touched.
 /// The error is a message for the user, and then nothing has changed. `Ok` may
 /// carry a note about something that did not go cleanly.
 #[tauri::command]
+async fn disconnect_source(app: AppHandle, kind: SourceKind) -> Result<Option<String>, String> {
+    forget_account(app, kind).await
+}
+
+/// Forgets the account of the source in use, as `disconnect_source` does.
+#[tauri::command]
 async fn disconnect(app: AppHandle) -> Result<Option<String>, String> {
-    let note = app.state::<SyncEngine>().disconnect(&app).await?;
-    app.state::<Reminders>().forget();
+    let kind = app.state::<SyncEngine>().active_kind();
+    forget_account(app, kind).await
+}
+
+async fn forget_account(app: AppHandle, kind: SourceKind) -> Result<Option<String>, String> {
+    let (note, was_active) = app.state::<SyncEngine>().disconnect_source(&app, kind).await?;
     // The settings and the widget window belong to the main thread.
     let handle = app.clone();
-    app.run_on_main_thread(move || app::after_disconnect(&handle)).map_err(|error| error.to_string())?;
+    if was_active {
+        app.state::<Reminders>().forget();
+        app.run_on_main_thread(move || app::after_disconnect(&handle)).map_err(|error| error.to_string())?;
+    } else {
+        app.run_on_main_thread(move || app::broadcast(&handle)).map_err(|error| error.to_string())?;
+    }
     Ok(note)
 }
 
@@ -116,12 +163,48 @@ async fn update_tasks(app: AppHandle, edits: Vec<sync::TaskEdit>) -> Result<Vec<
     engine.update_many(&app, edits).await
 }
 
-/// Adds a task from one line of text, which Todoist's Quick Add reads for the
-/// date, project, priority and labels. Returns the task it made, when it says.
+/// Adds a task. Todoist's Quick Add reads the text for the date, project,
+/// priority and labels, and `due` and `project_id` are left aside; a source
+/// that does not read the text takes them as given. Returns the task it made,
+/// when it says.
 #[tauri::command]
-async fn add_task(app: AppHandle, text: String) -> Result<Option<todoist::Task>, String> {
+async fn add_task(app: AppHandle, text: String, due: Option<DueInput>, project_id: Option<String>) -> Result<Option<Task>, String> {
     let engine = app.state::<SyncEngine>();
-    engine.add(&app, text).await
+    engine.add(&app, text, due, project_id).await
+}
+
+/// A task's description, for a source that gives descriptions when a task is
+/// opened. The error is a message for the user.
+#[tauri::command]
+async fn task_description(app: AppHandle, id: String) -> Result<Option<String>, String> {
+    let engine = app.state::<SyncEngine>();
+    engine.description(&app, &id).await
+}
+
+/// The databases shared with the Notion integration. Notion must be connected.
+#[tauri::command]
+async fn notion_databases(app: AppHandle) -> Result<Vec<NotionDatabase>, String> {
+    app.state::<SyncEngine>().notion_databases().await
+}
+
+/// A Notion database's properties and a suggested mapping.
+#[tauri::command]
+async fn notion_schema(app: AppHandle, data_source_id: String) -> Result<NotionSchema, String> {
+    app.state::<SyncEngine>().notion_schema(&data_source_id).await
+}
+
+#[tauri::command]
+fn get_notion_mapping(app: AppHandle) -> Option<NotionMapping> {
+    app::notion_mapping(&app)
+}
+
+/// Puts a Notion mapping in use and keeps it in the settings. The error is a
+/// message for the user, and then nothing has changed.
+#[tauri::command]
+async fn set_notion_mapping(app: AppHandle, mapping: NotionMapping) -> Result<(), String> {
+    app.state::<SyncEngine>().set_notion_mapping(&app, mapping.clone()).await?;
+    let handle = app.clone();
+    app.run_on_main_thread(move || app::set_notion_mapping(&handle, mapping)).map_err(|error| error.to_string())
 }
 
 /// Esc in the quick-add popup, or the end of its "Added" line: hides it and
@@ -164,14 +247,19 @@ fn end_peek() {
     app::end_peek();
 }
 
-/// Opens a task in the Todoist desktop app if it is installed, otherwise in
+/// Opens a task in its source's desktop app if it is installed, otherwise in
 /// the browser. Only a task the widget holds: its id goes into an address.
 #[tauri::command]
 async fn open_task(app: AppHandle, id: String) -> Result<(), String> {
-    if !app.state::<SyncEngine>().has_task(&id) {
-        return Err("That task is no longer in Todoist.".to_string());
+    let engine = app.state::<SyncEngine>();
+    let source = engine.active_source();
+    if !engine.has_task(&id) {
+        return Err(format!("That task is no longer in {}.", source.kind().name()));
     }
-    links::open_preferring_app(todoist::APP_SCHEME, move |app_installed| todoist::task_link(&id, app_installed)).await
+    match source.app_scheme() {
+        Some(scheme) => links::open_preferring_app(scheme, move |app_installed| source.task_link(&id, app_installed)).await,
+        None => links::open(links::checked(&source.task_link(&id, false)?, None)?).await,
+    }
 }
 
 /// Opens a web address from a task's description in the default browser.
@@ -394,8 +482,16 @@ fn main() {
             set_locked,
             widget_ready,
             get_data,
+            set_source,
+            connect_source,
             connect_todoist,
+            disconnect_source,
             disconnect,
+            task_description,
+            notion_databases,
+            notion_schema,
+            get_notion_mapping,
+            set_notion_mapping,
             refresh,
             complete_task,
             undo_complete,
@@ -492,13 +588,17 @@ fn main() {
         });
 }
 
-/// For `--remove-token`. The exit code tells the uninstaller how it went: 0
-/// when no token is saved any more, 1 when Credential Manager refused.
+/// For `--remove-token`: every source's token of this build's mode. The exit
+/// code tells the uninstaller how it went: 0 when no token is saved any more,
+/// 1 when Credential Manager refused to remove one of them.
 fn remove_token() -> i32 {
-    match credentials::delete() {
+    let targets = credentials::removal_targets(source::mock_mode());
+    match credentials::remove_all(&credentials::CredentialManager, &targets) {
         Ok(()) => 0,
-        Err(error) => {
-            eprintln!("{error}");
+        Err(errors) => {
+            for error in errors {
+                eprintln!("{error}");
+            }
             1
         }
     }
@@ -512,7 +612,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
     // The task cache is machine-local data, so it goes under %LOCALAPPDATA%.
     let (mut config_dir, mut cache_dir) = (app.path().app_config_dir()?, app.path().app_local_data_dir()?);
-    if todoist::uses_mock_api() {
+    if source::mock_mode() {
         // A test run against a mock API keeps to a folder of its own, like its
         // token: it must not move the real widget or put mock tasks in its cache.
         config_dir.push("mock");
@@ -544,8 +644,14 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let locked = loaded.settings.locked;
     let (reminders_on, reminder_lead) = (loaded.settings.reminders, loaded.settings.reminder_lead);
 
-    let cache_path = cache_dir.join("cache.json");
-    app.manage(SyncEngine::new(cache_path, loaded.settings.view.filter_query())?);
+    // Each source's cache file is in the cache folder (`SourceKind::cache_file`).
+    let engine = SyncEngine::new(
+        cache_dir.clone(),
+        loaded.settings.source,
+        loaded.settings.view.filter_query(),
+        loaded.settings.notion.mapping.clone(),
+    )?;
+    app.manage(engine);
     app.manage(app::AppState::new(loaded, settings_path, skins_dir, skin));
     // Windows shows notifications under the app ID of the Start menu shortcut
     // that setup makes, which is the identifier (Tauri's template sets it).

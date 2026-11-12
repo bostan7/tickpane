@@ -1,0 +1,355 @@
+<script lang="ts">
+  // The "Source" section of the settings: which service the tasks come from,
+  // and one card per service with its token, its state and, for Notion, the
+  // database and the mapping. Every action takes effect at once, through the
+  // backend, and the state that comes back is what this shows.
+  import { connectSource, disconnectSource, setSource, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
+  import NotionSetup from "./NotionSetup.svelte";
+
+  let { ui, status }: { ui: UiState; status: SyncStatus | null } = $props();
+
+  const messageOf = (reason: unknown) => (typeof reason === "string" ? reason : "Something went wrong. Try again.");
+
+  let switching = $state(false);
+  let switchError = $state<string | null>(null);
+
+  /** The token being typed, per source. */
+  let tokens = $state<Record<string, string>>({});
+  let connecting = $state<SourceKind | null>(null);
+  let connectErrors = $state<Record<string, string | null>>({});
+  /** The source whose question before disconnecting is showing. */
+  let confirming = $state<SourceKind | null>(null);
+  let disconnecting = $state(false);
+  let notes = $state<Record<string, { tone: "error" | "note"; text: string } | null>>({});
+
+  /**
+   * The sources as the cards show them. For the active one, what must be done
+   * in Settings comes from the sync status, which a sync updates the moment it
+   * finds a problem (a mapped property deleted, the database no longer shared)
+   * or finds it gone; the copy in the UI state only changes with the next one.
+   */
+  const cards = $derived(ui.sources.map((source) => (source.active && status ? { ...source, setup: status.setup } : source)));
+
+  /** The active source's token was turned down: the saved token is no use, and a new one is asked for. */
+  const rejected = (source: SourceInfo) => source.active && source.connected && status?.auth === "invalid";
+
+  async function choose(kind: SourceKind) {
+    if (switching || ui.source.kind === kind) return;
+    switching = true;
+    switchError = null;
+    try {
+      await setSource(kind);
+    } catch (reason) {
+      switchError = messageOf(reason);
+    } finally {
+      switching = false;
+    }
+  }
+
+  async function connect(event: SubmitEvent, source: SourceInfo) {
+    event.preventDefault();
+    if (connecting) return;
+    connecting = source.kind;
+    connectErrors[source.kind] = null;
+    notes[source.kind] = null;
+    try {
+      await connectSource(source.kind, tokens[source.kind] ?? "");
+      tokens[source.kind] = "";
+    } catch (reason) {
+      connectErrors[source.kind] = messageOf(reason);
+    } finally {
+      connecting = null;
+    }
+  }
+
+  async function disconnect(source: SourceInfo) {
+    if (disconnecting) return;
+    disconnecting = true;
+    notes[source.kind] = null;
+    try {
+      const note = await disconnectSource(source.kind);
+      notes[source.kind] = note ? { tone: "note", text: note } : null;
+      confirming = null;
+    } catch (reason) {
+      notes[source.kind] = { tone: "error", text: messageOf(reason) };
+    } finally {
+      disconnecting = false;
+    }
+  }
+
+  /** What opens at the bottom of the screen, such as the question before disconnecting, must not open out of sight. */
+  function reveal(node: HTMLElement) {
+    node.scrollIntoView({ block: "nearest" });
+  }
+</script>
+
+<section aria-labelledby="source-heading">
+  <h2 id="source-heading">Source</h2>
+
+  <div class="row">
+    <span class="label" id="source-choice">Show tasks from</span>
+    <div class="segments" role="radiogroup" aria-labelledby="source-choice" aria-busy={switching}>
+      {#each ui.sources as source (source.kind)}
+        <button type="button" role="radio" aria-checked={source.active} disabled={switching} onclick={() => void choose(source.kind)}>
+          {source.name}
+        </button>
+      {/each}
+    </div>
+  </div>
+  {#if switching}<p class="note" role="status">Switching…</p>{/if}
+  {#if switchError}<p class="note error" role="alert">{switchError}</p>{/if}
+
+  {#each cards as source (source.kind)}
+    {@const other = ui.sources.find((each) => each.kind !== source.kind)}
+    <div class="card" class:active={source.active}>
+      <div class="head">
+        <p class="name">{source.name}</p>
+        {#if source.active}<span class="badge">In use</span>{/if}
+      </div>
+
+      {#if confirming === source.kind}
+        <div class="confirm" role="alertdialog" aria-labelledby="confirm-title-{source.kind}" aria-describedby="confirm-text-{source.kind}" use:reveal>
+          <p class="name" id="confirm-title-{source.kind}">Disconnect from {source.name}?</p>
+          <p class="note" id="confirm-text-{source.kind}">
+            Only {source.name}’s token and the copy of its tasks kept on this PC are removed. Nothing changes in {source.name}{other ? `, and ${other.name} stays as it is` : ""}.
+            {#if source.active}The widget goes back to its connect screen.{/if}
+          </p>
+          <div class="choices">
+            <button class="button danger" type="button" disabled={disconnecting} onclick={() => void disconnect(source)}>
+              {disconnecting ? "Disconnecting…" : "Disconnect"}
+            </button>
+            <button class="button" type="button" disabled={disconnecting} onclick={() => (confirming = null)}>Cancel</button>
+          </div>
+        </div>
+      {:else}
+        {#if source.connected}
+          <p class="note">
+            {#if rejected(source)}{source.name} no longer accepts the saved token. Paste a new one below.{:else}Connected. The token is kept in Windows Credential Manager as “{source.tokenEntry}”.{/if}
+          </p>
+        {:else}
+          <p class="note">Not connected.</p>
+        {/if}
+        <!-- Only once connected: before that, connecting is the thing to do. Notion's own block below says it, with Remap. -->
+        {#if source.setup && source.connected && !(source.kind === "notion" && !rejected(source))}<p class="note warn">{source.setup}</p>{/if}
+
+        {#if !source.connected || rejected(source)}
+          <form class="token" onsubmit={(event) => void connect(event, source)}>
+            <input
+              type="password"
+              bind:value={tokens[source.kind]}
+              placeholder={source.kind === "notion" ? "Integration token" : "API token"}
+              aria-label="{source.name} {source.kind === 'notion' ? 'integration' : 'API'} token"
+              autocomplete="off"
+              spellcheck="false"
+              disabled={connecting !== null}
+            />
+            <button class="button" type="submit" disabled={connecting !== null || (tokens[source.kind] ?? "").trim() === ""}>
+              {connecting === source.kind ? "Connecting…" : "Connect"}
+            </button>
+          </form>
+          <p class="note quiet">
+            {#if source.kind === "notion"}
+              In Notion, create an internal integration under Settings → Connections → Develop or manage integrations, copy its secret, and share your task database with it.
+            {:else}
+              You can copy the token in Todoist under Settings → Integrations → Developer.
+            {/if}
+          </p>
+          {#if connectErrors[source.kind]}<p class="note error" role="alert">{connectErrors[source.kind]}</p>{/if}
+        {/if}
+
+        {#if source.connected}
+          <button class="button {rejected(source) ? 'quiet' : ''}" type="button" onclick={() => ((confirming = source.kind), (notes[source.kind] = null))}>
+            {rejected(source) ? "Remove the saved token instead…" : "Disconnect…"}
+          </button>
+        {/if}
+
+        {#if source.kind === "notion" && source.connected && !rejected(source)}
+          <NotionSetup {source} />
+        {/if}
+      {/if}
+
+      {#if notes[source.kind]}
+        <p class="note {notes[source.kind]?.tone === 'error' ? 'error' : 'warn'}" role="alert">{notes[source.kind]?.text}</p>
+      {/if}
+    </div>
+  {/each}
+</section>
+
+<style>
+  p {
+    margin: 0;
+  }
+
+  .row {
+    display: grid;
+    grid-template-columns: 112px minmax(0, 1fr);
+    align-items: center;
+    gap: 12px;
+    min-height: 34px;
+  }
+
+  .label {
+    font-size: var(--text-size);
+  }
+
+  .segments {
+    display: flex;
+    overflow: hidden;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+  }
+
+  .segments button {
+    flex: 1;
+    padding: 5px 0;
+    border: 0;
+    background: transparent;
+    font-size: var(--text-size-small);
+    color: var(--text-2);
+    cursor: default;
+    transition: background-color 120ms ease;
+  }
+
+  .segments button + button {
+    border-left: 1px solid var(--hairline);
+  }
+
+  .segments button:hover:not(:disabled) {
+    background: var(--fill-hover);
+    color: var(--text);
+  }
+
+  .segments button[aria-checked="true"] {
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    font-weight: 600;
+    color: var(--accent);
+  }
+
+  .segments button:disabled {
+    opacity: 0.45;
+  }
+
+  .segments button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -2px;
+  }
+
+  .card {
+    margin-top: 10px;
+    padding: 10px 12px 12px;
+    border-radius: var(--radius-control);
+    background: var(--surface-sunken);
+    box-shadow: inset 0 0 0 1px var(--hairline);
+  }
+
+  .card.active {
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--accent) 45%, transparent);
+  }
+
+  .head {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+
+  .name {
+    font-weight: 600;
+  }
+
+  .badge {
+    padding: 1px 7px;
+    border-radius: 999px;
+    background: color-mix(in srgb, var(--accent) 18%, transparent);
+    font-size: var(--text-size-caption);
+    color: var(--accent);
+  }
+
+  .note {
+    margin-top: 3px;
+    font-size: var(--text-size-small);
+    color: var(--text-2);
+    overflow-wrap: anywhere;
+  }
+
+  .note.quiet {
+    color: var(--text-3);
+  }
+
+  .note.warn {
+    color: var(--warn);
+  }
+
+  .note.error {
+    color: var(--overdue);
+  }
+
+  .token {
+    display: flex;
+    gap: 6px;
+    margin-top: 8px;
+  }
+
+  .token input {
+    flex: 1;
+    min-width: 0;
+  }
+
+  .button {
+    flex: none;
+    margin-top: 8px;
+    padding: 5px 11px;
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+    background: var(--fill-hover);
+    cursor: default;
+    transition: background-color 120ms ease;
+  }
+
+  .token .button {
+    margin-top: 0;
+  }
+
+  .button:hover:not(:disabled) {
+    background: var(--fill-active);
+  }
+
+  .button:disabled {
+    opacity: 0.45;
+  }
+
+  .button.danger {
+    border-color: color-mix(in srgb, var(--overdue) 55%, transparent);
+    font-weight: 600;
+    color: var(--overdue);
+  }
+
+  .button.quiet {
+    border-color: transparent;
+    background: transparent;
+    font-size: var(--text-size-small);
+    color: var(--text-2);
+  }
+
+  .button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
+  }
+
+  .confirm {
+    scroll-margin: 14px;
+    margin-top: 6px;
+    padding: 10px 12px 12px;
+    border-radius: var(--radius-control);
+    background: var(--surface-sunken);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--overdue) 35%, transparent);
+  }
+
+  .choices {
+    display: flex;
+    gap: 8px;
+  }
+
+  .choices .button {
+    margin-top: 10px;
+  }
+</style>

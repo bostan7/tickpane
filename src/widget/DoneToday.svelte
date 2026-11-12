@@ -10,13 +10,15 @@
   interface Props {
     rows: DoneRow[];
     projects: Project[];
-    /** Where the list comes from, when it is not simply Todoist's. */
+    /** Where the list comes from, when it is not simply the service's own. */
     note: string | null;
+    /** What the service is called. */
+    sourceName: string;
     onrestore: (row: DoneRow) => void;
     onclose: () => void;
   }
 
-  let { rows, projects, note, onrestore, onclose }: Props = $props();
+  let { rows, projects, note, sourceName, onrestore, onclose }: Props = $props();
 
   /** Restores asked for, so that a second click does not ask again while the first is on its way. */
   let asked = $state<string[]>([]);
@@ -73,9 +75,9 @@
             </span>
           </span>
           {#if row.noRestore}
-            <span class="elsewhere" title={row.noRestore}>In Todoist</span>
+            <span class="elsewhere" title={row.noRestore}>In {sourceName}</span>
           {:else}
-            <button class="restore" type="button" disabled={asked.includes(row.key)} title="Bring it back as not done, in Todoist too" onclick={() => restore(row)}>Restore</button>
+            <button class="restore" type="button" disabled={asked.includes(row.key)} title="Bring it back as not done, in {sourceName} too" onclick={() => restore(row)}>Restore</button>
           {/if}
         </li>
       {/each}

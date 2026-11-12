@@ -1,25 +1,35 @@
-//! Keeps the snapshot in step with Todoist: one incremental sync on a timer,
-//! one more whenever the user asks, and back-off while Todoist is unreachable.
-//! What the user changes from the widget is in `actions`.
+//! Keeps the snapshot in step with the active source: one incremental read on
+//! a timer, one more whenever the user asks, and back-off while the source is
+//! unreachable. What the user changes from the widget is in `actions`, what
+//! was completed today in `done`.
+//!
+//! One source is active at a time. Each keeps its own secret and cache file;
+//! switching sends the active source's ticked tasks, saves its cache and then
+//! puts the other's token and cache in place, so the other shows at once.
 
 mod actions;
 mod done;
+#[cfg(test)]
+mod tests;
 
+use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
-use tauri::{AppHandle, Emitter, Manager};
+use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::Notify;
 
 pub use self::actions::{TaskEdit, Unchanged};
 use self::actions::{ClosingTask, Closings};
 pub use self::done::DoneToday;
 use self::done::{Done, DONE_EVENT};
-use crate::credentials;
+use crate::credentials::{CredentialManager, SecretStore};
+use crate::source::model::{self, ApiError, SyncDelta, Task, FULL_SYNC_TOKEN};
+use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema, NOT_AVAILABLE};
+use crate::source::{self, Source, SourceInfo, SourceKind, Sources};
 use crate::store::{self, DataView, Snapshot};
-use crate::todoist::{self, ApiError, Client, SyncDelta, Task, FULL_SYNC_TOKEN};
 
 const STATUS_EVENT: &str = "sync-status";
 const DATA_EVENT: &str = "tasks-data";
@@ -37,8 +47,38 @@ const CACHE_SAVE_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const RETRY_DELAYS: [u64; 4] = [15, 30, 60, 120];
 /// With no usable token there is nothing to do until `connect` wakes the loop.
 const WAIT_FOR_TOKEN: Duration = Duration::from_secs(60 * 60);
-/// How long disconnecting waits for a request that is being answered just then.
-const DISCONNECT_WAIT: Duration = Duration::from_secs(2);
+/// With something to change in Settings first, the source is asked again
+/// this often, for a change made in the service itself (the database shared
+/// again, a property put back); a new mapping, a switch, a connect or a
+/// refresh wakes the loop sooner.
+const WAIT_FOR_SETUP: Duration = Duration::from_secs(5 * 60);
+
+/// How long the engine waits for one thing or another. Tests make them short.
+#[derive(Clone, Copy, Debug)]
+struct Timings {
+    /// How long a ticked task waits before the source is told, so that Undo only has to cancel.
+    undo_window: Duration,
+    /// A close that could not be sent is tried once more after this long.
+    retry_delay: Duration,
+    /// How long quitting (or switching) may wait for the last ticked tasks to reach the source.
+    exit_timeout: Duration,
+    /// How long disconnecting or switching waits for a request that is being answered just then.
+    settle_wait: Duration,
+    /// The source is not asked for its list of completed tasks more often than this.
+    done_gap: Duration,
+}
+
+impl Default for Timings {
+    fn default() -> Self {
+        Timings {
+            undo_window: Duration::from_secs(5),
+            retry_delay: Duration::from_secs(2),
+            exit_timeout: Duration::from_secs(4),
+            settle_wait: Duration::from_secs(2),
+            done_gap: Duration::from_secs(15),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "lowercase")]
@@ -46,7 +86,7 @@ pub enum Auth {
     /// No token saved yet.
     Missing,
     Ok,
-    /// Todoist rejected the saved token.
+    /// The source rejected the saved token.
     Invalid,
 }
 
@@ -55,9 +95,9 @@ pub enum Auth {
 pub enum Phase {
     Idle,
     Syncing,
-    /// The last sync could not reach Todoist.
+    /// The last sync could not reach the source.
     Offline,
-    /// Todoist answered, but with a failure.
+    /// The source answered, but with a failure, or something must be changed in Settings first.
     Error,
 }
 
@@ -71,6 +111,8 @@ pub struct SyncStatus {
     pub synced_at: Option<u64>,
     /// False until the first successful sync, when there are no tasks to show at all.
     pub has_snapshot: bool,
+    /// What must be done in Settings before the source can be read, as a sentence.
+    pub setup: Option<String>,
 }
 
 /// What the filter endpoint said about one query.
@@ -87,7 +129,7 @@ pub struct FilterResult {
 pub struct TaskData {
     #[serde(flatten)]
     pub snapshot: DataView,
-    /// Tasks the user ticked off that Todoist has not confirmed as done yet.
+    /// Tasks the user ticked off that the source has not confirmed as done yet.
     /// They are still in the snapshot; the page leaves them out.
     pub closing: Vec<ClosingTask>,
 }
@@ -106,20 +148,38 @@ pub struct DataBundle {
 pub enum Occurrence {
     /// Still open, and still due at that moment.
     Open,
-    /// Ticked in the widget a moment ago; Todoist may not know yet, and Undo can bring it back.
+    /// Ticked in the widget a moment ago; the source may not know yet, and Undo can bring it back.
     Closing,
     /// Completed, deleted or moved to another time, or not known at all.
     Gone,
 }
 
+/// Whom a request is made for: a source, the secret it is made with, and
+/// which time the tasks on show were put in place. An answer for anyone else,
+/// because the user switched sources, connected another account or chose
+/// another database meanwhile, is dropped when it arrives.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Session {
+    kind: SourceKind,
+    token: String,
+    generation: u64,
+}
+
 pub struct SyncEngine {
     inner: Mutex<Inner>,
     wake: Notify,
-    client: Client,
-    cache_path: PathBuf,
-    /// Held for the length of each request to the sync endpoint, so that sync
-    /// tokens are used in the order Todoist hands them out.
+    sources: Sources,
+    secrets: Arc<dyn SecretStore>,
+    /// A test run against stand-ins: their credential entries are used.
+    mock: bool,
+    /// Each source's cache file is in here (`SourceKind::cache_file`).
+    cache_dir: PathBuf,
+    timings: Timings,
+    /// Held for the length of each request that reads from the source in
+    /// order, so that cursors are used in the order the source hands them out.
     sync_gate: tokio::sync::Mutex<()>,
+    /// One switch, connect or disconnect at a time.
+    accounts: tokio::sync::Mutex<()>,
 }
 
 /// What a step taken together with a sync response changed.
@@ -129,15 +189,21 @@ struct Touched {
     data: bool,
     /// The filter result on hand.
     filter: bool,
-    /// The snapshot is known to be behind Todoist; sync again soon.
+    /// The snapshot is known to be behind the source; sync again soon.
     stale: bool,
 }
 
 struct Inner {
+    /// Where the tasks on show come from.
+    source: SourceKind,
     token: Option<String>,
+    /// Goes up each time other tasks are put in place: another source, account or database.
+    generation: u64,
     auth: Auth,
     phase: Phase,
     error: Option<String>,
+    /// What the source said must be changed in Settings before it can be read.
+    setup: Option<String>,
     snapshot: Snapshot,
     /// Query of the filter view, while that view is showing.
     filter_query: Option<String>,
@@ -148,17 +214,23 @@ struct Inner {
     failures: u32,
     cache_saved_ms: u64,
     closing: Closings,
-    /// What was completed today, from Todoist's list and from here.
+    /// What was completed today, from the source's list and from here.
     done: Done,
+    /// The sources with a secret saved, kept here so that the pages' state
+    /// never has to ask Credential Manager.
+    connected: HashSet<SourceKind>,
 }
 
 impl Inner {
     fn new(token: Option<String>, snapshot: Snapshot, filter_query: Option<String>) -> Inner {
         Inner {
+            source: SourceKind::Todoist,
+            generation: 0,
             auth: if token.is_some() { Auth::Ok } else { Auth::Missing },
             token,
             phase: Phase::Idle,
             error: None,
+            setup: None,
             snapshot,
             filter_query,
             filter: None,
@@ -168,25 +240,94 @@ impl Inner {
             cache_saved_ms: now_ms(),
             closing: Closings::default(),
             done: Done::default(),
+            connected: HashSet::new(),
         }
+    }
+
+    fn session(&self) -> Option<Session> {
+        self.token.clone().map(|token| Session { kind: self.source, token, generation: self.generation })
+    }
+
+    /// Whether the tasks on show are still the ones `session` asked for.
+    fn holds(&self, session: &Session) -> bool {
+        self.source == session.kind && self.generation == session.generation && self.token.as_deref() == Some(session.token.as_str())
+    }
+
+    /// Puts another source's tasks in place of the ones on show. Ticked
+    /// tasks, the done list and the filter belong to the one that leaves.
+    fn install(&mut self, kind: SourceKind, token: Option<String>, snapshot: Snapshot) {
+        self.source = kind;
+        self.generation += 1;
+        self.auth = if token.is_some() { Auth::Ok } else { Auth::Missing };
+        self.token = token;
+        self.phase = Phase::Idle;
+        self.error = None;
+        self.setup = None;
+        self.snapshot = snapshot;
+        self.filter_query = None;
+        self.filter = None;
+        self.filter_fetched = None;
+        self.filter_forced = false;
+        self.failures = 0;
+        self.cache_saved_ms = now_ms();
+        self.closing.clear();
+        self.done = Done::for_source(kind);
     }
 }
 
 impl SyncEngine {
-    pub fn new(cache_path: PathBuf, filter_query: Option<String>) -> Result<SyncEngine, String> {
-        let token = credentials::load().unwrap_or_else(|error| {
+    pub fn new(
+        cache_dir: PathBuf,
+        active: SourceKind,
+        filter_query: Option<String>,
+        notion_mapping: Option<NotionMapping>,
+    ) -> Result<SyncEngine, String> {
+        let sources = Sources::new(notion_mapping)?;
+        Ok(SyncEngine::with_parts(sources, Arc::new(CredentialManager), source::mock_mode(), cache_dir, active, filter_query, Timings::default()))
+    }
+
+    fn with_parts(
+        sources: Sources,
+        secrets: Arc<dyn SecretStore>,
+        mock: bool,
+        cache_dir: PathBuf,
+        active: SourceKind,
+        filter_query: Option<String>,
+        timings: Timings,
+    ) -> SyncEngine {
+        let token = secrets.load(active.credential_target(mock)).unwrap_or_else(|error| {
             eprintln!("credentials: {error}");
             None
         });
+        // Of the other sources only whether they have a secret; it stays where it is.
+        let connected = SourceKind::ALL
+            .into_iter()
+            .filter(|kind| match *kind == active {
+                true => token.is_some(),
+                false => secrets.load(kind.credential_target(mock)).unwrap_or_else(|error| {
+                    eprintln!("credentials: {error}");
+                    None
+                })
+                .is_some(),
+            })
+            .collect();
         // A cache without a token belongs to no account we can sync as; do not show it.
-        let snapshot = if token.is_some() { store::load(&cache_path) } else { Snapshot::default() };
-        Ok(SyncEngine {
-            inner: Mutex::new(Inner::new(token, snapshot, filter_query)),
+        let snapshot = if token.is_some() { store::load(&cache_dir.join(active.cache_file())) } else { Snapshot::default() };
+        let mut inner = Inner::new(token, snapshot, filter_query);
+        inner.source = active;
+        inner.done = Done::for_source(active);
+        inner.connected = connected;
+        SyncEngine {
+            inner: Mutex::new(inner),
             wake: Notify::new(),
-            client: Client::new()?,
-            cache_path,
+            sources,
+            secrets,
+            mock,
+            cache_dir,
+            timings,
             sync_gate: tokio::sync::Mutex::new(()),
-        })
+            accounts: tokio::sync::Mutex::new(()),
+        }
     }
 
     pub fn bundle(&self) -> DataBundle {
@@ -194,11 +335,50 @@ impl SyncEngine {
         DataBundle { status: status_of(&inner), data: task_data(&inner), filter: inner.filter.clone() }
     }
 
-    /// What has become of a task's occurrence at `due` (as `todoist::moment_of`
+    /// The source the tasks come from now.
+    pub fn active_kind(&self) -> SourceKind {
+        self.lock().source
+    }
+
+    pub fn active_source(&self) -> Arc<dyn Source> {
+        self.sources.get(self.active_kind())
+    }
+
+    /// The name of the active source's entry in Credential Manager.
+    pub fn token_entry(&self) -> &'static str {
+        self.active_kind().credential_target(self.mock)
+    }
+
+    /// Every source as the pages see it, Todoist first. Cheap: nothing is asked of Credential Manager.
+    pub fn source_infos(&self) -> Vec<SourceInfo> {
+        let (active, connected, setup) = {
+            let inner = self.lock();
+            (inner.source, inner.connected.clone(), inner.setup.clone())
+        };
+        SourceKind::ALL
+            .into_iter()
+            .map(|kind| {
+                let source = self.sources.get(kind);
+                debug_assert_eq!(source.kind(), kind);
+                let own = if kind == active { setup.clone() } else { None };
+                SourceInfo {
+                    kind,
+                    name: kind.name(),
+                    capabilities: source.capabilities(),
+                    token_entry: kind.credential_target(self.mock),
+                    connected: connected.contains(&kind),
+                    active: kind == active,
+                    setup: own.or_else(|| source.setup_needed()),
+                }
+            })
+            .collect()
+    }
+
+    /// What has become of a task's occurrence at `due` (as `model::moment_of`
     /// reads it), by the tasks as they are known now.
     pub fn occurrence(&self, id: &str, due: &str) -> Occurrence {
         let inner = self.lock();
-        let same = inner.snapshot.tasks.get(id).and_then(|task| task.due.as_ref()).is_some_and(|known| todoist::moment_of(known) == due);
+        let same = inner.snapshot.tasks.get(id).and_then(|task| task.due.as_ref()).is_some_and(|known| model::moment_of(known) == due);
         match (same, inner.closing.contains(id)) {
             (false, _) => Occurrence::Gone,
             (true, true) => Occurrence::Closing,
@@ -213,7 +393,7 @@ impl SyncEngine {
     }
 
     /// Tells the engine which filter the page is showing, or `None` for the other views.
-    pub fn set_filter_query(&self, app: &AppHandle, query: Option<String>) {
+    pub fn set_filter_query<R: Runtime>(&self, app: &AppHandle<R>, query: Option<String>) {
         {
             let mut inner = self.lock();
             if inner.filter_query == query {
@@ -233,38 +413,57 @@ impl SyncEngine {
         }
     }
 
-    /// Checks a token by syncing with it and, if Todoist accepts it, saves it and starts over.
-    pub async fn connect(&self, app: &AppHandle, token: String) -> Result<(), String> {
+    /// Checks a source's secret and, if the source accepts it, saves it. For
+    /// the active source the widget starts over with it; another source's
+    /// tasks, when the check brought them, wait in its cache for when it is
+    /// put in use.
+    pub async fn connect_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind, token: String) -> Result<(), String> {
         let token = token.trim().to_string();
         if token.is_empty() {
-            return Err("Paste your API token first.".to_string());
+            return Err(format!("Paste your {} first.", kind.token_word()));
         }
-        let delta = self.client.sync(&token, FULL_SYNC_TOKEN).await.map_err(|error| match error {
-            ApiError::Unauthorized => "Todoist did not accept that token. Check that you copied all of it.".to_string(),
-            ApiError::Network(_) => "Could not reach Todoist. Check your connection and try again.".to_string(),
-            other => sentence(&other.to_string()),
+        let _accounts = self.accounts.lock().await;
+        let checked = self.sources.get(kind).check(&token).await.map_err(|error| match error {
+            ApiError::Unauthorized => kind.rejected_on_connect(),
+            ApiError::Network(_) => format!("Could not reach {}. Check your connection and try again.", kind.name()),
+            other => sentence(&other.describe(kind)),
         })?;
-        credentials::save(&token)?;
+        self.secrets.save(kind.credential_target(self.mock), kind.credential_user(), &token)?;
 
         let now = now_ms();
+        let mut fresh = Snapshot::default();
+        if let Some(delta) = checked {
+            fresh.apply(delta, now);
+        }
+        let active = {
+            let mut inner = self.lock();
+            inner.connected.insert(kind);
+            inner.source == kind
+        };
+        if !active {
+            self.keep_cache(kind, &fresh);
+            return Ok(());
+        }
+
         let (snapshot, data) = {
             let mut inner = self.lock();
             inner.token = Some(token);
-            inner.snapshot = Snapshot::default();
-            inner.snapshot.apply(delta, now);
+            inner.generation += 1;
+            inner.snapshot = fresh;
             inner.auth = Auth::Ok;
             inner.phase = Phase::Idle;
             inner.error = None;
+            inner.setup = None;
             inner.failures = 0;
             inner.filter = None;
             inner.filter_fetched = None;
             inner.cache_saved_ms = now;
             // Tasks ticked off under the previous account are not this account's to complete.
             inner.closing.clear();
-            inner.done = Done::default();
+            inner.done = Done::for_source(kind);
             (inner.snapshot.clone(), task_data(&inner))
         };
-        self.save_cache(&snapshot);
+        self.keep_cache(kind, &snapshot);
         emit(app, DATA_EVENT, data);
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         emit(app, DONE_EVENT, self.done_today());
@@ -275,85 +474,224 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Forgets the account. The token leaves Credential Manager, the tasks
-    /// leave memory and the cache file, and the page is told, which takes it
-    /// back to its connect screen. Tasks ticked in the last few seconds are
-    /// sent to Todoist first, while there is still a token to send them with.
+    /// Makes another source the one the tasks come from. The tasks ticked in
+    /// the last few seconds go to the source they were ticked in first, and
+    /// its cache is saved; then the other source's token and cache are put in
+    /// place, so its tasks show at once, and the loop reads what changed.
+    /// Returns whether it switched: the source already in use is left as it is.
+    /// The error is a message for the user, and then nothing has changed, as
+    /// when ticked tasks could not be sent to the source in use.
+    pub async fn set_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind) -> Result<bool, String> {
+        let _accounts = self.accounts.lock().await;
+        let leaving = self.active_kind();
+        if leaving == kind {
+            return Ok(false);
+        }
+        let token = self.secrets.load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
+        let snapshot = if token.is_some() { store::load(&self.cache_path(kind)) } else { Snapshot::default() };
+
+        // They would be lost with the switch: rather not switch yet.
+        let unsent = self.send_waiting_closes().await;
+        if unsent > 0 {
+            return Err(not_sent_yet(unsent, leaving));
+        }
+        // A request of the source that leaves may be answered just then; let it be folded in first.
+        let gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await.ok();
+        let (left, mut kept, data) = {
+            let mut inner = self.lock();
+            let left = inner.source;
+            let kept = std::mem::take(&mut inner.snapshot);
+            let kept = (inner.token.is_some() && kept.is_loaded()).then_some(kept);
+            if token.is_some() {
+                inner.connected.insert(kind);
+            } else {
+                inner.connected.remove(&kind);
+            }
+            inner.install(kind, token, snapshot);
+            (left, kept, task_data(&inner))
+        };
+        if let Some(kept) = &mut kept {
+            // An answer that arrives from now on is dropped, and a change that
+            // was on show but not confirmed may be in this copy. The first
+            // read after coming back is a full one, which puts both right;
+            // the copy still shows at once.
+            kept.sync_token.clear();
+            self.save_cache(left, kept);
+        }
+        drop(gate);
+
+        emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+        emit(app, DATA_EVENT, data);
+        emit(app, DONE_EVENT, self.done_today());
+        self.emit_status(app);
+        self.want_done(app);
+        self.wake.notify_one();
+        Ok(true)
+    }
+
+    /// Forgets a source's account. The token leaves Credential Manager and its
+    /// tasks the cache file. For the active source the tasks leave memory too
+    /// and the page is told, which takes it back to its connect screen; tasks
+    /// ticked in the last few seconds are sent first, while there is still a
+    /// token to send them with; those that cannot be sent are named in the
+    /// note, since the token goes all the same. The other sources are not touched.
     ///
     /// The error is a message for the user, and then nothing has changed.
-    /// `Ok` may carry a note about something that did not go cleanly.
-    pub async fn disconnect(&self, app: &AppHandle) -> Result<Option<String>, String> {
-        self.send_waiting_closes().await;
-        credentials::delete().map_err(|error| sentence(&error))?;
+    /// `Ok` may carry a note about something that did not go cleanly, and
+    /// says whether it was the active source.
+    pub async fn disconnect_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind) -> Result<(Option<String>, bool), String> {
+        let _accounts = self.accounts.lock().await;
+        if self.active_kind() != kind {
+            self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
+            self.lock().connected.remove(&kind);
+            return Ok((self.forget_cache(kind), false));
+        }
+
+        let unsent = self.send_waiting_closes().await;
+        self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
 
         let data = {
             let mut inner = self.lock();
             // From here on an answer still on its way is for an account that
             // is no longer connected, and is dropped when it arrives.
             inner.token = None;
+            inner.generation += 1;
             inner.auth = Auth::Missing;
             inner.phase = Phase::Idle;
             inner.error = None;
+            inner.setup = None;
             inner.snapshot = Snapshot::default();
             inner.filter = None;
             inner.filter_fetched = None;
             inner.filter_forced = false;
             inner.failures = 0;
             inner.closing.clear();
-            inner.done = Done::default();
+            inner.done = Done::for_source(kind);
+            inner.connected.remove(&kind);
             task_data(&inner)
         };
         // An answer that was already being folded in may still be writing the
         // cache; let it finish, so that the file is not written after it is deleted.
-        let _ = tokio::time::timeout(DISCONNECT_WAIT, self.sync_gate.lock()).await;
-        let note = store::forget(&self.cache_path).err().map(|error| {
-            eprintln!("cache: could not delete {}: {error}", self.cache_path.display());
-            format!(
-                "Disconnected, but the copy of your tasks kept on this PC could not be deleted ({error}): {}",
-                self.cache_path.display()
-            )
-        });
+        let _ = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await;
+        let unsent = (unsent > 0).then(|| not_sent_before_disconnect(unsent, kind));
+        let note = match (unsent, self.forget_cache(kind)) {
+            (Some(unsent), Some(cache)) => Some(format!("{unsent} {cache}")),
+            (unsent, cache) => unsent.or(cache),
+        };
 
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         emit(app, DATA_EVENT, data);
         emit(app, DONE_EVENT, self.done_today());
         self.emit_status(app);
-        Ok(note)
+        Ok((note, true))
+    }
+
+    /// The databases shared with the Notion integration, for the settings page.
+    pub async fn notion_databases(&self) -> Result<Vec<NotionDatabase>, String> {
+        let notion = self.sources.notion().ok_or(NOT_AVAILABLE)?;
+        let secret = self.secret_of(SourceKind::Notion)?;
+        notion.databases(&secret).await.map_err(|error| sentence(&error.describe(SourceKind::Notion)))
+    }
+
+    /// A Notion data source's properties and a suggested mapping.
+    pub async fn notion_schema(&self, data_source_id: &str) -> Result<NotionSchema, String> {
+        let notion = self.sources.notion().ok_or(NOT_AVAILABLE)?;
+        let secret = self.secret_of(SourceKind::Notion)?;
+        notion.schema(&secret, data_source_id).await.map_err(|error| sentence(&error.describe(SourceKind::Notion)))
+    }
+
+    /// Puts a Notion mapping in use, once the database as it is now has been
+    /// found to fit it. Another database's tasks are not this one's, so its
+    /// copy goes, once the tasks ticked in it have been sent: when they cannot
+    /// be, nothing changes and the error says so. With Notion active, a read
+    /// follows at once.
+    pub async fn set_notion_mapping<R: Runtime>(&self, app: &AppHandle<R>, mapping: NotionMapping) -> Result<(), String> {
+        let notion = self.sources.notion().ok_or(NOT_AVAILABLE)?;
+        let secret = self.secret_of(SourceKind::Notion)?;
+        notion.check_mapping(&secret, &mapping).await.map_err(|error| sentence(&error.describe(SourceKind::Notion)))?;
+        let _accounts = self.accounts.lock().await;
+        let moved = notion.mapping().is_some_and(|old| old.data_source_id != mapping.data_source_id);
+        let active = self.active_kind() == SourceKind::Notion;
+        if moved && active {
+            let unsent = self.send_waiting_closes().await;
+            if unsent > 0 {
+                return Err(not_sent_yet(unsent, SourceKind::Notion));
+            }
+        }
+        notion.set_mapping(Some(mapping));
+        if moved {
+            if active {
+                let _gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await;
+                let data = {
+                    let mut inner = self.lock();
+                    let token = inner.token.take();
+                    inner.install(SourceKind::Notion, token, Snapshot::default());
+                    task_data(&inner)
+                };
+                emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+                emit(app, DATA_EVENT, data);
+                emit(app, DONE_EVENT, self.done_today());
+            }
+            if let Some(note) = self.forget_cache(SourceKind::Notion) {
+                eprintln!("{note}");
+            }
+        }
+        if active {
+            self.lock().setup = None;
+            self.emit_status(app);
+            self.want_done(app);
+            self.refresh();
+        }
+        Ok(())
+    }
+
+    /// A source's secret: the one in use for the active source, else the saved one.
+    fn secret_of(&self, kind: SourceKind) -> Result<String, String> {
+        let in_use = {
+            let inner = self.lock();
+            (inner.source == kind).then(|| inner.token.clone())
+        };
+        let secret = match in_use {
+            Some(token) => token,
+            None => self.secrets.load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?,
+        };
+        secret.ok_or_else(|| format!("Connect {} first.", kind.name()))
     }
 
     /// Writes the cache one last time before the app exits.
     pub fn flush(&self) {
-        let snapshot = {
+        let (kind, snapshot) = {
             let inner = self.lock();
             if !inner.snapshot.is_loaded() {
                 return;
             }
-            inner.snapshot.clone()
+            (inner.source, inner.snapshot.clone())
         };
-        self.save_cache(&snapshot);
+        self.save_cache(kind, &snapshot);
     }
 
     /// One sync attempt. Returns how long to wait before the next automatic one.
-    async fn cycle(&self, app: &AppHandle) -> Duration {
+    async fn cycle<R: Runtime>(&self, app: &AppHandle<R>) -> Duration {
         let gate = self.sync_gate.lock().await;
-        let (token, sync_token) = {
+        let (session, cursor) = {
             let mut inner = self.lock();
-            let Some(token) = inner.token.clone().filter(|_| inner.auth != Auth::Invalid) else {
+            let Some(session) = inner.session().filter(|_| inner.auth != Auth::Invalid) else {
                 return WAIT_FOR_TOKEN;
             };
             inner.phase = Phase::Syncing;
-            (token, inner.snapshot.next_sync_token().to_string())
+            (session, inner.snapshot.next_sync_token().to_string())
         };
         self.emit_status(app);
 
-        let run_filter = match self.client.sync(&token, &sync_token).await {
-            Ok(delta) => self.absorb(app, &token, delta, |_| Touched::default()),
-            Err(error) => return self.finish_err(app, &token, &sync_token, error),
+        let source = self.sources.get(session.kind);
+        let run_filter = match source.sync(&session.token, &cursor).await {
+            Ok(delta) => self.absorb(app, &session, delta, |_| Touched::default()),
+            Err(error) => return self.finish_err(app, &session, &cursor, error),
         };
         // The filter has its own endpoint and needs no place in the queue.
         drop(gate);
         match run_filter {
-            // Another account was connected while this request was in flight.
+            // Another account or source was put in use while this request was in flight.
             None => MIN_GAP,
             Some(run_filter) => {
                 if run_filter {
@@ -370,17 +708,17 @@ impl SyncEngine {
     /// changes that have to show together with it. Returns whether the filter
     /// should be run again, or `None` if the response is for an account that is
     /// no longer the connected one.
-    fn absorb(
+    fn absorb<R: Runtime>(
         &self,
-        app: &AppHandle,
-        token: &str,
+        app: &AppHandle<R>,
+        session: &Session,
         delta: SyncDelta,
         also: impl FnOnce(&mut Inner) -> Touched,
     ) -> Option<bool> {
         let now = now_ms();
         let (data, filter, to_save, run_filter, read_done) = {
             let mut inner = self.lock();
-            if inner.token.as_deref() != Some(token) {
+            if !inner.holds(session) {
                 return None;
             }
             // Something was completed, here or elsewhere: a task that leaves as
@@ -401,6 +739,7 @@ impl SyncEngine {
             inner.auth = Auth::Ok;
             inner.phase = Phase::Idle;
             inner.error = None;
+            inner.setup = None;
             inner.failures = 0;
 
             let save_due = changed || now.saturating_sub(inner.cache_saved_ms) >= CACHE_SAVE_INTERVAL_MS;
@@ -416,7 +755,7 @@ impl SyncEngine {
         };
 
         if let Some(snapshot) = to_save {
-            self.save_cache(&snapshot);
+            self.save_cache(session.kind, &snapshot);
         }
         // The filter result goes first: a task taken out of both lists must not
         // show for a moment from the filter's copy of it.
@@ -432,29 +771,44 @@ impl SyncEngine {
         Some(run_filter)
     }
 
-    /// Todoist turned the token down outside the regular sync: the page shows
-    /// the reconnect screen, and the loop stops until a new token arrives.
-    fn token_rejected(&self, app: &AppHandle, token: &str) {
+    /// The source turned the token down outside the regular sync: the page
+    /// shows the reconnect screen, and the loop stops until a new token arrives.
+    fn token_rejected<R: Runtime>(&self, app: &AppHandle<R>, session: &Session) {
         {
             let mut inner = self.lock();
-            if inner.token.as_deref() != Some(token) {
+            if !inner.holds(session) {
                 return;
             }
             inner.auth = Auth::Invalid;
             inner.phase = Phase::Error;
-            inner.error = Some(sentence(&ApiError::Unauthorized.to_string()));
+            inner.error = Some(sentence(&ApiError::Unauthorized.describe(session.kind)));
         }
         self.emit_status(app);
     }
 
-    fn finish_err(&self, app: &AppHandle, token: &str, sync_token: &str, error: ApiError) -> Duration {
+    /// The source said that something must be changed in Settings first.
+    fn setup_needed<R: Runtime>(&self, app: &AppHandle<R>, session: &Session, message: &str) {
+        {
+            let mut inner = self.lock();
+            if !inner.holds(session) {
+                return;
+            }
+            inner.setup = Some(message.to_string());
+            inner.phase = Phase::Error;
+            inner.error = Some(sentence(message));
+        }
+        self.emit_status(app);
+    }
+
+    fn finish_err<R: Runtime>(&self, app: &AppHandle<R>, session: &Session, cursor: &str, error: ApiError) -> Duration {
+        let name = session.kind.name();
         let (delay, filter_notice) = {
             let mut inner = self.lock();
-            if inner.token.as_deref() != Some(token) {
+            if !inner.holds(session) {
                 return MIN_GAP;
             }
             inner.failures += 1;
-            inner.error = Some(sentence(&error.to_string()));
+            inner.error = Some(sentence(&error.describe(session.kind)));
 
             // A filter view with no answer yet would otherwise look like it is still
             // loading. Say why there is nothing; a later successful sync runs it.
@@ -462,7 +816,7 @@ impl SyncEngine {
                 (Some(query), None) => Some(FilterResult {
                     query: query.clone(),
                     tasks: None,
-                    error: Some("Todoist could not be reached, so this filter has not been run yet.".to_string()),
+                    error: Some(format!("{name} could not be reached, so this filter has not been run yet.")),
                 }),
                 _ => None,
             };
@@ -485,7 +839,14 @@ impl SyncEngine {
                     inner.phase = Phase::Error;
                     Duration::from_secs(wait.unwrap_or(60).clamp(30, 15 * 60))
                 }
-                ApiError::Rejected { .. } if sync_token != FULL_SYNC_TOKEN => {
+                ApiError::Setup(message) => {
+                    // Asked again in a few minutes, in case it is put right in the
+                    // service itself; sooner when Settings change or the user asks.
+                    inner.setup = Some(message);
+                    inner.phase = Phase::Error;
+                    WAIT_FOR_SETUP
+                }
+                ApiError::Rejected { .. } if cursor != FULL_SYNC_TOKEN => {
                     // The saved sync token is no longer accepted; start again from a full sync.
                     inner.snapshot.sync_token.clear();
                     inner.phase = Phase::Error;
@@ -506,15 +867,16 @@ impl SyncEngine {
     }
 
     /// Runs the active filter and publishes the result if that filter is still the active one.
-    async fn fetch_filter(&self, app: &AppHandle) {
-        let (token, query) = {
+    async fn fetch_filter<R: Runtime>(&self, app: &AppHandle<R>) {
+        let (session, query) = {
             let inner = self.lock();
-            match (&inner.token, &inner.filter_query) {
-                (Some(token), Some(query)) => (token.clone(), query.clone()),
+            match (inner.session(), &inner.filter_query) {
+                (Some(session), Some(query)) => (session, query.clone()),
                 _ => return,
             }
         };
-        let result = match self.client.tasks_by_filter(&token, &query).await {
+        let source = self.sources.get(session.kind);
+        let result = match source.filter(&session.token, &query).await {
             Ok(tasks) => FilterResult { query: query.clone(), tasks: Some(tasks), error: None },
             Err(ApiError::Rejected { message, .. }) => {
                 FilterResult { query: query.clone(), tasks: None, error: Some(sentence(&message)) }
@@ -523,10 +885,10 @@ impl SyncEngine {
                 // Connection trouble: keep showing an earlier result for this query if there is one.
                 let mut inner = self.lock();
                 let has_earlier = inner.filter.as_ref().is_some_and(|earlier| earlier.query == query && earlier.tasks.is_some());
-                if has_earlier || inner.filter_query.as_deref() != Some(query.as_str()) {
+                if has_earlier || inner.filter_query.as_deref() != Some(query.as_str()) || !inner.holds(&session) {
                     return;
                 }
-                let result = FilterResult { query, tasks: None, error: Some(sentence(&error.to_string())) };
+                let result = FilterResult { query, tasks: None, error: Some(sentence(&error.describe(session.kind))) };
                 inner.filter = Some(result.clone());
                 drop(inner);
                 emit(app, FILTER_EVENT, Some(result));
@@ -537,7 +899,7 @@ impl SyncEngine {
         let publish = {
             let mut inner = self.lock();
             // Another filter is showing by now, or the account was disconnected meanwhile.
-            if inner.filter_query.as_deref() != Some(query.as_str()) || inner.token.as_deref() != Some(token.as_str()) {
+            if inner.filter_query.as_deref() != Some(query.as_str()) || !inner.holds(&session) {
                 return;
             }
             inner.filter_fetched = Some(Instant::now());
@@ -550,13 +912,37 @@ impl SyncEngine {
         }
     }
 
-    fn save_cache(&self, snapshot: &Snapshot) {
-        if let Err(error) = store::save(&self.cache_path, snapshot) {
-            eprintln!("cache: could not save {}: {error}", self.cache_path.display());
+    fn cache_path(&self, kind: SourceKind) -> PathBuf {
+        self.cache_dir.join(kind.cache_file())
+    }
+
+    fn save_cache(&self, kind: SourceKind, snapshot: &Snapshot) {
+        let path = self.cache_path(kind);
+        if let Err(error) = store::save(&path, snapshot) {
+            eprintln!("cache: could not save {}: {error}", path.display());
         }
     }
 
-    fn emit_status(&self, app: &AppHandle) {
+    /// Writes what a check of a new secret brought, or, when it brought
+    /// nothing, removes what an earlier account left.
+    fn keep_cache(&self, kind: SourceKind, snapshot: &Snapshot) {
+        if snapshot.is_loaded() {
+            self.save_cache(kind, snapshot);
+        } else if let Some(note) = self.forget_cache(kind) {
+            eprintln!("{note}");
+        }
+    }
+
+    /// Deletes a source's cache. A note for the user when that failed.
+    fn forget_cache(&self, kind: SourceKind) -> Option<String> {
+        let path = self.cache_path(kind);
+        store::forget(&path).err().map(|error| {
+            eprintln!("cache: could not delete {}: {error}", path.display());
+            format!("Disconnected, but the copy of your tasks kept on this PC could not be deleted ({error}): {}", path.display())
+        })
+    }
+
+    fn emit_status<R: Runtime>(&self, app: &AppHandle<R>) {
         let status = status_of(&self.lock());
         emit(app, STATUS_EVENT, status);
     }
@@ -599,13 +985,34 @@ fn status_of(inner: &Inner) -> SyncStatus {
         error: inner.error.clone(),
         synced_at: inner.snapshot.synced_at,
         has_snapshot: inner.snapshot.is_loaded(),
+        setup: inner.setup.clone(),
     }
 }
 
-fn emit<S: Serialize + Clone>(app: &AppHandle, event: &str, payload: S) {
+fn emit<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, event: &str, payload: S) {
     if let Err(error) = app.emit(event, payload) {
         eprintln!("could not send {event} to the widget: {error}");
     }
+}
+
+/// "1 ticked task", "2 ticked tasks".
+fn ticked_tasks(count: usize) -> String {
+    match count {
+        1 => "1 ticked task".to_string(),
+        _ => format!("{count} ticked tasks"),
+    }
+}
+
+/// Why the source in use was not left: what was ticked in it would be lost.
+fn not_sent_yet(count: usize, kind: SourceKind) -> String {
+    let name = kind.name();
+    format!("{} could not be sent to {name} yet. Try again when {name} can be reached.", ticked_tasks(count))
+}
+
+/// What a disconnect could not do before the token went.
+fn not_sent_before_disconnect(count: usize, kind: SourceKind) -> String {
+    let (name, them) = (kind.name(), if count == 1 { "it is" } else { "they are" });
+    format!("{} could not be sent to {name} before it was disconnected, so {them} still open there.", ticked_tasks(count))
 }
 
 /// Capitalises the first letter and ends with a full stop, for messages shown to the user.

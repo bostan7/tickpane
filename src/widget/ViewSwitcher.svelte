@@ -7,12 +7,18 @@
     title,
     projects,
     filters,
+    showProjects = true,
+    showFilters = true,
     onselect,
   }: {
     view: View;
     title: string;
     projects: Project[];
     filters: SavedFilter[];
+    /** The source has projects: the menu lists them; without, "All tasks" is the one list of tasks. */
+    showProjects?: boolean;
+    /** The source has saved filters and filter queries. */
+    showFilters?: boolean;
     onselect: (view: View) => void;
   } = $props();
 
@@ -61,9 +67,9 @@
     <div class="menu" role="menu" aria-label="Views">
       <button type="button" role="menuitemradio" aria-checked={view.kind === "today"} onclick={() => choose({ kind: "today" })}>Today</button>
       <button type="button" role="menuitemradio" aria-checked={view.kind === "upcoming"} onclick={() => choose({ kind: "upcoming" })}>Upcoming</button>
-      <button type="button" role="menuitemradio" aria-checked={view.kind === "projects"} onclick={() => choose({ kind: "projects" })}>All projects</button>
+      <button type="button" role="menuitemradio" aria-checked={view.kind === "projects"} onclick={() => choose({ kind: "projects" })}>{showProjects ? "All projects" : "All tasks"}</button>
 
-      {#if tree.length > 0}
+      {#if showProjects && tree.length > 0}
         <p class="heading">Projects</p>
         {#each tree as { project, depth } (project.id)}
           <button
@@ -79,6 +85,7 @@
         {/each}
       {/if}
 
+      {#if showFilters}
       <p class="heading">Filters</p>
       {#each filters as filter (filter.id)}
         <button
@@ -100,6 +107,7 @@
           </svg>
         </button>
       </form>
+      {/if}
     </div>
   {/if}
 </div>

@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::app;
+use crate::source;
 use crate::sync::{Occurrence, SyncEngine};
 use crate::toasts::{self, Status, Toast, ToastEvent, Toaster};
 use crate::todoist;
@@ -289,7 +290,7 @@ impl Look {
     /// README's pictures (tools/screenshots.ps1). Release builds never use
     /// the mock, so they are neither.
     fn of_this_run() -> Look {
-        let test_run = todoist::uses_mock_api();
+        let test_run = source::mock_mode();
         let plain = std::env::var("TICKPANE_PLAIN_TOASTS").is_ok_and(|value| value == "1");
         Look { labelled: test_run && !plain, quiet: test_run }
     }

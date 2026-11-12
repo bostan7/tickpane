@@ -44,7 +44,8 @@
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
   import { hotkeyWarning } from "../lib/hotkeys";
   import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
-  import { EMPTY_DATA, isCompletable, type Task, type TaskData } from "../lib/todoist";
+  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, effectiveView, sourceNameOf, viewOptions } from "../lib/source";
+  import { EMPTY_DATA, isCompletable, type DueInput, type Task, type TaskData } from "../lib/todoist";
   import {
     addedSummary,
     buildView,
@@ -109,10 +110,14 @@
    * match; a peek opens it out for as long as it lasts, since it is for the list.
    */
   const compact = $derived((ui?.compact ?? false) && !peeking);
-  const view = $derived<View>(ui?.view ?? { kind: "today" });
+  /** What the source can do, and what it is called. Todoist's until the backend has said. */
+  const caps = $derived(capabilitiesOf(ui?.source));
+  const sourceName = $derived(sourceNameOf(ui?.source));
+  const options = $derived(viewOptions(ui?.source));
+  const view = $derived<View>(effectiveView(ui?.view ?? { kind: "today" }, caps));
   const connected = $derived(status?.auth === "ok");
   const collapsed = $derived(new Set(ui?.collapsedGroups ?? []));
-  const title = $derived(viewTitle(view, data));
+  const title = $derived(viewTitle(view, data, options));
   const today = $derived(dayOf(now));
   /** Set while a ticked task can still be brought back. */
   const undoText = $derived(undoSummary(data));
@@ -121,15 +126,17 @@
 
   /** The filter answer on hand belongs to the filter being shown. */
   const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
-  const model = $derived(buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now));
+  const model = $derived(buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, options));
 
-  type Body = "starting" | "connect" | "loading" | "unreachable" | "filter-loading" | "filter-error" | "empty" | "list";
+  type Body = "starting" | "connect" | "setup" | "loading" | "unreachable" | "filter-loading" | "filter-error" | "empty" | "list";
 
-  // Decides what the body shows. An empty list is only ever shown when Todoist
+  // Decides what the body shows. An empty list is only ever shown when the source
   // has actually told us there is nothing: never while loading or after a failure.
+  // A source that has to be set up in Settings first says so instead of a list.
   const body = $derived.by<Body>(() => {
     if (!status) return "starting";
     if (status.auth !== "ok") return "connect";
+    if (status.setup) return "setup";
     if (!status.hasSnapshot) return status.phase === "offline" || status.phase === "error" ? "unreachable" : "loading";
     if (view.kind === "filter") {
       if (!filterAnswer) return "filter-loading";
@@ -170,6 +177,8 @@
         return instead("Starting…");
       case "connect":
         return instead(status?.auth === "invalid" ? "Reconnect needed" : "Not connected", true);
+      case "setup":
+        return instead("Needs setting up", true);
       case "loading":
         return instead("Loading…");
       case "unreachable":
@@ -187,10 +196,10 @@
   const foldedAlert = $derived(notice ?? ui?.settingsProblem ?? ui?.skinNotice ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? hotkeyProblem?.detail ?? null);
 
   /** Today's completions, the same today as the Today view's. */
-  const doneToday = $derived(connected ? doneRows(done, now) : []);
-  /** How many were completed today; null until Todoist has been asked. */
-  const doneCount = $derived(connected && done?.ready ? doneToday.length : null);
-  /** Where the list of completions comes from, when it is not simply Todoist's. */
+  const doneToday = $derived(connected && caps.completedToday ? doneRows(done, now) : []);
+  /** How many were completed today; null until the source has been asked, and for a source that has no such list. */
+  const doneCount = $derived(connected && caps.completedToday && done?.ready ? doneToday.length : null);
+  /** Where the list of completions comes from, when it is not simply the service's own. */
   const doneText = $derived(doneNote(done));
 
   /**
@@ -198,7 +207,7 @@
    * many are overdue, whichever view is showing, and how many were completed
    * today. Nothing while there are no tasks to count.
    */
-  const counts = $derived(connected && status?.hasSnapshot ? { ...dueCounts(data, now), done: doneCount ?? 0 } : null);
+  const counts = $derived(connected && status?.hasSnapshot ? { ...dueCounts(data, now, options), done: doneCount ?? 0 } : null);
   let reported: string | undefined;
   $effect(() => {
     const key = counts ? `${counts.today}/${counts.overdue}/${counts.done}` : "none";
@@ -221,7 +230,7 @@
   let sentSchedule: string | undefined;
   $effect(() => {
     void scheduleTick;
-    const entries = scheduleLive ? reminderSchedule(data, new Date()) : [];
+    const entries = scheduleLive ? reminderSchedule(data, new Date(), options) : [];
     const key = JSON.stringify(entries);
     const changed = key !== sentSchedule;
     sentSchedule = key;
@@ -312,7 +321,7 @@
     adding = false;
     open = null;
     const lists = (candidate: View) =>
-      buildView(candidate, data, candidate.kind === "filter" ? (filterAnswer?.tasks ?? null) : null, collapsed, new Date()).groups.some(
+      buildView(candidate, data, candidate.kind === "filter" ? (filterAnswer?.tasks ?? null) : null, collapsed, new Date(), options).groups.some(
         (group) => !group.collapsed && group.rows.some((row) => row.task.id === id),
       );
     if (!lists(view)) {
@@ -514,8 +523,9 @@
     }
   }
 
-  async function add(text: string): Promise<string> {
-    const added = await addTask(text);
+  async function add(text: string, due: DueInput | null): Promise<string> {
+    // Todoist reads the text and ignores both; a source that does not read it takes the date, and the project being viewed.
+    const added = await addTask(text, due, addProjectId(view, caps));
     return addedSummary(added, data, new Date());
   }
 
@@ -589,7 +599,7 @@
   <header class="header" onmousedown={beginDrag}>
     <div class="titles">
       {#if connected}
-        <ViewSwitcher {view} {title} projects={data.projects} filters={data.filters} onselect={chooseView} />
+        <ViewSwitcher {view} {title} projects={data.projects} filters={data.filters} showProjects={caps.projects} showFilters={caps.filters} onselect={chooseView} />
       {:else}
         <h1>Tickpane</h1>
       {/if}
@@ -637,14 +647,23 @@
   </header>
 
   {#if connected && adding}
-    <AddBox onadd={add} onclose={() => (adding = false)} />
+    <AddBox
+      onadd={add}
+      onclose={() => (adding = false)}
+      plainDate={!caps.naturalLanguageAdd}
+      timesOfDay={caps.timesOfDay}
+      {today}
+      weekStart={ui?.firstWeekday ?? 1}
+      title={addTitle(caps, sourceName)}
+      placeholder={addPlaceholder(caps)}
+    />
   {/if}
 
   <section class="body" aria-live="polite" bind:this={list} onfocusin={rememberRow}>
-    {#if showDone && connected}
-      <DoneToday rows={doneToday} projects={data.projects} note={doneText} onrestore={restore} onclose={() => (showDone = false)} />
+    {#if showDone && connected && caps.completedToday}
+      <DoneToday rows={doneToday} projects={data.projects} note={doneText} {sourceName} onrestore={restore} onclose={() => (showDone = false)} />
     {:else if body === "connect"}
-      <ConnectPanel invalid={status?.auth === "invalid"} />
+      <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} other={ui?.sources.find((each) => !each.active) ?? null} />
     {:else if body === "list"}
       {#each model.groups as group (group.id)}
         <section class="group" class:overdue={group.tone === "overdue"} class:muted={group.tone === "muted"}>
@@ -682,9 +701,11 @@
                   {today}
                   weekStart={ui?.firstWeekday ?? 1}
                   projects={data.projects}
+                  {caps}
+                  {sourceName}
                   expanded={open?.id === row.task.id ? open.what : "none"}
                   details={detailsFor === row.task.id}
-                  subtasks={detailsFor === row.task.id ? subtaskRows(data, row.task.id, now) : []}
+                  subtasks={detailsFor === row.task.id ? caps.subtasks ? subtaskRows(data, row.task.id, now, options) : [] : []}
                   oncomplete={() => complete(row.task)}
                   onexpand={(what) => expand(row.task, what)}
                   onreschedule={(day) => reschedule(row.task, day)}
@@ -707,13 +728,17 @@
             <path d="M8.4 12.3l2.4 2.4 4.8-5.2" />
           </svg>
           <p class="notice-title">{model.emptyMessage}</p>
+        {:else if body === "setup"}
+          <p class="notice-title">{sourceName} needs setting up</p>
+          <p class="notice-text">{status?.setup}</p>
+          <button class="text-button" type="button" onclick={() => void openSettings()}>Open settings</button>
         {:else if body === "unreachable"}
           <p class="notice-title">Can't load your tasks yet</p>
-          <p class="notice-text">{status?.error ?? "Todoist could not be reached."}</p>
+          <p class="notice-text">{status?.error ?? `${sourceName} could not be reached.`}</p>
           <button class="text-button" type="button" onclick={refreshNow}>Try again</button>
         {:else if body === "filter-error"}
           <p class="notice-title">This filter could not be run</p>
-          <p class="notice-text">{filterAnswer?.error ?? "Todoist did not accept the query."}</p>
+          <p class="notice-text">{filterAnswer?.error ?? `${sourceName} did not accept the query.`}</p>
         {:else if body === "filter-loading"}
           <p class="notice-title">Running filter…</p>
         {:else if body === "loading"}

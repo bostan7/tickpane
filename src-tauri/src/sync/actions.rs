@@ -1,29 +1,28 @@
 //! What the user does to tasks from the widget: ticking them off, adding them
-//! and editing them. Each change shows at once and is then sent to Todoist,
-//! whose answer replaces the guess. Todoist stays the only source of truth.
+//! and editing them. Each change shows at once and is then sent to the
+//! source, whose answer replaces the guess. The source stays the only source
+//! of truth.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize};
-use tauri::{AppHandle, Manager};
+use tauri::{AppHandle, Manager, Runtime};
 
-use super::{emit, now_ms, sentence, task_data, Auth, FilterResult, Inner, SyncEngine, Touched, DATA_EVENT};
+use super::{emit, now_ms, sentence, task_data, Auth, FilterResult, Inner, Session, SyncEngine, Touched, DATA_EVENT};
+use crate::source::model::{ApiError, DueInput, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
+use crate::source::{Change, Descriptions, NewTask, SourceKind};
 use crate::store::Snapshot;
-use crate::todoist::{ApiError, Command, DueInput, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
 
-/// How long a ticked task waits before Todoist is told, so that Undo only has to cancel.
-const UNDO_WINDOW: Duration = Duration::from_secs(5);
 /// A timer may fire a hair early; a close this near its time is sent anyway.
 const TIMER_SLACK: Duration = Duration::from_millis(100);
-/// A close that could not be sent is tried once more after this long.
-const RETRY_DELAY: Duration = Duration::from_secs(2);
-/// How long quitting may wait for the last ticked tasks to reach Todoist.
-const EXIT_TIMEOUT: Duration = Duration::from_secs(4);
 const NOTICE_EVENT: &str = "task-notice";
 /// How many changes go into one request when several tasks are changed at
 /// once. Todoist takes up to 100 commands, and a change can need two.
 const BATCH: usize = 50;
+/// Why a change was not made: the widget was put to another source or
+/// account between the change and its sending.
+const MOVED_ON: &str = "The widget was switched to another source or account before this could be sent.";
 
 /// A change to one task, as the page sends it. Fields that are left out stay as they are.
 #[derive(Debug, Deserialize)]
@@ -47,18 +46,18 @@ pub struct TaskEdit {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Unchanged {
     pub id: String,
-    /// The task's name, as Todoist holds it. Empty if the task is not known any more.
+    /// The task's name, as the source holds it. Empty if the task is not known any more.
     pub name: String,
     /// Why, as a sentence for the user.
     pub reason: String,
 }
 
-/// One of several changes on its way to Todoist.
+/// One of several changes on its way to the source.
 struct Planned {
     id: String,
     /// The task's name, for the message if the change does not go through.
     name: String,
-    commands: Vec<Command>,
+    changes: Vec<Change>,
     /// Each task the change touched, as it was and as it shows now.
     changed: Vec<(Task, Task)>,
 }
@@ -68,9 +67,9 @@ impl Planned {
         Unchanged { id: self.id.clone(), name: self.name.clone(), reason }
     }
 
-    /// Set if Todoist refused any part of this change.
+    /// Set if the source refused any part of this change.
     fn refusal(&self, refused: &Refusals) -> Option<Unchanged> {
-        let reason = self.commands.iter().find_map(|command| refused.get(command.id()))?;
+        let reason = self.changes.iter().find_map(|change| refused.get(change.id()))?;
         Some(self.unchanged(sentence(reason)))
     }
 }
@@ -79,14 +78,14 @@ impl Planned {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct ClosingTask {
     pub id: String,
-    /// Todoist has not been told yet, so Undo still works.
+    /// The source has not been told yet, so Undo still works.
     pub undoable: bool,
 }
 
 /// Tells the page that tasks it had hidden as done are back, and why.
 #[derive(Clone, Serialize)]
 struct Notice {
-    /// The names of the tasks, as Todoist holds them.
+    /// The names of the tasks, as the source holds them.
     tasks: Vec<String>,
     reason: String,
 }
@@ -96,18 +95,18 @@ struct Closing {
     task_id: String,
     /// Made when the task is ticked and reused for every attempt, so that no
     /// attempt can complete a repeating task twice.
-    command: Command,
+    change: Change,
     stage: Stage,
 }
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stage {
-    /// Todoist has not been told, so Undo still works. Holds when to tell it.
+    /// The source has not been told, so Undo still works. Holds when to tell it.
     Waiting(Instant),
-    /// The close is on its way to Todoist.
+    /// The close is on its way to the source.
     Sending,
-    /// Todoist has completed a repeating task, but its answer did not say when
-    /// the task is next due. It stays out of sight until a sync does.
+    /// The source has completed a repeating task, but its answer did not say
+    /// when the task is next due. It stays out of sight until a sync does.
     Confirmed,
 }
 
@@ -121,7 +120,7 @@ impl Closings {
         if self.0.iter().any(|closing| closing.task_id == task_id) {
             return false;
         }
-        self.0.push(Closing { task_id: task_id.to_string(), command: Command::close(task_id), stage: Stage::Waiting(send_at) });
+        self.0.push(Closing { task_id: task_id.to_string(), change: Change::close(task_id), stage: Stage::Waiting(send_at) });
         true
     }
 
@@ -130,34 +129,34 @@ impl Closings {
         self.0.iter().any(|closing| closing.task_id == task_id)
     }
 
-    /// Drops every task Todoist has not been told about. Returns how many.
+    /// Drops every task the source has not been told about. Returns how many.
     fn undo(&mut self) -> usize {
         let before = self.0.len();
         self.0.retain(|closing| !matches!(closing.stage, Stage::Waiting(_)));
         before - self.0.len()
     }
 
-    /// Marks the tasks whose wait is over as being sent, and returns them with their commands.
-    fn start_due(&mut self, now: Instant) -> Vec<(String, Command)> {
+    /// Marks the tasks whose wait is over as being sent, and returns them with their changes.
+    fn start_due(&mut self, now: Instant) -> Vec<(String, Change)> {
         let mut due = Vec::new();
         for closing in &mut self.0 {
             if matches!(closing.stage, Stage::Waiting(at) if at <= now) {
                 closing.stage = Stage::Sending;
-                due.push((closing.task_id.clone(), closing.command.clone()));
+                due.push((closing.task_id.clone(), closing.change.clone()));
             }
         }
         due
     }
 
-    /// Forgets the task a command was for, once that command is settled either way.
-    fn finish(&mut self, command_id: &str) -> Option<String> {
-        let index = self.0.iter().position(|closing| closing.command.id() == command_id)?;
+    /// Forgets the task a change was for, once that change is settled either way.
+    fn finish(&mut self, change_id: &str) -> Option<String> {
+        let index = self.0.iter().position(|closing| closing.change.id() == change_id)?;
         Some(self.0.remove(index).task_id)
     }
 
     /// Keeps a completed repeating task out of sight until the next sync brings its new date.
-    fn confirm(&mut self, command_id: &str) {
-        if let Some(closing) = self.0.iter_mut().find(|closing| closing.command.id() == command_id) {
+    fn confirm(&mut self, change_id: &str) {
+        if let Some(closing) = self.0.iter_mut().find(|closing| closing.change.id() == change_id) {
             closing.stage = Stage::Confirmed;
         }
     }
@@ -170,10 +169,10 @@ impl Closings {
         before != self.0.len()
     }
 
-    /// The tasks Todoist has not confirmed as done, with their commands.
-    fn unconfirmed(&self) -> Vec<(String, Command)> {
+    /// The tasks the source has not confirmed as done, with their changes.
+    fn unconfirmed(&self) -> Vec<(String, Change)> {
         let open = self.0.iter().filter(|closing| closing.stage != Stage::Confirmed);
-        open.map(|closing| (closing.task_id.clone(), closing.command.clone())).collect()
+        open.map(|closing| (closing.task_id.clone(), closing.change.clone())).collect()
     }
 
     pub(super) fn clear(&mut self) {
@@ -191,7 +190,7 @@ impl Closings {
 /// A close that has been handed to a request.
 struct Sent {
     task_id: String,
-    command: Command,
+    change: Change,
     /// The task's name, for the message if it comes back.
     name: String,
     /// The task and its subtasks: what a finished one-off task takes along.
@@ -202,13 +201,14 @@ struct Sent {
 }
 
 impl SyncEngine {
-    /// Hides a task as done and tells Todoist a few seconds later, unless
+    /// Hides a task as done and tells the source a few seconds later, unless
     /// `undo_complete` comes first.
-    pub fn complete(&self, app: &AppHandle, task_id: String) -> Result<(), String> {
+    pub fn complete<R: Runtime>(&self, app: &AppHandle<R>, task_id: String) -> Result<(), String> {
+        let undo_window = self.timings.undo_window;
         let data = {
             let mut inner = self.lock();
             connected(&inner)?;
-            if !inner.closing.add(&task_id, Instant::now() + UNDO_WINDOW) {
+            if !inner.closing.add(&task_id, Instant::now() + undo_window) {
                 return Ok(());
             }
             task_data(&inner)
@@ -217,7 +217,7 @@ impl SyncEngine {
 
         let app = app.clone();
         tauri::async_runtime::spawn(async move {
-            tokio::time::sleep(UNDO_WINDOW).await;
+            tokio::time::sleep(undo_window).await;
             app.state::<SyncEngine>().send_closes(&app).await;
         });
         Ok(())
@@ -228,8 +228,8 @@ impl SyncEngine {
         find_task(&self.lock(), id).is_some()
     }
 
-    /// Brings back every ticked task that Todoist has not been told about yet.
-    pub fn undo_complete(&self, app: &AppHandle) {
+    /// Brings back every ticked task that the source has not been told about yet.
+    pub fn undo_complete<R: Runtime>(&self, app: &AppHandle<R>) {
         let data = {
             let mut inner = self.lock();
             if inner.closing.undo() == 0 {
@@ -240,38 +240,46 @@ impl SyncEngine {
         emit(app, DATA_EVENT, data);
     }
 
-    /// Tells Todoist about the ticked tasks whose Undo window has passed.
-    async fn send_closes(&self, app: &AppHandle) {
-        let (sent, data) = {
+    /// Tells the source about the ticked tasks whose Undo window has passed.
+    async fn send_closes<R: Runtime>(&self, app: &AppHandle<R>) {
+        let (session, sent, data) = {
             let mut inner = self.lock();
+            let Some(session) = inner.session() else {
+                return;
+            };
             let due = inner.closing.start_due(Instant::now() + TIMER_SLACK);
             if due.is_empty() {
                 return;
             }
             let sent: Vec<Sent> = due
                 .into_iter()
-                .map(|(task_id, command)| {
+                .map(|(task_id, change)| {
                     let before = find_task(&inner, &task_id).cloned();
                     let name = before.as_ref().map(|task| task.content.clone()).unwrap_or_default();
                     let mut tree = inner.snapshot.descendants(&task_id);
                     tree.push(task_id.clone());
-                    Sent { task_id, command, name, tree, before }
+                    Sent { task_id, change, name, tree, before }
                 })
                 .collect();
-            (sent, task_data(&inner))
+            (session, sent, task_data(&inner))
         };
         // Past the Undo window: the page takes the offer away.
         emit(app, DATA_EVENT, data);
 
-        let commands: Vec<Command> = sent.iter().map(|each| each.command.clone()).collect();
+        let changes: Vec<Change> = sent.iter().map(|each| each.change.clone()).collect();
         let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
             settle_closes(inner, &sent, refused, mentioned)
         };
-        let mut outcome = self.run(app, &commands, settle).await;
-        if matches!(outcome, Err(ApiError::Network(_))) {
-            // The same command ids go out again, so an attempt that did arrive is not repeated.
-            tokio::time::sleep(RETRY_DELAY).await;
-            outcome = self.run(app, &commands, settle).await;
+        let mut outcome = self.run(app, &session, &changes, settle).await;
+        if matches!(outcome, Err(ApiError::Network(_))) && self.holds(&session) {
+            // The same change ids go out again, so an attempt that did arrive is not repeated.
+            tokio::time::sleep(self.timings.retry_delay).await;
+            outcome = self.run(app, &session, &changes, settle).await;
+        }
+        // Another source or account by now: switching and disconnecting have
+        // already sent or dropped what was ticked.
+        if !self.holds(&session) {
+            return;
         }
 
         let (back, reason): (Vec<&Sent>, String) = match outcome {
@@ -280,9 +288,9 @@ impl SyncEngine {
                 // A refused task that is gone anyway was finished or deleted elsewhere: nothing to say.
                 let back: Vec<&Sent> = sent
                     .iter()
-                    .filter(|each| refused.contains_key(each.command.id()) && find_task(&inner, &each.task_id).is_some())
+                    .filter(|each| refused.contains_key(each.change.id()) && find_task(&inner, &each.task_id).is_some())
                     .collect();
-                let reason = back.first().and_then(|each| refused.get(each.command.id())).map(|reason| sentence(reason));
+                let reason = back.first().and_then(|each| refused.get(each.change.id())).map(|reason| sentence(reason));
                 (back, reason.unwrap_or_default())
             }
             Err(error) => {
@@ -290,12 +298,12 @@ impl SyncEngine {
                 let data = {
                     let mut inner = self.lock();
                     for each in &sent {
-                        inner.closing.finish(each.command.id());
+                        inner.closing.finish(each.change.id());
                     }
                     task_data(&inner)
                 };
                 emit(app, DATA_EVENT, data);
-                (sent.iter().collect(), why(&error))
+                (sent.iter().collect(), why(&error, session.kind))
             }
         };
         if !back.is_empty() {
@@ -306,24 +314,25 @@ impl SyncEngine {
 
     /// Changes a task: shows the change at once, sends it, and takes it back if
     /// it does not go through. The error is a message for the user.
-    pub async fn update(&self, app: &AppHandle, edit: TaskEdit) -> Result<(), String> {
-        let (commands, changed, data) = {
+    pub async fn update<R: Runtime>(&self, app: &AppHandle<R>, edit: TaskEdit) -> Result<(), String> {
+        let (session, changes, changed, data) = {
             let mut inner = self.lock();
-            connected(&inner)?;
-            let task = find_task(&inner, &edit.id).cloned().ok_or("That task is no longer in Todoist.")?;
-            let commands = commands_for(&task, &edit)?;
-            if commands.is_empty() {
+            let session = connected(&inner)?;
+            let gone = || format!("That task is no longer in {}.", session.kind.name());
+            let task = find_task(&inner, &edit.id).cloned().ok_or_else(gone)?;
+            let changes = changes_for(&task, &edit)?;
+            if changes.is_empty() {
                 return Ok(());
             }
             let changed = preview_edit(&mut inner.snapshot, &edit);
-            (commands, changed, task_data(&inner))
+            (session, changes, changed, task_data(&inner))
         };
         emit(app, DATA_EVENT, data);
 
         let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
             let mut touched = Touched::default();
             if !refused.is_empty() {
-                // Todoist's answer already holds the truth for the tasks it mentions.
+                // The source's answer already holds the truth for the tasks it mentions.
                 put_back(&mut inner.snapshot, &changed, mentioned);
             } else if !mentioned.contains(&edit.id) {
                 // The guess stays on show until a sync brings the real thing.
@@ -331,20 +340,22 @@ impl SyncEngine {
             }
             touched
         };
-        match self.run(app, &commands, settle).await {
-            Ok(refused) => match refused.values().next() {
+        match self.run(app, &session, &changes, settle).await {
+            Ok(refused) => match changes.iter().find(|change| refused.contains_key(change.id())) {
                 None => Ok(()),
-                Some(reason) => Err(format!("Todoist did not accept the change. {}", sentence(reason))),
+                Some(change) => Err(refused_words(&refused, change.id(), session.kind)),
             },
             Err(error) => {
                 let data = {
                     let mut inner = self.lock();
-                    put_back(&mut inner.snapshot, &changed, &HashSet::new()).then(|| task_data(&inner))
+                    // What is on show is another account's by now.
+                    let held = inner.holds(&session);
+                    (held && put_back(&mut inner.snapshot, &changed, &HashSet::new())).then(|| task_data(&inner))
                 };
                 if let Some(data) = data {
                     emit(app, DATA_EVENT, data);
                 }
-                Err(format!("Not saved. {}", why(&error)))
+                Err(format!("Not saved. {}", self.why_for(&session, &error)))
             }
         }
     }
@@ -353,11 +364,11 @@ impl SyncEngine {
     /// today. Each change shows at once and they are sent together. Those that
     /// do not go through are put back and returned with the reason, so the
     /// page can name them. The error is for when nothing could be tried.
-    pub async fn update_many(&self, app: &AppHandle, edits: Vec<TaskEdit>) -> Result<Vec<Unchanged>, String> {
+    pub async fn update_many<R: Runtime>(&self, app: &AppHandle<R>, edits: Vec<TaskEdit>) -> Result<Vec<Unchanged>, String> {
         let mut unchanged: Vec<Unchanged> = Vec::new();
-        let (planned, data) = {
+        let (session, planned, data) = {
             let mut inner = self.lock();
-            connected(&inner)?;
+            let session = connected(&inner)?;
             let mut planned: Vec<Planned> = Vec::new();
             for edit in &edits {
                 match plan(&mut inner, edit) {
@@ -366,7 +377,7 @@ impl SyncEngine {
                     Err(stopped) => unchanged.push(stopped),
                 }
             }
-            (planned, task_data(&inner))
+            (session, planned, task_data(&inner))
         };
         if planned.is_empty() {
             return Ok(unchanged);
@@ -375,11 +386,11 @@ impl SyncEngine {
 
         let mut batches = planned.chunks(BATCH);
         while let Some(batch) = batches.next() {
-            let commands: Vec<Command> = batch.iter().flat_map(|each| each.commands.iter().cloned()).collect();
+            let changes: Vec<Change> = batch.iter().flat_map(|each| each.changes.iter().cloned()).collect();
             let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
                 settle_edits(inner, batch, refused, mentioned)
             };
-            match self.run(app, &commands, settle).await {
+            match self.run(app, &session, &changes, settle).await {
                 Ok(refused) => unchanged.extend(batch.iter().filter_map(|each| each.refusal(&refused))),
                 Err(error) => {
                     // Nothing in this request is known to have taken effect,
@@ -388,15 +399,17 @@ impl SyncEngine {
                     let data = {
                         let mut inner = self.lock();
                         let mut any = false;
-                        for each in &rest {
-                            any |= put_back(&mut inner.snapshot, &each.changed, &HashSet::new());
+                        if inner.holds(&session) {
+                            for each in &rest {
+                                any |= put_back(&mut inner.snapshot, &each.changed, &HashSet::new());
+                            }
                         }
                         any.then(|| task_data(&inner))
                     };
                     if let Some(data) = data {
                         emit(app, DATA_EVENT, data);
                     }
-                    let reason = why(&error);
+                    let reason = self.why_for(&session, &error);
                     unchanged.extend(rest.iter().map(|each| each.unchanged(reason.clone())));
                 }
             }
@@ -404,21 +417,33 @@ impl SyncEngine {
         Ok(unchanged)
     }
 
-    /// Adds a task from one line of text; Todoist reads the date, project,
-    /// priority and labels out of it. Returns the task as Todoist made it, when
-    /// it says. The error is a message for the user.
-    pub async fn add(&self, app: &AppHandle, text: String) -> Result<Option<Task>, String> {
+    /// Adds a task. A source that reads the text (Todoist's Quick Add) takes
+    /// the date, project, priority and labels out of it and leaves `due` and
+    /// `project_id` aside; another takes those as given. Returns the task as
+    /// the source made it, when it says. The error is a message for the user.
+    pub async fn add<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        text: String,
+        due: Option<DueInput>,
+        project_id: Option<String>,
+    ) -> Result<Option<Task>, String> {
         let text = text.trim();
         if text.is_empty() {
             return Err("Type a task first.".to_string());
         }
-        let token = connected(&self.lock())?;
+        let session = connected(&self.lock())?;
+        let source = self.sources.get(session.kind);
+        if !source.capabilities().natural_language_add && due.as_ref().is_some_and(|due| !looks_like_a_date(&due.date)) {
+            return Err("That date could not be read.".to_string());
+        }
+        let task = NewTask { text: text.to_string(), due, project_id };
 
-        match self.client.quick_add(&token, text).await {
+        match source.add(&session.token, task).await {
             Ok(added) => {
                 let data = {
                     let mut inner = self.lock();
-                    let same_account = inner.token.as_deref() == Some(token.as_str());
+                    let same_account = inner.holds(&session);
                     match &added {
                         Some(task) if same_account && inner.snapshot.is_loaded() && !task.checked && !task.is_deleted => {
                             inner.snapshot.tasks.insert(task.id.clone(), task.clone());
@@ -436,46 +461,80 @@ impl SyncEngine {
                 Ok(added)
             }
             Err(error) => {
-                if matches!(error, ApiError::Unauthorized) {
-                    self.token_rejected(app, &token);
+                match &error {
+                    ApiError::Unauthorized => self.token_rejected(app, &session),
+                    ApiError::Setup(message) => self.setup_needed(app, &session, message),
+                    _ => {}
                 }
-                Err(format!("Not added. {}", why(&error)))
+                Err(format!("Not added. {}", why(&error, session.kind)))
             }
         }
     }
 
-    /// Before the app closes: tells Todoist about every ticked task it has not
-    /// confirmed, without the Undo wait. Blocks for a few seconds at most.
+    /// A task's description: the one it came with, for a source that sends
+    /// descriptions with the tasks, or the one the source gives when asked.
+    /// The error is a message for the user.
+    pub async fn description<R: Runtime>(&self, app: &AppHandle<R>, id: &str) -> Result<Option<String>, String> {
+        let (session, with_task) = {
+            let inner = self.lock();
+            let session = connected(&inner)?;
+            let gone = || format!("That task is no longer in {}.", session.kind.name());
+            let task = find_task(&inner, id).ok_or_else(gone)?;
+            (session, task.description.clone())
+        };
+        let source = self.sources.get(session.kind);
+        if source.capabilities().descriptions == Descriptions::Inline {
+            return Ok(Some(with_task).filter(|text| !text.is_empty()));
+        }
+        source.description(&session.token, id).await.map_err(|error| {
+            match &error {
+                ApiError::Unauthorized => self.token_rejected(app, &session),
+                ApiError::Setup(message) => self.setup_needed(app, &session, message),
+                _ => {}
+            }
+            format!("The description could not be read. {}", why(&error, session.kind))
+        })
+    }
+
+    /// Before the app closes: tells the source about every ticked task it has
+    /// not confirmed, without the Undo wait. Blocks for a few seconds at most.
     ///
     /// This is also what stands between a task ticked a moment ago and
     /// Windows shutting down: Windows waits for the app's answer to its
-    /// end-of-session message for about five seconds, and `EXIT_TIMEOUT`
+    /// end-of-session message for about five seconds, and the exit timeout
     /// keeps this inside that.
     pub fn finish_closes(&self) {
-        tauri::async_runtime::block_on(self.send_waiting_closes());
+        // What could not be sent is lost with the app; it was said in the log.
+        let _unsent = tauri::async_runtime::block_on(self.send_waiting_closes());
     }
 
-    /// Tells Todoist at once about every ticked task it has not confirmed,
-    /// and gives up after a few seconds.
-    pub(super) async fn send_waiting_closes(&self) {
-        let (token, pending) = {
+    /// Tells the source at once about every ticked task it has not confirmed,
+    /// and gives up after a few seconds. Returns how many ticked tasks could
+    /// not be sent; they are kept, ticked, for another attempt. One the
+    /// source refused counts as sent: the source has had its say.
+    pub(super) async fn send_waiting_closes(&self) -> usize {
+        let (session, pending) = {
             let inner = self.lock();
-            let Some(token) = inner.token.clone() else {
-                return;
+            let Some(session) = inner.session() else {
+                return 0;
             };
-            (token, inner.closing.unconfirmed())
+            (session, inner.closing.unconfirmed())
         };
         if pending.is_empty() {
-            return;
+            return 0;
         }
-        // Commands already on their way go out again under the same ids, which is harmless.
-        let commands: Vec<Command> = pending.iter().map(|(_, command)| command.clone()).collect();
-        match tokio::time::timeout(EXIT_TIMEOUT, self.client.send(&token, &commands)).await {
+        // Changes already on their way go out again under the same ids, which is harmless.
+        let changes: Vec<Change> = pending.iter().map(|(_, change)| change.clone()).collect();
+        let source = self.sources.get(session.kind);
+        match tokio::time::timeout(self.timings.exit_timeout, source.send(&session.token, &changes)).await {
             Ok(Ok(refused)) => {
                 let mut inner = self.lock();
+                if !inner.holds(&session) {
+                    return 0;
+                }
                 let now = now_ms();
-                for (task_id, command) in &pending {
-                    if refused.contains_key(command.id()) {
+                for (task_id, change) in &pending {
+                    if refused.contains_key(change.id()) {
                         continue;
                     }
                     // Kept for "done today", in the cache the next start reads.
@@ -489,43 +548,58 @@ impl SyncEngine {
                     }
                 }
                 inner.closing.clear();
+                0
             }
-            Ok(Err(error)) => eprintln!("closing: {} ticked task(s) were not completed: {error}", pending.len()),
-            Err(_) => eprintln!("closing: gave up waiting to complete {} ticked task(s)", pending.len()),
+            Ok(Err(error)) => {
+                eprintln!("closing: {} ticked task(s) were not completed: {}", pending.len(), error.describe(session.kind));
+                pending.len()
+            }
+            Err(_) => {
+                eprintln!("closing: gave up waiting to complete {} ticked task(s)", pending.len());
+                pending.len()
+            }
         }
     }
 
-    /// Sends commands together with a sync. When Todoist answers, the answer is
-    /// folded in and `settle` updates whatever was waiting on the commands, in
-    /// one step. Returns the commands Todoist refused.
-    pub(super) async fn run(
+    /// Sends changes together with a sync. When the source answers, the answer
+    /// is folded in and `settle` updates whatever was waiting on the changes, in
+    /// one step. Returns the changes the source refused. Nothing is sent once
+    /// `session` is no longer the one the tasks on show belong to.
+    pub(super) async fn run<R: Runtime>(
         &self,
-        app: &AppHandle,
-        commands: &[Command],
+        app: &AppHandle<R>,
+        session: &Session,
+        changes: &[Change],
         settle: impl FnOnce(&mut Inner, &Refusals, &HashSet<String>) -> Touched,
     ) -> Result<Refusals, ApiError> {
         let gate = self.sync_gate.lock().await;
         // Read only now: a sync that was ahead in the queue has moved the sync token on.
-        let (token, sync_token) = {
+        let cursor = {
             let inner = self.lock();
-            let token = connected(&inner).map_err(|_| ApiError::Unauthorized)?;
-            (token, inner.snapshot.next_sync_token().to_string())
+            if !inner.holds(session) {
+                return Err(ApiError::Network(MOVED_ON.to_string()));
+            }
+            connected(&inner).map_err(|_| ApiError::Unauthorized)?;
+            inner.snapshot.next_sync_token().to_string()
         };
 
-        let (delta, refused) = match self.client.sync_with(&token, &sync_token, commands).await {
+        let source = self.sources.get(session.kind);
+        let (delta, refused) = match source.apply(&session.token, &cursor, changes).await {
             Ok(answer) => answer,
             Err(error) => {
                 drop(gate);
-                if matches!(error, ApiError::Unauthorized) {
-                    self.token_rejected(app, &token);
+                match &error {
+                    ApiError::Unauthorized => self.token_rejected(app, session),
+                    ApiError::Setup(message) => self.setup_needed(app, session, message),
+                    _ => {}
                 }
                 return Err(error);
             }
         };
-        let (delta, mut stale) = incremental_only(delta, &sync_token);
+        let (delta, mut stale) = incremental_only(delta, &cursor);
         // The tasks the answer describes; for these it is the truth.
         let mentioned: HashSet<String> = delta.tasks.iter().map(|task| task.id.clone()).collect();
-        let run_filter = self.absorb(app, &token, delta, |inner| {
+        let run_filter = self.absorb(app, session, delta, |inner| {
             let mut touched = settle(inner, &refused, &mentioned);
             stale |= touched.stale;
             // A change counts as one even where the answer matches what was already
@@ -544,6 +618,20 @@ impl SyncEngine {
         }
         Ok(refused)
     }
+
+    /// Whether the tasks on show are still the ones `session` asked for.
+    pub(super) fn holds(&self, session: &Session) -> bool {
+        self.lock().holds(session)
+    }
+
+    /// Why a change did not go through, for a change made for `session`.
+    pub(super) fn why_for(&self, session: &Session, error: &ApiError) -> String {
+        if self.holds(session) {
+            why(error, session.kind)
+        } else {
+            MOVED_ON.to_string()
+        }
+    }
 }
 
 /// Commands sent on their own are answered with `full_sync` set and no tasks at
@@ -554,32 +642,32 @@ impl SyncEngine {
 /// whether that sync is needed.
 fn incremental_only(delta: SyncDelta, asked_with: &str) -> (SyncDelta, bool) {
     if delta.full_sync && asked_with != FULL_SYNC_TOKEN {
-        (SyncDelta { sync_token: asked_with.to_string(), ..SyncDelta::default() }, true)
+        (SyncDelta { sync_token: asked_with.to_string(), writes_only: delta.writes_only, ..SyncDelta::default() }, true)
     } else {
         (delta, false)
     }
 }
 
-/// With Todoist's answer in: the confirmed tasks are done with and the refused ones come back.
+/// With the source's answer in: the confirmed tasks are done with and the refused ones come back.
 fn settle_closes(inner: &mut Inner, sent: &[Sent], refused: &Refusals, mentioned: &HashSet<String>) -> Touched {
     let mut touched = Touched::default();
     let now = now_ms();
     for each in sent {
-        let accepted = !refused.contains_key(each.command.id());
+        let accepted = !refused.contains_key(each.change.id());
         // Done: kept for "done today" as it was before, whatever happens to it below.
         if let Some(before) = each.before.clone().filter(|_| accepted) {
             inner.snapshot.record_close(before, now);
         }
         if accepted && !mentioned.contains(&each.task_id) && repeats(inner.snapshot.tasks.get(&each.task_id)) {
             // The answer normally describes the task itself. Where it does not,
-            // only Todoist knows a repeating task's next date: keep the task
+            // only the source knows a repeating task's next date: keep the task
             // out of sight, rather than show it at its old date, and sync again.
-            inner.closing.confirm(each.command.id());
+            inner.closing.confirm(each.change.id());
             touched.stale = true;
             continue;
         }
         // `None`: not waiting any more, for instance because another account was connected.
-        if inner.closing.finish(each.command.id()).is_none() || !accepted {
+        if inner.closing.finish(each.change.id()).is_none() || !accepted {
             continue;
         }
         if !mentioned.contains(&each.task_id) {
@@ -601,25 +689,25 @@ fn settle_closes(inner: &mut Inner, sent: &[Sent], refused: &Refusals, mentioned
 /// task is already as asked; `Err` says why the change cannot be made at all.
 fn plan(inner: &mut Inner, edit: &TaskEdit) -> Result<Option<Planned>, Unchanged> {
     let Some(task) = find_task(inner, &edit.id).cloned() else {
-        let reason = "It is no longer in Todoist.".to_string();
+        let reason = format!("It is no longer in {}.", inner.source.name());
         return Err(Unchanged { id: edit.id.clone(), name: String::new(), reason });
     };
-    let commands = match commands_for(&task, edit) {
-        Ok(commands) if commands.is_empty() => return Ok(None),
-        Ok(commands) => commands,
+    let changes = match changes_for(&task, edit) {
+        Ok(changes) if changes.is_empty() => return Ok(None),
+        Ok(changes) => changes,
         Err(reason) => return Err(Unchanged { id: task.id, name: task.content, reason }),
     };
     let changed = preview_edit(&mut inner.snapshot, edit);
-    Ok(Some(Planned { id: task.id, name: task.content, commands, changed }))
+    Ok(Some(Planned { id: task.id, name: task.content, changes, changed }))
 }
 
-/// With Todoist's answer to several changes in: the refused ones are put back,
+/// With the source's answer to several changes in: the refused ones are put back,
 /// and a sync is asked for if the answer left out a task that was changed.
 fn settle_edits(inner: &mut Inner, batch: &[Planned], refused: &Refusals, mentioned: &HashSet<String>) -> Touched {
     let mut touched = Touched::default();
     for each in batch {
-        if each.commands.iter().any(|command| refused.contains_key(command.id())) {
-            // Todoist's answer already holds the truth for the tasks it mentions.
+        if each.changes.iter().any(|change| refused.contains_key(change.id())) {
+            // The source's answer already holds the truth for the tasks it mentions.
             put_back(&mut inner.snapshot, &each.changed, mentioned);
         } else if !mentioned.contains(&each.id) {
             // The guess stays on show until a sync brings the real thing.
@@ -629,8 +717,8 @@ fn settle_edits(inner: &mut Inner, batch: &[Planned], refused: &Refusals, mentio
     touched
 }
 
-/// The commands that turn `task` into what `edit` asks for; none if it already is.
-fn commands_for(task: &Task, edit: &TaskEdit) -> Result<Vec<Command>, String> {
+/// The changes that turn `task` into what `edit` asks for; none if it already is.
+fn changes_for(task: &Task, edit: &TaskEdit) -> Result<Vec<Change>, String> {
     let content = match edit.content.as_deref().map(str::trim) {
         Some("") => return Err("A task needs a name.".to_string()),
         Some(content) if content != task.content => Some(content),
@@ -644,14 +732,14 @@ fn commands_for(task: &Task, edit: &TaskEdit) -> Result<Vec<Command>, String> {
     }
     let due = edit.due.as_ref().map(Option::as_ref);
 
-    let mut commands: Vec<Command> = Command::update(&task.id, content, priority, due).into_iter().collect();
+    let mut changes: Vec<Change> = Change::update(&task.id, content, priority, due).into_iter().collect();
     if let Some(project_id) = edit.project_id.as_deref().filter(|id| task.project_id.as_deref() != Some(*id)) {
-        commands.push(Command::move_to_project(&task.id, project_id));
+        changes.push(Change::move_to_project(&task.id, project_id));
     }
-    Ok(commands)
+    Ok(changes)
 }
 
-/// Shows an edit before Todoist has confirmed it. Returns each task it touched
+/// Shows an edit before the source has confirmed it. Returns each task it touched
 /// as it was and as it is now, so the change can be put back.
 fn preview_edit(snapshot: &mut Snapshot, edit: &TaskEdit) -> Vec<(Task, Task)> {
     let Some(before) = snapshot.tasks.get(&edit.id).cloned() else {
@@ -710,11 +798,11 @@ fn put_back(snapshot: &mut Snapshot, changed: &[(Task, Task)], except: &HashSet<
     any
 }
 
-/// Changes need a token that Todoist still accepts. Returns that token.
-pub(super) fn connected(inner: &Inner) -> Result<String, String> {
+/// Changes need a token that the source still accepts. Returns whom to send them for.
+pub(super) fn connected(inner: &Inner) -> Result<Session, String> {
     match &inner.token {
-        Some(token) if inner.auth == Auth::Ok => Ok(token.clone()),
-        _ => Err("Connect your Todoist account first.".to_string()),
+        Some(token) if inner.auth == Auth::Ok => Ok(Session { kind: inner.source, token: token.clone(), generation: inner.generation }),
+        _ => Err(format!("Connect your {} account first.", inner.source.name())),
     }
 }
 
@@ -741,14 +829,27 @@ fn looks_like_a_date(text: &str) -> bool {
     day_ok && bytes.len() <= 32 && bytes[10..].iter().all(|byte| byte.is_ascii_digit() || b"T:.Z+-".contains(byte))
 }
 
-/// Why a change did not go through, in a few words for the user.
-pub(super) fn why(error: &ApiError) -> String {
+/// What the user is told of a refused change: one the source turned down
+/// itself, before sending it, is not blamed on the service.
+fn refused_words(refused: &Refusals, change_id: &str, kind: SourceKind) -> String {
+    let reason = refused.get(change_id).map(|reason| sentence(reason)).unwrap_or_default();
+    if refused.made_here(change_id) {
+        format!("Not changed. {reason}")
+    } else {
+        format!("{} did not accept the change. {reason}", kind.name())
+    }
+}
+
+/// Why a change did not go through, in a few words for the user, naming the source.
+pub(super) fn why(error: &ApiError, kind: SourceKind) -> String {
+    let name = kind.name();
     match error {
-        ApiError::Unauthorized => "Todoist no longer accepts the saved token.".to_string(),
-        ApiError::RateLimited(_) => "Todoist is limiting requests. Try again in a minute.".to_string(),
+        ApiError::Unauthorized => format!("{name} no longer accepts the saved token."),
+        ApiError::RateLimited(_) => format!("{name} is limiting requests. Try again in a minute."),
         ApiError::Rejected { message, .. } => sentence(message),
-        ApiError::Server(_) => "Todoist had a problem. Try again in a moment.".to_string(),
-        ApiError::Network(_) => "Todoist could not be reached.".to_string(),
+        ApiError::Server(_) => format!("{name} had a problem. Try again in a moment."),
+        ApiError::Network(_) => format!("{name} could not be reached."),
+        ApiError::Setup(message) => sentence(message),
     }
 }
 
@@ -764,6 +865,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::todoist::Command;
     use serde_json::{json, Value};
 
     fn task(value: Value) -> Task {
@@ -774,8 +876,8 @@ mod tests {
         serde_json::from_value(value).unwrap()
     }
 
-    fn sent_as(commands: &[Command]) -> Vec<Value> {
-        commands.iter().map(|command| serde_json::to_value(command).unwrap()).collect()
+    fn sent_as(changes: &[Change]) -> Vec<Value> {
+        changes.iter().map(|change| serde_json::to_value(Command::from(change)).unwrap()).collect()
     }
 
     fn snapshot_of(tasks: Vec<Task>) -> Snapshot {
@@ -784,11 +886,11 @@ mod tests {
         snapshot
     }
 
-    fn sent_for(task_id: &str, command: &Command, snapshot: &Snapshot) -> Sent {
+    fn sent_for(task_id: &str, change: &Change, snapshot: &Snapshot) -> Sent {
         let mut tree = snapshot.descendants(task_id);
         tree.push(task_id.to_string());
         let before = snapshot.tasks.get(task_id).cloned();
-        Sent { task_id: task_id.to_string(), command: command.clone(), name: task_id.to_string(), tree, before }
+        Sent { task_id: task_id.to_string(), change: change.clone(), name: task_id.to_string(), tree, before }
     }
 
     #[test]
@@ -805,17 +907,17 @@ mod tests {
         let before = task(json!({ "id": "1", "content": "Call dentist", "priority": 1, "project_id": "home" }));
 
         let same = edit(json!({ "id": "1", "content": " Call dentist ", "priority": 1, "projectId": "home" }));
-        assert!(commands_for(&before, &same).unwrap().is_empty());
+        assert!(changes_for(&before, &same).unwrap().is_empty());
 
         let all = edit(json!({ "id": "1", "content": "Call the dentist", "priority": 4, "due": null, "projectId": "work" }));
-        let commands = sent_as(&commands_for(&before, &all).unwrap());
+        let commands = sent_as(&changes_for(&before, &all).unwrap());
         assert_eq!(commands.len(), 2);
         assert_eq!(commands[0]["type"], "item_update");
         assert_eq!(commands[0]["args"], json!({ "id": "1", "content": "Call the dentist", "priority": 4, "due": null }));
         assert_eq!(commands[1]["type"], "item_move");
         assert_eq!(commands[1]["args"], json!({ "id": "1", "project_id": "work" }));
 
-        let moved = sent_as(&commands_for(&before, &edit(json!({ "id": "1", "projectId": "work" }))).unwrap());
+        let moved = sent_as(&changes_for(&before, &edit(json!({ "id": "1", "projectId": "work" }))).unwrap());
         assert_eq!(moved.len(), 1);
         assert_eq!(moved[0]["type"], "item_move");
     }
@@ -823,8 +925,8 @@ mod tests {
     #[test]
     fn an_empty_name_or_an_unreadable_date_is_stopped_before_sending() {
         let before = task(json!({ "id": "1", "content": "Call dentist" }));
-        assert!(commands_for(&before, &edit(json!({ "id": "1", "content": "   " }))).is_err());
-        assert!(commands_for(&before, &edit(json!({ "id": "1", "due": { "date": "tomorrow" } }))).is_err());
+        assert!(changes_for(&before, &edit(json!({ "id": "1", "content": "   " }))).is_err());
+        assert!(changes_for(&before, &edit(json!({ "id": "1", "due": { "date": "tomorrow" } }))).is_err());
         for date in ["2026-11-12", "2026-11-12T09:00:00", "2026-11-12T08:00:00Z", "2026-11-12T09:00:00.000000"] {
             assert!(looks_like_a_date(date), "{date}");
         }
@@ -889,12 +991,12 @@ mod tests {
         // All three show as moved before Todoist has answered.
         assert!(inner.snapshot.tasks.values().all(|task| task.due.as_ref().unwrap().date.starts_with("2026-11-10")));
         // One command each, and the repeating task is sent with its rule, so it goes on repeating.
-        assert!(planned.iter().all(|each| each.commands.len() == 1));
-        let repeating = sent_as(&planned[2].commands);
+        assert!(planned.iter().all(|each| each.changes.len() == 1));
+        let repeating = sent_as(&planned[2].changes);
         assert_eq!(repeating[0]["args"]["due"], json!({ "date": "2026-11-10", "string": "every day", "is_recurring": true }));
 
         // Todoist refuses the second, describes the first in its answer and leaves the third out.
-        let refused = Refusals::from([(planned[1].commands[0].id().to_string(), "Item not found".to_string())]);
+        let refused = Refusals::from([(planned[1].changes[0].id().to_string(), "Item not found".to_string())]);
         let touched = settle_edits(&mut inner, &planned, &refused, &HashSet::from(["1".to_string()]));
 
         assert_eq!(inner.snapshot.tasks["2"].due.as_ref().unwrap().date, "2026-11-09T09:00:00");
@@ -1012,7 +1114,7 @@ mod tests {
         let sent: Vec<Sent> = due.iter().map(|(id, command)| sent_for(id, command, &inner.snapshot)).collect();
 
         // Todoist's answer left the tasks out, and refused the second command.
-        let refused = Refusals::from([(sent[1].command.id().to_string(), "Item not found".to_string())]);
+        let refused = Refusals::from([(sent[1].change.id().to_string(), "Item not found".to_string())]);
         let touched = settle_closes(&mut inner, &sent, &refused, &HashSet::new());
 
         assert!(inner.closing.view().is_empty());

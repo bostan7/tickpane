@@ -1,9 +1,10 @@
 <script lang="ts">
   import { slide } from "svelte/transition";
-  import type { TaskEdit } from "../lib/backend";
+  import type { Capabilities, TaskEdit } from "../lib/backend";
   import { parseDue, type Day } from "../lib/dates";
+  import { shownLevel, showsDescription } from "../lib/source";
   import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task } from "../lib/todoist";
-  import { hasDescription, type Row, type SubtaskRow } from "../lib/views";
+  import type { Row, SubtaskRow } from "../lib/views";
   import DuePicker from "./DuePicker.svelte";
   import TaskDetails from "./TaskDetails.svelte";
   import TaskEditor from "./TaskEditor.svelte";
@@ -14,6 +15,8 @@
     today,
     weekStart,
     projects,
+    caps,
+    sourceName,
     expanded,
     details,
     subtasks,
@@ -31,6 +34,10 @@
     /** The day the calendar's weeks start on, 0 (Sunday) to 6. */
     weekStart: number;
     projects: Project[];
+    /** What the source can do: what the row shows follows from it. */
+    caps: Capabilities;
+    /** What the service is called, for "Open in …". */
+    sourceName: string;
     /** What the row has opened under it, if anything. */
     expanded: "none" | "schedule" | "edit";
     /** The task is open: its description, subtasks and link show under the row. */
@@ -48,13 +55,14 @@
     onopentask: () => void;
   } = $props();
 
-  const level = $derived(priorityLevel(row.task));
+  const level = $derived(shownLevel(priorityLevel(row.task), caps));
   const text = $derived(plainText(row.task.content));
   const completable = $derived(isCompletable(row.task));
-  const described = $derived(hasDescription(row.task));
-  const hasMeta = $derived(
-    row.due !== null || row.project !== null || row.task.labels.length > 0 || row.subtasks > 0 || described,
-  );
+  const described = $derived(showsDescription(row.task, caps));
+  const labels = $derived(caps.labels ? row.task.labels : []);
+  const subtaskCount = $derived(caps.subtasks ? row.subtasks : 0);
+  const repeats = $derived(caps.repeating && (row.due?.recurring ?? false));
+  const hasMeta = $derived(row.due !== null || row.project !== null || labels.length > 0 || subtaskCount > 0 || described);
 
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   // A ticked task folds away rather than blinking out.
@@ -81,7 +89,7 @@
   out:slide={{ duration: leave }}
 >
   {#if expanded === "edit"}
-    <TaskEditor task={row.task} {today} {weekStart} {projects} {onsave} onclose={() => onexpand("none")} />
+    <TaskEditor task={row.task} {today} {weekStart} {projects} {caps} {onsave} onclose={() => onexpand("none")} />
   {:else}
     <div class="line">
       <Tick {level} label={text} {completable} {oncomplete} />
@@ -93,7 +101,7 @@
           <p class="meta">
             {#if row.due}
               <span class="due" class:overdue={row.due.overdue}>
-                {#if row.due.recurring}
+                {#if repeats}
                   <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label="Repeats">
                     <path d="M2.5 8a5.5 5.5 0 0 1 9.6-3.6L13.5 6" />
                     <path d="M13.5 2.5V6H10" />
@@ -109,17 +117,17 @@
                 <span class="dot" style:background={colorOf(row.project.color)}></span>{row.project.name}
               </span>
             {/if}
-            {#each row.task.labels as label (label)}
+            {#each labels as label (label)}
               <span class="label">{label}</span>
             {/each}
-            {#if described || row.subtasks > 0}
+            {#if described || subtaskCount > 0}
               <!-- What there is to see when the task is opened. A click opens it, as the Open button and the right arrow do. -->
               <!-- svelte-ignore a11y_click_events_have_key_events -->
               <span
                 class="more"
                 class:open={details}
                 role="presentation"
-                title={[described ? "Has a description" : "", row.subtasks > 0 ? `${row.subtasks} open ${row.subtasks === 1 ? "subtask" : "subtasks"}` : ""].filter(Boolean).join(" · ")}
+                title={[described ? "Has a description" : "", subtaskCount > 0 ? `${subtaskCount} open ${subtaskCount === 1 ? "subtask" : "subtasks"}` : ""].filter(Boolean).join(" · ")}
                 onclick={ontoggledetails}
                 ondblclick={(event) => event.stopPropagation()}
               >
@@ -128,12 +136,12 @@
                     <path d="M3 4.5h10M3 8h10M3 11.5h6" />
                   </svg>
                 {/if}
-                {#if row.subtasks > 0}
+                {#if subtaskCount > 0}
                   <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
                     <path d="M4 2.5v7a2 2 0 0 0 2 2h6.5" />
                     <path d="M4 5.5h8.5" />
                   </svg>
-                  {row.subtasks}
+                  {subtaskCount}
                 {/if}
               </span>
             {/if}
@@ -146,7 +154,7 @@
           class="action"
           type="button"
           aria-label="{details ? 'Close' : 'Open'} {text}"
-          title={details ? "Close" : "Open: description, subtasks, link"}
+          title={details ? "Close" : "Open: details and a link"}
           aria-expanded={details}
           aria-controls={details ? `details-${row.task.id}` : undefined}
           onclick={ontoggledetails}
@@ -179,7 +187,7 @@
 
     {#if details}
       <div transition:slide={{ duration: leave }}>
-        <TaskDetails task={row.task} {subtasks} oncomplete={oncompletesubtask} {onopenlink} {onopentask} />
+        <TaskDetails task={row.task} {subtasks} {caps} {sourceName} oncomplete={oncompletesubtask} {onopenlink} {onopentask} />
       </div>
     {/if}
   {/if}

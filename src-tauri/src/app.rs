@@ -9,7 +9,6 @@ use std::time::Duration;
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager};
 
-use crate::credentials;
 use crate::desktop_pin::{self, PinEvent, PinStatus};
 use crate::effects::{self, Backdrop, Tint};
 use crate::geometry::{self, SavedGeometry};
@@ -19,8 +18,9 @@ use crate::reminders::Reminders;
 use crate::settings::{self, Loaded, Settings, View};
 use crate::settings_window;
 use crate::skins::{self, Skin, SkinLook, SkinSummary};
+use crate::source::notion::NotionMapping;
+use crate::source::{self, SourceInfo, SourceKind};
 use crate::sync::SyncEngine;
-use crate::todoist;
 use crate::tray::TrayHandles;
 use crate::win::{self, RawHwnd};
 
@@ -168,11 +168,15 @@ pub struct UiState {
     pub counts: Option<DueCounts>,
     /// Set when the settings file could not be read at startup, until the user has read this.
     pub settings_problem: Option<String>,
-    /// The name of the token's entry in Windows Credential Manager.
+    /// The name of the active source's token entry in Windows Credential Manager.
     pub token_entry: &'static str,
-    /// A test run against a stand-in for the Todoist API.
+    /// A test run against stand-ins for the task services.
     pub mock_api: bool,
     pub version: &'static str,
+    /// The source the tasks come from now.
+    pub source: SourceInfo,
+    /// Every source, Todoist first.
+    pub sources: Vec<SourceInfo>,
 }
 
 #[derive(Clone, Serialize)]
@@ -187,6 +191,9 @@ pub fn ui_state(app: &AppHandle) -> UiState {
     let counts = *held(&state.counts);
     let settings_problem = held(&state.settings_problem).clone();
     let skin_notice = held(&state.skin_notice).clone();
+    let engine = app.state::<SyncEngine>();
+    let sources = engine.source_infos();
+    let source = sources.iter().find(|each| each.active).or(sources.first()).cloned().expect("there is always a source");
     UiState {
         locked: settings.locked,
         visible: settings.visible,
@@ -211,9 +218,11 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         reminder_note: app.try_state::<Reminders>().and_then(|reminders| reminders.note()),
         counts,
         settings_problem,
-        token_entry: credentials::target_name(),
-        mock_api: todoist::uses_mock_api(),
+        token_entry: engine.token_entry(),
+        mock_api: source::mock_mode(),
         version: env!("CARGO_PKG_VERSION"),
+        source,
+        sources,
     }
 }
 
@@ -578,6 +587,33 @@ pub fn after_disconnect(app: &AppHandle) {
     app.state::<SyncEngine>().set_filter_query(app, None);
     *held(&app.state::<AppState>().counts) = None;
     lay_out(app);
+    broadcast(app);
+}
+
+/// The tasks come from another source now. A project or filter view belongs
+/// to the source that left, so the widget goes back to Today; the counts in
+/// the tray wait for the page to count the new tasks.
+pub fn after_source_switch(app: &AppHandle, kind: SourceKind) {
+    update(app, |settings| {
+        settings.source = kind;
+        if matches!(settings.view, View::Project { .. } | View::Filter { .. }) {
+            settings.view = View::default();
+        }
+    });
+    app.state::<SyncEngine>().set_filter_query(app, None);
+    *held(&app.state::<AppState>().counts) = None;
+    broadcast(app);
+}
+
+/// The Notion mapping kept in the settings.
+pub fn notion_mapping(app: &AppHandle) -> Option<NotionMapping> {
+    app.state::<AppState>().settings().notion.mapping
+}
+
+/// Keeps a Notion mapping the engine has put in use, and tells the pages,
+/// whose capabilities follow it.
+pub fn set_notion_mapping(app: &AppHandle, mapping: NotionMapping) {
+    update(app, |settings| settings.notion.mapping = Some(mapping));
     broadcast(app);
 }
 

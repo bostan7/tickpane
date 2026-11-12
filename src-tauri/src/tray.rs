@@ -240,6 +240,7 @@ mod tests {
     use crate::effects::Backdrop;
     use crate::hotkey::HotkeyStatus;
     use crate::settings::View;
+    use crate::source::{SourceInfo, SourceKind};
 
     fn ui(state: HotkeyState, combination: &str, problem: Option<&str>) -> UiState {
         UiState {
@@ -268,6 +269,20 @@ mod tests {
             token_entry: "Tickpane: Todoist API token",
             mock_api: false,
             version: "0.0.0",
+            source: todoist(),
+            sources: vec![todoist()],
+        }
+    }
+
+    fn todoist() -> SourceInfo {
+        SourceInfo {
+            kind: SourceKind::Todoist,
+            name: "Todoist",
+            capabilities: crate::source::todoist::capabilities(),
+            token_entry: "Tickpane: Todoist API token",
+            connected: true,
+            active: true,
+            setup: None,
         }
     }
 

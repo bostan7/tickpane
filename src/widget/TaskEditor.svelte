@@ -1,6 +1,6 @@
 <script lang="ts">
   import { onMount, untrack } from "svelte";
-  import type { TaskEdit } from "../lib/backend";
+  import type { Capabilities, TaskEdit } from "../lib/backend";
   import type { Day } from "../lib/dates";
   import { draftOf, draftProblem, editFor, type Draft } from "../lib/edits";
   import { colorOf, type Project, type Task } from "../lib/todoist";
@@ -12,6 +12,7 @@
     today,
     weekStart,
     projects,
+    caps,
     onsave,
     onclose,
   }: {
@@ -20,6 +21,8 @@
     /** The day the calendar's weeks start on, 0 (Sunday) to 6. */
     weekStart: number;
     projects: Project[];
+    /** What the source can do: fields it cannot use are left out. */
+    caps: Capabilities;
     /** Rejects with a message for the user if the change does not go through. */
     onsave: (edit: TaskEdit) => Promise<void>;
     onclose: () => void;
@@ -94,13 +97,16 @@
     </div>
   </div>
 
+  {#if caps.timesOfDay}
   <label class="field">
     <span class="label">Time</span>
     <span class="control">
       <input class="time" bind:value={draft.time} type="text" aria-label="Due time" placeholder="none" title="For example 14:30 or 2pm. Leave empty for no time." autocomplete="off" spellcheck="false" readonly={saving} />
     </span>
   </label>
+  {/if}
 
+  {#if caps.priorities}
   <div class="field">
     <span class="label">Priority</span>
     <div class="control levels" role="radiogroup" aria-label="Priority">
@@ -111,7 +117,9 @@
       {/each}
     </div>
   </div>
+  {/if}
 
+  {#if caps.projects}
   <div class="field">
     <span class="label">Project</span>
     <div class="control">
@@ -143,6 +151,7 @@
       {/if}
     </div>
   </div>
+  {/if}
 
   {#if error}
     <p class="error" role="alert">{error}</p>

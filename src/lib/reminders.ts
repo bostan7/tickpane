@@ -5,7 +5,7 @@
 
 import { formatTime } from "./dates";
 import { plainText, type TaskData } from "./todoist";
-import { timedTasks } from "./views";
+import { timedTasks, type ViewOptions } from "./views";
 
 /** One task with a time of day. Mirrors `Entry` in src-tauri/src/reminders.rs. */
 export interface ReminderEntry {
@@ -30,10 +30,10 @@ export const LOOK_BACK_MS = 6 * 60 * 60 * 1000;
 export const LOOK_AHEAD_MS = 8 * 24 * 60 * 60 * 1000;
 export const MAX_ENTRIES = 500;
 
-export function reminderSchedule(data: TaskData, now: Date): ReminderEntry[] {
+export function reminderSchedule(data: TaskData, now: Date, options: ViewOptions = {}): ReminderEntry[] {
   const from = now.getTime() - LOOK_BACK_MS;
   const to = now.getTime() + LOOK_AHEAD_MS;
-  return timedTasks(data, now)
+  return timedTasks(data, now, options)
     .filter(({ at }) => at >= from && at <= to)
     .slice(0, MAX_ENTRIES)
     .map(({ task, at, project }) => ({

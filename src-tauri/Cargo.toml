@@ -1,6 +1,6 @@
 [package]
 name = "tickpane"
-version = "0.9.0"
+version = "0.10.0"
 description = "A desktop-pinned to-do widget for Windows"
 authors = ["Antonie Bostan"]
 license = "MIT"
@@ -21,6 +21,11 @@ reqwest = { version = "0.12", default-features = false, features = ["native-tls"
 tokio = { version = "1", features = ["macros", "sync", "time"] }
 # Ids for the changes sent to Todoist, which runs each id only once.
 uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+# The sync engine's tests run it on Tauri's mock runtime (`tauri::test`),
+# which is part of the same crate: nothing new is downloaded.
+tauri = { version = "2", features = ["tray-icon", "test"] }
 
 [target.'cfg(windows)'.dependencies]
 # Windows notifications for the reminders (WinRT). The version Tauri's own
@@ -47,6 +52,8 @@ windows-sys = { version = "0.59", features = [
     "Win32_System_Registry",
     "Win32_System_RemoteDesktop",
     "Win32_System_Threading",
+    # The PC's UTC offset at a given wall time, for Notion dates.
+    "Win32_System_Time",
     "Win32_UI_Accessibility",
     "Win32_UI_Controls",
     "Win32_UI_HiDpi",

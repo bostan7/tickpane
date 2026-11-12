@@ -11,7 +11,7 @@ function entry(id: string, completedAt: Date, fields: Partial<DoneEntry> = {}): 
 }
 
 function list(items: DoneEntry[], fields: Partial<DoneToday> = {}): DoneToday {
-  return { items, source: "todoist", problem: null, staleSince: null, ready: true, ...fields };
+  return { items, source: "source", problem: null, staleSince: null, ready: true, ...fields };
 }
 
 describe("done today", () => {

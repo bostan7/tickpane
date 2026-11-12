@@ -1,0 +1,180 @@
+//! Todoist as a source: the trait over `todoist::Client`, sending exactly the
+//! requests the widget has always sent. A change goes out as the Sync command
+//! it always was, with the change's id as the command's `uuid`.
+
+use super::model::{ApiError, CompletedTask, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
+use super::{Capabilities, Change, Descriptions, Fut, NewTask, Source, SourceKind};
+use crate::todoist::{self, Client, Command};
+
+pub struct TodoistSource {
+    client: Client,
+}
+
+impl TodoistSource {
+    pub fn new() -> Result<TodoistSource, String> {
+        Ok(TodoistSource { client: Client::new()? })
+    }
+}
+
+/// Todoist does everything the widget knows how to show.
+pub fn capabilities() -> Capabilities {
+    Capabilities {
+        projects: true,
+        labels: true,
+        priorities: true,
+        times_of_day: true,
+        repeating: true,
+        subtasks: true,
+        descriptions: Descriptions::Inline,
+        natural_language_add: true,
+        completed_today: true,
+        filters: true,
+    }
+}
+
+fn commands(changes: &[Change]) -> Vec<Command> {
+    changes.iter().map(Command::from).collect()
+}
+
+impl Source for TodoistSource {
+    fn kind(&self) -> SourceKind {
+        SourceKind::Todoist
+    }
+
+    fn capabilities(&self) -> Capabilities {
+        capabilities()
+    }
+
+    /// A full sync: accepted means the token works, and the answer is everything.
+    fn check<'a>(&'a self, secret: &'a str) -> Fut<'a, Result<Option<SyncDelta>, ApiError>> {
+        Box::pin(async move { self.client.sync(secret, FULL_SYNC_TOKEN).await.map(Some) })
+    }
+
+    fn sync<'a>(&'a self, secret: &'a str, cursor: &'a str) -> Fut<'a, Result<SyncDelta, ApiError>> {
+        Box::pin(self.client.sync(secret, cursor))
+    }
+
+    fn apply<'a>(&'a self, secret: &'a str, cursor: &'a str, changes: &'a [Change]) -> Fut<'a, Result<(SyncDelta, Refusals), ApiError>> {
+        Box::pin(async move { self.client.sync_with(secret, cursor, &commands(changes)).await })
+    }
+
+    fn send<'a>(&'a self, secret: &'a str, changes: &'a [Change]) -> Fut<'a, Result<Refusals, ApiError>> {
+        Box::pin(async move { self.client.send(secret, &commands(changes)).await })
+    }
+
+    /// Todoist's Quick Add reads the date, project, priority and labels out of
+    /// the text, so a date or project given apart is left aside.
+    fn add<'a>(&'a self, secret: &'a str, task: NewTask) -> Fut<'a, Result<Option<Task>, ApiError>> {
+        Box::pin(async move { self.client.quick_add(secret, &task.text).await })
+    }
+
+    fn filter<'a>(&'a self, secret: &'a str, query: &'a str) -> Fut<'a, Result<Vec<Task>, ApiError>> {
+        Box::pin(self.client.tasks_by_filter(secret, query))
+    }
+
+    fn completed_between<'a>(&'a self, secret: &'a str, since_ms: u64, until_ms: u64) -> Fut<'a, Result<Vec<CompletedTask>, ApiError>> {
+        Box::pin(self.client.completed_between(secret, since_ms, until_ms))
+    }
+
+    /// Descriptions come with the tasks; there is nothing to ask for.
+    fn description<'a>(&'a self, _secret: &'a str, _task_id: &'a str) -> Fut<'a, Result<Option<String>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
+
+    fn app_scheme(&self) -> Option<&'static str> {
+        Some(todoist::APP_SCHEME)
+    }
+
+    fn task_link(&self, task_id: &str, app_installed: bool) -> Result<String, String> {
+        todoist::task_link(task_id, app_installed)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{json, Value};
+
+    use super::*;
+    use crate::source::model::DueInput;
+    use crate::source::{MockAddresses, SourceKind};
+
+    fn sent(change: &Change) -> Value {
+        serde_json::to_value(Command::from(change)).unwrap()
+    }
+
+    #[test]
+    fn each_change_becomes_the_command_todoist_has_always_been_sent() {
+        let close = Change::close("t1");
+        assert_eq!(sent(&close), json!({ "type": "item_close", "uuid": close.id(), "args": { "id": "t1" } }));
+
+        let rename = Change::update("t1", Some("New name"), None, None).unwrap();
+        assert_eq!(sent(&rename), json!({ "type": "item_update", "uuid": rename.id(), "args": { "id": "t1", "content": "New name" } }));
+        // Todoist stores 4 for what the apps call P1, and takes nothing above it.
+        let urgent = Change::update("t1", None, Some(9), None).unwrap();
+        assert_eq!(sent(&urgent)["args"], json!({ "id": "t1", "priority": 4 }));
+        let day: DueInput = serde_json::from_value(json!({ "date": "2026-11-12" })).unwrap();
+        let all = Change::update("t1", Some("Call"), Some(2), Some(Some(&day))).unwrap();
+        assert_eq!(sent(&all)["args"], json!({ "id": "t1", "content": "Call", "priority": 2, "due": { "date": "2026-11-12" } }));
+        let cleared = Change::update("t1", None, None, Some(None)).unwrap();
+        assert_eq!(sent(&cleared)["args"], json!({ "id": "t1", "due": null }));
+
+        let moved = Change::move_to_project("t1", "p2");
+        assert_eq!(sent(&moved), json!({ "type": "item_move", "uuid": moved.id(), "args": { "id": "t1", "project_id": "p2" } }));
+
+        let back = Change::uncomplete("t1");
+        assert_eq!(sent(&back), json!({ "type": "item_uncomplete", "uuid": back.id(), "args": { "id": "t1" } }));
+
+        let repeating: DueInput = serde_json::from_value(json!({
+            "date": "2026-11-11T08:00:00Z", "timezone": "Europe/Madrid", "string": "every day at 9", "lang": "en", "is_recurring": true
+        }))
+        .unwrap();
+        let undo = Change::uncomplete_occurrence("t3", &repeating);
+        assert_eq!(
+            sent(&undo),
+            json!({
+                "type": "item_update_date_complete", "uuid": undo.id(),
+                "args": {
+                    "id": "t3", "is_forward": false,
+                    "due": { "date": "2026-11-11T08:00:00Z", "timezone": "Europe/Madrid", "string": "every day at 9", "lang": "en", "is_recurring": true }
+                }
+            })
+        );
+    }
+
+    #[test]
+    fn a_retried_change_goes_out_under_the_same_uuid() {
+        let close = Change::close("t1");
+        let first = commands(std::slice::from_ref(&close));
+        let again = commands(std::slice::from_ref(&close));
+        assert_eq!(first, again);
+        assert_eq!(first[0].id(), close.id());
+    }
+
+    #[test]
+    fn todoist_can_do_everything_and_opens_in_its_own_app() {
+        let all = capabilities();
+        assert!(all.projects && all.labels && all.priorities && all.times_of_day && all.repeating && all.subtasks);
+        assert!(all.natural_language_add && all.completed_today && all.filters);
+        assert_eq!(all.descriptions, Descriptions::Inline);
+        let source = TodoistSource { client: Client::with_base(Err("no requests in this test".into())).unwrap() };
+        assert_eq!(source.kind(), SourceKind::Todoist);
+        assert_eq!(source.app_scheme(), Some("todoist"));
+        assert_eq!(source.task_link("6X7rM8997g3RQmvh", true).unwrap(), "todoist://task?id=6X7rM8997g3RQmvh");
+    }
+
+    #[test]
+    fn with_only_a_notion_stand_in_todoist_is_never_asked() {
+        // A test run that set only TICKPANE_NOTION_API_BASE.
+        let addresses = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()) };
+        let source = TodoistSource { client: Client::with_base(addresses.base(SourceKind::Todoist, "https://api.todoist.com")).unwrap() };
+        let answer = tauri::async_runtime::block_on(source.sync("a-token", FULL_SYNC_TOKEN));
+        match answer {
+            Err(ApiError::Network(reason)) => assert_eq!(reason, "this test run has no mock address for Todoist"),
+            other => panic!("expected no request at all, got {other:?}"),
+        }
+        let added = tauri::async_runtime::block_on(source.add("a-token", NewTask { text: "x".into(), due: None, project_id: None }));
+        assert!(matches!(added, Err(ApiError::Network(_))));
+        let completed = tauri::async_runtime::block_on(source.completed_between("a-token", 0, 1));
+        assert!(matches!(completed, Err(ApiError::Network(_))));
+    }
+}

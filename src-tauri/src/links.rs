@@ -20,7 +20,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use crate::todoist;
+use crate::source;
 use crate::win;
 
 /// Longer than this is not an address anyone means to open.
@@ -138,7 +138,7 @@ async fn on_shell_thread(work: impl FnOnce() -> Result<(), String> + Send + 'sta
 }
 
 fn launch(link: &Link) -> Result<(), String> {
-    if todoist::uses_mock_api() {
+    if source::mock_mode() {
         eprintln!("open: a test run does not open {}", link.as_str());
         return Ok(());
     }
