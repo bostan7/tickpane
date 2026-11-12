@@ -1,0 +1,106 @@
+# Settings and hotkeys
+
+[← Back to the README](../README.md)
+
+## Settings
+
+**Settings…** in the tray menu opens the settings screen; so does the small
+gear at the bottom of the widget. It is an ordinary window with a button in the
+taskbar, because the widget itself lies behind every other window. It opens
+beside the widget, so that both can be seen together. Every setting takes
+effect at once and is remembered; there is no Save button and nothing needs a
+restart.
+
+The sliders change the widget on your desktop while you move them. If windows
+cover the widget, press Win+D to see the desktop, then click "Tickpane
+settings" in the taskbar.
+
+<p align="center">
+  <img src="screenshots/settings.png" width="400" alt="The settings window: the two hotkeys, glass opacity, width, text size, compact and the first skins">
+</p>
+
+- **Hotkeys**: see [Changing the hotkeys](#changing-the-hotkeys) below.
+- **Glass opacity**: how dense the widget's glass is, from 20% (most of the
+  desktop shows through) to 100% (a solid colour). 60% is how it starts.
+- **Width**: 280 to 800. The edge of the widget that is nearer the edge of
+  the screen stays where it is. To move the widget or change its height,
+  unlock it and drag.
+- **Text size**: Small, Normal, Large or Larger. Everything in the widget
+  grows with the text, the buttons and the spacing too.
+- **Compact**: folds the widget down to one line with its title and a count of
+  the tasks in the view, such as "Today 6 tasks · 2 overdue". A click on the
+  folded widget opens it again, and so does the arrow at its right end; the
+  arrow at the top right of the open widget folds it. Whether it is folded is
+  remembered. A widget in the top half of the screen folds up to where its
+  title is, and one in the bottom half folds down towards the edge of the
+  screen. While it is unlocked the folded widget is dragged by its bar, so
+  then only the arrow opens it.
+
+  <img src="screenshots/compact.png" width="408" alt="The widget folded by Compact: Today, 7 tasks, 2 overdue, 3 done">
+
+- **Reminders**: on or off (on to begin with), **When** they come (On time,
+  which is how they start, or 5, 10, 15 or 30 minutes or an hour before), and
+  **Show a test reminder**. A line under them says so when Windows will not
+  show Tickpane's notifications. See [Reminders](using.md#reminders).
+- **Start with Windows**: starts Tickpane when you sign in. It is for your
+  Windows account only and needs no administrator rights. Setup sets it the
+  way you left the box on its first page. The switch shows what Windows really
+  has registered, not what Tickpane remembers: if you switch Tickpane off in
+  Task Manager's "Startup apps", the screen says so, and turning the switch on
+  here switches it on there too. The entry holds the place of the program
+  file that was running when it was set. If you run another copy of Tickpane,
+  the screen says that Windows starts another copy and offers **Start this
+  copy instead**; if the old copy is gone, Tickpane corrects the entry by
+  itself the next time it starts.
+- **Google**: the OAuth client ID and secret (**Save client**), the sign-in, and
+  the calendars for the widget. It starts with the text "Tickpane signs in to
+  Google with an OAuth client you create once in Google Cloud. The Google
+  setup guide, docs/sources.md on Tickpane’s GitHub page, walks you through
+  it." See
+  [Using Google](sources.md#using-google-tasks-and-calendar).
+- **Source**: chooses Todoist, Notion or Google Tasks under **Show tasks from**,
+  and has a card for each: the entry in Credential Manager that holds its token
+  or sign-in, **Disconnect…** (see
+  [Disconnecting and uninstalling](install.md#disconnecting-and-uninstalling)), and for
+  Notion the database and the mapping (see [Using Notion](sources.md#using-notion)). The
+  Google Tasks card says "Sign in with Google in the Google section below." while
+  you are not signed in. While a source is not connected you can connect it here.
+
+### Changing the hotkeys
+
+Under "Hotkeys" there is a field for each: **Quick add** and **Peek**.
+
+- Click the field and **press the keys you want**, for example Ctrl+Alt+Y. The
+  field shows the combination; **Enter** or **Set** puts it to use, and Esc or
+  **Cancel** leaves the hotkey as it was. You can also **type** it, as
+  `Ctrl+Alt+Y` or `ctrl + alt + y`.
+- **Off** leaves Tickpane without that hotkey; the tray menu items still work.
+  **Default** goes back to Ctrl+Alt+T for quick add and Ctrl+Alt+W for peeking.
+
+The new hotkey works at once, and the old one is free for other programs
+again. If a combination cannot be used, the screen says why, for example
+"Ctrl+Alt+Y is in use by another program" or "Ctrl+Alt+T is the quick add
+hotkey already", and the hotkey you had keeps working.
+
+A combination is one key together with Ctrl, Alt, Shift or Win, of which at
+least one must be Ctrl, Alt or Win. The key is a letter, a digit, F1 to F24, or
+one of Space, Enter, Tab, Insert, Delete, Home, End, PageUp, PageDown, Up, Down,
+Left and Right.
+
+The screen warns you about two kinds of combination that work but may get in
+your way:
+
+- Windows treats the AltGr key as Ctrl+Alt. If AltGr with the key types a
+  character on one of your keyboards, the hotkey takes that character away, and
+  the screen says which: "On your Romanian keyboard, AltGr+E types “€”".
+- A key with only Ctrl or only Alt, such as Ctrl+C, is a shortcut in most
+  programs. As one of Tickpane's hotkeys it works everywhere, and those
+  programs no longer get it.
+
+Ctrl+Alt+W was chosen for peeking because AltGr+W types nothing on the
+Romanian (Standard) and the UK English keyboards, where AltGr+L types "ł" and
+AltGr+D "đ".
+
+---
+
+[← Back to the README](../README.md)

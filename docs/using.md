@@ -1,0 +1,281 @@
+# Using Tickpane
+
+[← Back to the README](../README.md)
+
+## The widget on your desktop
+
+The widget sits on the desktop behind all your windows, at first in the top
+right corner of the main screen. Press Win+D, or minimise your windows, to see
+it; it never covers your work. To look at it without that, use the peek hotkey
+(see [Peeking at your list](#peeking-at-your-list)).
+
+To move or resize it, press the lock in its header ("Unlock to move and
+resize"): drag the header to move it and an edge to resize it, then press the
+lock again. **Lock position** in the tray menu does the same. Where it is and
+how big it is are remembered.
+
+Tickpane also has an icon in the notification area of the taskbar (it may be
+among the hidden icons, under the arrow). Resting the pointer on it shows how
+much is due and done, for example "Tickpane · 4 today, 1 overdue · 3 done": it
+counts what the Today view lists, whichever view is showing, and what was
+completed today (see [Done today](#done-today)). A left click shows or hides the
+widget. A right click opens the menu:
+
+- **Hide widget** / **Show widget**
+- **Lock position**
+- **Add a task…**, with its hotkey
+- **Show in front**, with its hotkey
+- **Refresh**
+- **Settings…**
+- a line saying where the widget is, normally "Pinned to desktop", and a line
+  for a hotkey that does not work
+- **Quit Tickpane**
+
+Opening Tickpane from the Start menu while it runs shows a hidden widget again.
+
+## Views
+
+Click the title at the top of the widget to switch. The last view is remembered.
+
+- **Today**: tasks due today, with overdue tasks listed first in red.
+- **Upcoming**: overdue, then today and the next six days by day, then tasks
+  with no date.
+- **All projects**: every open task grouped by project; click a project to fold it.
+- **A project**: one project, split by its sections.
+- **A filter** (Todoist only): any saved filter, or a Todoist filter query you type (for
+  example `p1 & today`).
+
+Project views list top-level tasks and show how many open subtasks each has;
+open a task to see them (see [Opening a task](#opening-a-task)).
+
+When the source cannot be reached the widget keeps showing the last tasks it
+received, with "offline · last updated HH:MM" at the bottom.
+
+## Working with tasks
+
+Every change is sent to the source you chose, Todoist, Notion or Google Tasks. The widget shows
+the change at once and then corrects itself from the service's answer.
+
+- **Complete**: click the circle in front of a task. The task leaves the list
+  straight away and an **Undo** bar shows for five seconds. The source is told
+  only when that time is up, or when you quit, or when Windows shuts down or
+  you sign out. A repeating task moves to its next date instead of
+  disappearing (Todoist only). If the service cannot be reached, the task comes back with a
+  short message.
+- **Add**: press **+** at the top and type the task as you would in Todoist's
+  Quick Add, for example `Call dentist tomorrow 9am #Personal p1 @phone`.
+  Todoist reads the date, project, priority and labels out of the text, and
+  the widget says what it made of it. Enter adds the task, Esc closes the box. With Notion there is no Quick Add: the
+box has a date field (a day and an optional time) in its place. With Google
+Tasks the box has a date field (a day only) and a **List** chooser, because every
+Google task belongs to a list.
+- **Reschedule**: point at a task and press the calendar button, then
+  **Today**, **Tomorrow**, **Next week** (the coming Monday), **Pick date** or
+  **No date**. The time of day and any repeat rule are kept.
+- **Move everything overdue to today**: where overdue tasks are listed (the
+  Today and Upcoming views), press **Move to today** in the "Overdue" heading.
+  It asks first, "Move all 5 to today?", and nothing is sent until you press
+  **Move**; **Cancel**, Esc or eight seconds of doing nothing take the question
+  back. Each task moves the way the **Today** button moves one: its time of
+  day and its repeat rule are kept. If the service does not move some of them,
+  they stay under "Overdue" and a message that stays until you dismiss it
+  names them and says why.
+- **Edit**: point at a task and press the pencil, or double-click the task.
+  You can change the name, date, time, priority and project. Nothing is sent
+  until you press **Save** or Enter; Esc cancels. A time can be typed as
+  `14:30`, `930` or `2pm`.
+
+The buttons that appear when you point at a task can also be reached with Tab.
+
+### Opening a task
+
+A task opens in place, under its row: point at it and press the arrow (the
+first of the buttons that appear), or click the small marks under its name
+that say it has a description (three lines) or subtasks (a hook and a count).
+The same arrow, or another click on the marks, closes it. Double-click still
+edits the task. One task is open at a time.
+
+<p align="center">
+  <img src="screenshots/opened-task.png" width="360" alt="A task opened in its project's view, with its description, three subtasks and Open in Todoist">
+</p>
+
+- **The description**, as you wrote it in Todoist, or with Notion the text of
+  the page, read when you open the task and never changed by Tickpane. It is shown as text: the
+  common Markdown marks (bold, italics, headings, list marks) are taken off,
+  and web addresses and Markdown links that lead to one (`http` or `https`)
+  can be clicked and open in your default browser. Pointing at a link shows
+  where it goes. Nothing else becomes a link, and nothing in a description
+  can change how the widget looks or behaves. A long description shows its
+  first lines until you press **Show all**.
+- **Repeats …** (Todoist only): the rule of a repeating task, such as "every weekday 9:30".
+- **The subtasks** (Todoist only), at every level, in Todoist's order, each with its date.
+  Tick one off with its circle: it goes the way any task goes, with the same
+  **Undo** bar. To add or change subtasks, open the task in Todoist.
+- **Open in Todoist** opens the task in the Todoist desktop app if it is
+  installed, and otherwise in your browser at `app.todoist.com`. With Notion
+  the button is **Open in Notion**, which opens the page the same way, in the
+  Notion app or at `notion.so`.
+
+## Done today
+
+Once you have completed a task today, the bottom of the widget says how many,
+such as **3 done today**; the folded (compact) widget and the tray icon's
+tooltip say it too. It counts the tasks completed anywhere: in the widget, in
+Todoist's apps, on your phone. With Notion it counts the pages whose done property is set and
+that were last edited today, because Notion records no completion time.
+"Today" is the Today view's: your PC's date. A
+repeating task counts each time you complete it.
+
+Click the count to see the list in place of your tasks, newest first, each with
+the time it was completed and its project. The ✕ at the top, Esc, or the count
+again takes you back.
+
+<p align="center">
+  <img src="screenshots/done-today.png" width="360" alt="The list of what was done today: three tasks, each with the time it was completed, its project and Restore">
+</p>
+
+- **Restore** brings a task back as not done, in Todoist too (in Notion, its
+  done property is cleared). It shows in your
+  list again at once, last among the tasks of its project or of the task it is
+  under, which is where Todoist puts it back. If Todoist does not take it back,
+  it returns to the list of completed tasks and the widget says why.
+- **A repeating task** that you completed in the widget goes back to the date
+  that was done, the way Undo does in Todoist's apps, and keeps repeating. One
+  you completed elsewhere has **In Todoist** instead of Restore (Todoist only;
+  Notion has no repeating tasks): Todoist's list
+  of completed tasks does not say which date was done, so restore it in
+  Todoist (point at "In Todoist" for the reason). Of a repeating task completed
+  several times today, only the latest completion can be restored here.
+
+For Todoist, the list is its list of completed tasks, with the ones completed in the
+widget a moment ago that it does not have yet. If Todoist does not give its
+list, which can be a limit of some Todoist plans, the widget lists only the
+tasks completed in it and says so under the list. If the service cannot be reached,
+the widget keeps the last list it got and says from when.
+
+## Adding a task from anywhere
+
+Press **Ctrl+Alt+T** in any program. A small box opens above your windows, on
+the monitor you are working on, with the cursor already in it. Type the task as
+you would in Todoist's Quick Add and press **Enter**. (With Notion, type the
+name and choose the day and, if you like, the time. With Google Tasks, choose the
+day and the list.) With Todoist, the box says what Todoist
+made of the text, for example "Added to Personal · Tomorrow 9:00 AM · P1",
+closes by itself, and the keyboard goes back to the window you were in. The
+task shows in the widget straight away.
+
+<p align="center">
+  <img src="screenshots/quick-add.png" width="600" alt="The quick add box just after adding a task: Added to Home, Tomorrow 10:00 AM, P2">
+</p>
+
+- **Esc** closes the box and forgets what you typed. A click anywhere else
+  closes it too, and keeps what you typed for the next time.
+- If the task could not be added, the box stays open with your text and the
+  reason. If you had closed it in the meantime, it comes back to tell you,
+  without taking the keyboard away from what you are doing.
+- If the chosen source is not connected, the box says so and points you to the widget.
+- **Add a task…** in the tray menu opens the same box.
+
+## Peeking at your list
+
+Press **Ctrl+Alt+W** in any program. The widget comes in front of your windows,
+with the keyboard on your list, so you can look without pressing Win+D. A
+folded (compact) widget opens out for as long as it is in front, and a widget
+you hid from the tray shows for as long too. Tickpane asks the source for what
+changed at the same time.
+
+While it is in front, the keyboard works the list:
+
+- **Up** and **Down** move between the tasks, and through the subtasks of an
+  opened task; **Home** and **End** go to the first and the last.
+- **Space** or **Enter** completes the task the keyboard is on. The **Undo**
+  bar shows as usual, and **Ctrl+Z** brings the task back while it does.
+- **Right** opens the task, **Left** closes it, or goes back up to the task a
+  subtask belongs to.
+- **Tab** reaches the buttons of the tasks, and everything else in the widget,
+  as always.
+
+It goes back behind your windows, and the keyboard back to the window you were
+in, when you press **Esc** (an open editor, add box, menu or question closes
+first), click anywhere else, or press **Ctrl+Alt+W** again. It also goes back
+when you press Win+D (it then stays on the desktop, where Win+D shows it),
+lock the screen, open quick add (which then opens over the window you were in),
+open the settings, or when Explorer restarts. It never stays in front of your
+work: the moment anything else has the keyboard, it goes back.
+
+**Show in front** in the tray menu does the same as the hotkey.
+
+## Reminders
+
+When a task has a time of day, Tickpane shows a Windows notification at that
+time, or as long before it as you choose in the settings. A task with only a
+date gets none. The notification shows the task's name, and under it the time
+and the project, for example "9:30 AM · Work". It stays on the screen until you
+answer it:
+
+<p align="center">
+  <img src="screenshots/reminder.png" width="400" alt="A Tickpane reminder in the corner of the screen: Call the dentist for a check-up, 8:25 PM, Personal, with Done and Snooze 10 min">
+</p>
+
+- **Done** completes the task the way ticking it in the widget does: the
+  widget's **Undo** bar shows for five seconds, then the source is told, and the
+  task counts in [Done today](#done-today).
+- **Snooze 10 min** puts the reminder away and brings it back ten minutes
+  later, marked "Snoozed". Nothing changes in the service.
+- **A click on the notification** brings the widget in front of your windows,
+  as the peek hotkey does, with the task opened and the keyboard on it. If the
+  view that is showing does not list the task, the widget switches to Today, or
+  to Upcoming for a task due later in the week. Esc puts the widget back.
+- **The ✕** moves it to Windows' notification centre, where it can still be
+  clicked while Tickpane runs.
+
+Each occurrence is announced once, even if Tickpane restarts in between; the
+next date of a repeating task is a new occurrence. Just before it shows a
+reminder, Tickpane checks the task as it is then, so a task completed or moved
+in the meantime is not announced, and a reminder still on the screen goes away
+by itself once its task is completed or moved, here or anywhere.
+
+**After sleep, or when Tickpane was not running**, you do not get a pile of
+notifications: the reminders that came due meanwhile, in the last three hours,
+are named together in one, such as "3 reminders came due while your PC was
+asleep", or, if there was just one, it shows on its own with "Came due while
+your PC was asleep" under it. Older ones simply show as overdue in the widget.
+Tickpane waits for its first look at the source after waking before it decides,
+so a task added on your phone meanwhile counts too.
+
+**In the settings**, under "Reminders": switch them off or on, choose **When**
+(On time, 5 min, 10 min, 15 min, 30 min or 1 hour before), and press **Show a
+test reminder** to see one; clicking it brings the widget to the front.
+
+**What Windows decides.** Windows shows Tickpane's notifications under the name
+and icon of the Start menu shortcut that Setup makes, so reminders need the
+installed copy: a copy started from a build folder, without that shortcut,
+shows none. Do not disturb is Windows' own as well: while it is on, Windows
+keeps notifications in the notification centre, or lets reminders through if
+you allowed that in its settings (Settings → System → Notifications). You can
+also switch Tickpane's notifications off there; Tickpane's settings screen
+then says so.
+
+The buttons and the click work while Tickpane runs, which it does all day in
+the tray. A notification from before Tickpane last started cannot be answered
+any more, so Tickpane takes those away when it starts, and Windows drops them
+when the PC restarts.
+
+## Skins
+
+Tickpane comes with four skins: Default (the dark smoked glass), Midnight (deep
+blue), Paper (light, for light wallpapers) and High contrast.
+
+<p align="center">
+  <img src="screenshots/skins.png" width="720" alt="The widget in the Midnight, Paper and High contrast skins">
+</p>
+
+Choose one in
+Settings, under Skin. To add one, use Install a skin… in the same place, or drop
+a `.tickpane-skin.json` file on the settings window. A skin is one JSON file
+with colours, glass, font, shape and spacing values, and no code. The guide for
+writing one is [docs/skins.md](skins.md).
+
+---
+
+[← Back to the README](../README.md)

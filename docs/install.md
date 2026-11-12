@@ -1,0 +1,103 @@
+# Installing, updating and uninstalling
+
+[← Back to the README](../README.md)
+
+## Installing
+
+Run the setup file, `Tickpane_0.11.0_x64-setup.exe`. It installs Tickpane for
+your Windows account only and does not need administrator rights.
+
+1. **Welcome.** The box **Start Tickpane with Windows** decides whether Windows
+   starts Tickpane when you sign in. It is ticked, except when you are updating
+   a Tickpane whose start with Windows you switched off, in its settings or in
+   Task Manager: then it stays as you left it. You can change it later in
+   Tickpane's settings.
+2. **Folder.** Tickpane goes into `%LOCALAPPDATA%\Tickpane` unless you choose
+   another folder. If Tickpane is installed already, Setup first asks what to
+   do about it (see [Updating](#updating) below).
+3. **Installing.** If Tickpane is running, Setup closes it first, the way
+   **Quit Tickpane** in its tray menu does, so a task you ticked off a moment
+   before still reaches the service. Then it copies the program, adds Tickpane to
+   the Start menu and to Windows' list of installed apps, and, if the box on
+   the first page was ticked, makes Windows start it when you sign in. Press
+   **Next** when it says "Completed".
+4. **Finish.** **Run Tickpane** is ticked; **Create desktop shortcut** is not,
+   so tick it if you want one.
+
+If you used Tickpane before from a folder of its own, such as a build folder,
+the installed copy takes over from it: when the box on the first page is
+ticked, the entry that started the old copy at sign-in now starts the installed
+one. Your settings, your tasks and your connections carry over, because
+they are not kept in the program's folder (see
+[Where your data is kept](data-and-privacy.md#where-your-data-is-kept)).
+
+### "Windows protected your PC"
+
+The setup file is not signed with a code-signing certificate. When it came from
+the internet (a download, an email attachment, a chat, a cloud folder), Windows
+SmartScreen may stop it with a blue window titled "Windows protected your PC".
+Click **More info**, check that the app is `Tickpane_0.11.0_x64-setup.exe` and
+the publisher "Unknown publisher", and click **Run anyway**. Your browser may
+also ask before it keeps the download. A setup file you built on the same PC is
+not stopped.
+
+If Smart App Control is on (Windows Security → App & browser control → Smart
+App Control), Windows blocks programs that are not signed and offers no way to
+run them anyway. Whether to switch it off is your call; read what Windows says
+there first, because it may not let you switch it back on.
+
+### Updating
+
+Run the setup file of the newer version. After the first page, Setup finds the
+installed version and offers **Uninstall before installing** (chosen) or **Do
+not uninstall**. Both close Tickpane the way **Quit Tickpane** does and keep
+your settings, tasks and connections. The first opens Tickpane's
+uninstaller; leave its box **Delete the application data** unticked, as it is,
+and press **Uninstall**, then **Close**, and Setup carries on in the same
+folder: the one you chose the first time, which the folder page suggests again.
+
+Setup can also run without its pages: `Tickpane_0.11.0_x64-setup.exe /S`
+installs into the suggested folder, or the earlier one when updating; start
+with Windows follows the same rule as the box, and it makes no desktop
+shortcut (one made earlier stays). `/D=C:\Some\Folder` (last, without quotes)
+picks the folder.
+
+## Disconnecting and uninstalling
+
+**To disconnect** a source, open **Settings…**, and under **Source** press
+**Disconnect…** on its card. After you confirm, its token is removed from
+Credential Manager and its copy of the tasks is deleted from this PC. If it is
+the source in use, the widget goes back to its connect screen. Nothing changes
+in Todoist, in Notion or in Google, and the other sources stay connected. A task
+you ticked a moment before is still sent first. For Google Tasks, Disconnect
+signs you out of Google, which also removes the calendar events kept here and
+asks Google to revoke Tickpane's access (see
+[Signing out of Google](sources.md#signing-out-of-google)).
+
+**To uninstall**, open Windows Settings → Apps → Installed apps, find
+Tickpane, and choose **Uninstall** (or right-click Tickpane in the Start menu
+and choose **Uninstall**). The uninstaller closes Tickpane the way **Quit
+Tickpane** does, so a task you ticked a moment before still reaches the service,
+and then removes the program, its Start menu and desktop shortcuts, its start
+with Windows entry and Task Manager's note about it, and what Setup left in the
+registry.
+
+Its first page has a box, **Delete the application data**, which is not
+ticked:
+
+- **Not ticked**: your settings, the copy of your tasks, your installed skins
+  and the tokens stay on this PC. A later install of Tickpane picks them up as they were.
+- **Ticked**: they go too: the two `com.bostan7.tickpane` folders named above
+  (the installed skins with them), and the tokens of all three sources, which
+  Tickpane removes from Credential Manager itself, the same way **Disconnect**
+  does. That includes the two Google entries, "Tickpane: Google OAuth client" and
+  "Tickpane: Google refresh token", and the Google copies of the tasks and events
+  are removed with their folder.
+
+Either way nothing changes in Todoist, in Notion or in Google. The uninstaller
+does not contact Google, so Tickpane's access stays until you remove it at
+`https://myaccount.google.com/connections`.
+
+---
+
+[← Back to the README](../README.md)
