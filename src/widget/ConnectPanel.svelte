@@ -1,20 +1,68 @@
 <script lang="ts">
-  import { connectSource, openSettings, setSource, type SourceInfo, type SourceKind } from "../lib/backend";
+  import { onMount } from "svelte";
+  import {
+    connectSource,
+    getUiState,
+    googleCancelSignIn,
+    googleSignIn,
+    onGoogleSignIn,
+    onUiState,
+    openLink,
+    openSettings,
+    setSource,
+    type GoogleStatus,
+    type SourceInfo,
+    type SourceKind,
+  } from "../lib/backend";
+  import { signInOutcome } from "../lib/google";
 
   let {
     invalid,
     kind = "todoist",
-    other = null,
+    others = [],
   }: {
     /** The service rejected a token that used to work, as opposed to none being saved yet. */
     invalid: boolean;
     /** The source being connected. */
     kind?: SourceKind;
-    /** The other source, for a quiet "Use … instead"; null where there is nothing to switch to. */
-    other?: SourceInfo | null;
+    /** The other sources that can be switched to, for a quiet "Use … instead" each; empty where there is nothing to switch to. */
+    others?: SourceInfo[];
   } = $props();
 
   const notion = $derived(kind === "notion");
+  const google = $derived(kind === "googletasks");
+
+  /** The Google sign-in as the backend last said, read here so that the widget needs no prop for it. */
+  let googleStatus = $state<GoogleStatus | null>(null);
+  /** A sign-in was started here and its end has not come yet. */
+  let waiting = $state(false);
+  let signInUrl = $state<string | null>(null);
+  const signingIn = $derived(waiting || (googleStatus?.signingIn ?? false));
+
+  onMount(() => {
+    let disposed = false;
+    const stops: (() => void)[] = [];
+    const keep = (subscription: Promise<() => void>) => subscription.then((stop) => (disposed ? stop() : stops.push(stop)));
+    keep(onUiState((next) => (googleStatus = next.google)));
+    getUiState().then(
+      // Unless an update has already come in, which is newer.
+      (initial) => (googleStatus ??= initial.google),
+      (reason) => console.error("could not read the window state", reason),
+    );
+    keep(
+      onGoogleSignIn((result) => {
+        waiting = false;
+        signInUrl = null;
+        const outcome = signInOutcome(result);
+        // On success the backend switches the widget to the task list; a cancel returns to the button.
+        error = outcome && outcome.tone !== "ok" ? outcome.text : null;
+      }),
+    );
+    return () => {
+      disposed = true;
+      stops.forEach((stop) => stop());
+    };
+  });
 
   let token = $state("");
   let busy = $state(false);
@@ -40,8 +88,42 @@
     }
   }
 
-  async function useOther() {
-    if (!other || switching) return;
+  async function signIn() {
+    if (signingIn) return;
+    waiting = true;
+    error = null;
+    try {
+      // Tasks is what is wanted here; Calendar stays as it was allowed before, else it is asked for too.
+      const url = await googleSignIn(true, googleStatus?.signedIn ? googleStatus.calendarAllowed : true);
+      // The end may have come already: then there is nothing to open again.
+      if (waiting) signInUrl = url;
+    } catch (reason) {
+      waiting = false;
+      error = typeof reason === "string" ? reason : "Something went wrong. Try again.";
+    }
+  }
+
+  async function reopen() {
+    if (!signInUrl) return;
+    try {
+      await openLink(signInUrl);
+    } catch (reason) {
+      error = typeof reason === "string" ? reason : "Something went wrong. Try again.";
+    }
+  }
+
+  async function cancel() {
+    try {
+      await googleCancelSignIn();
+    } catch (reason) {
+      error = typeof reason === "string" ? reason : "Something went wrong. Try again.";
+    }
+    waiting = false;
+    signInUrl = null;
+  }
+
+  async function useOther(other: SourceInfo) {
+    if (switching) return;
     switching = true;
     error = null;
     try {
@@ -54,13 +136,30 @@
   }
 </script>
 
-<form class="connect" onsubmit={submit}>
+<form class="connect" onsubmit={google ? (event) => event.preventDefault() : submit}>
   <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <circle cx="8" cy="15" r="4.2" />
     <path d="M11 12l8.5-8.5" />
     <path d="M16 7l2.6 2.6" />
   </svg>
-  {#if notion}
+  {#if google}
+    <h2>{invalid ? "Sign in to Google again" : "Sign in to Google"}</h2>
+    {#if !googleStatus}
+      <p class="help" role="status">Checking the Google sign-in…</p>
+    {:else if !googleStatus.clientSaved}
+      <p class="help">Set up Google in Settings first.</p>
+      <button class="primary" type="button" onclick={() => void openSettings()}>Open Settings</button>
+    {:else if signingIn}
+      <p class="help" role="status">Finish signing in in your browser.</p>
+      {#if signInUrl}<button class="quiet" type="button" onclick={() => void reopen()}>Open the sign-in page again</button>{/if}
+      <button class="plain" type="button" onclick={() => void cancel()}>Cancel</button>
+    {:else}
+      <p class="help">
+        {#if invalid}{googleStatus.problem ?? "Google signed Tickpane out. Sign in with Google again."}{:else}Sign in with your Google account to see your Google Tasks here.{/if}
+      </p>
+      <button class="primary" type="button" onclick={() => void signIn()}>Sign in with Google</button>
+    {/if}
+  {:else if notion}
     <h2>{invalid ? "Reconnect your Notion integration" : "Connect your Notion integration"}</h2>
     <p class="help">
       {invalid ? "Notion no longer accepts the saved token. Paste a new one." : "Paste your Notion integration token."}
@@ -74,10 +173,12 @@
     </p>
   {/if}
 
-  <input type="password" bind:value={token} placeholder={notion ? "Integration token" : "API token"} aria-label={notion ? "Notion integration token" : "Todoist API token"} autocomplete="off" spellcheck="false" disabled={busy} />
-  <button class="primary" type="submit" disabled={busy || token.trim() === ""}>
-    {busy ? "Connecting…" : "Connect"}
-  </button>
+  {#if !google}
+    <input type="password" bind:value={token} placeholder={notion ? "Integration token" : "API token"} aria-label={notion ? "Notion integration token" : "Todoist API token"} autocomplete="off" spellcheck="false" disabled={busy} />
+    <button class="primary" type="submit" disabled={busy || token.trim() === ""}>
+      {busy ? "Connecting…" : "Connect"}
+    </button>
+  {/if}
 
   {#if error}
     <p class="error" role="alert">{error}</p>
@@ -86,10 +187,10 @@
     <p class="help">Now choose the database in Settings.</p>
     <button class="plain" type="button" onclick={() => void openSettings()}>Open settings</button>
   {/if}
-  <p class="note">The token is stored in Windows Credential Manager on this PC.</p>
-  {#if other}
-    <button class="quiet" type="button" disabled={switching || busy} onclick={() => void useOther()}>Use {other.name} instead</button>
-  {/if}
+  <p class="note">{google ? "The sign-in is stored in Windows Credential Manager on this PC." : "The token is stored in Windows Credential Manager on this PC."}</p>
+  {#each others as other (other.kind)}
+    <button class="quiet" type="button" disabled={switching || busy || signingIn} onclick={() => void useOther(other)}>Use {other.name} instead</button>
+  {/each}
 </form>
 
 <style>

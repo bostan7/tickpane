@@ -63,7 +63,7 @@ Var TickpaneHadDesktopShortcut
 ; Pages (Modern UI settings, read when the template inserts its pages)
 
 ; The welcome page carries the startup box.
-!define MUI_WELCOMEPAGE_TEXT "Setup will install $(^NameDA) for your Windows account only. It does not need administrator rights.$\r$\n$\r$\nIf $(^NameDA) is running, Setup closes it first. A task you ticked off a moment ago is still sent to Todoist or Notion.$\r$\n$\r$\n$_CLICK"
+!define MUI_WELCOMEPAGE_TEXT "Setup will install $(^NameDA) for your Windows account only. It does not need administrator rights.$\r$\n$\r$\nIf $(^NameDA) is running, Setup closes it first. A task you ticked off a moment ago is still sent to Todoist, Notion or Google Tasks.$\r$\n$\r$\n$_CLICK"
 !define MUI_PAGE_CUSTOMFUNCTION_SHOW TickpaneWelcomeShow
 !define MUI_PAGE_CUSTOMFUNCTION_LEAVE TickpaneWelcomeLeave
 ; Before the first page, so before an older version is removed (the page that
@@ -252,9 +252,9 @@ FunctionEnd
     nsExec::ExecToLog /TIMEOUT=15000 '"$INSTDIR\${TICKPANE_EXE}" --remove-token'
     Pop $0
     ${If} $0 == 0
-      DetailPrint "Removed the Todoist and Notion tokens from Windows Credential Manager."
+      DetailPrint "Removed the saved Todoist, Notion and Google sign-ins from Windows Credential Manager."
     ${Else}
-      DetailPrint "Could not remove every Tickpane token from Windows Credential Manager ($0)."
+      DetailPrint "Could not remove every saved Tickpane sign-in from Windows Credential Manager ($0)."
     ${EndIf}
   ${EndIf}
 !macroend

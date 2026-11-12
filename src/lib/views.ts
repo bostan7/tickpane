@@ -3,6 +3,8 @@
 // functions, so the rules can be tested.
 
 import { addDays, dayOf, formatDay, formatDayHeading, formatTime, parseDue, type Day, type DueMoment } from "./dates";
+import type { CalendarEvent } from "./backend";
+import { eventsOnDay, type EventRow } from "./events";
 import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task, type TaskData } from "./todoist";
 
 export type View =
@@ -39,8 +41,11 @@ export interface Group {
   depth: number;
   collapsible: boolean;
   collapsed: boolean;
+  /** Tasks in the group; calendar events are not tasks and are never counted. */
   count: number;
   rows: Row[];
+  /** Calendar events of the day, listed above the rows; empty except in the Today and Upcoming day groups. */
+  events: EventRow[];
 }
 
 export interface ViewModel {
@@ -216,7 +221,14 @@ export function hasDescription(task: Pick<Task, "description">): boolean {
   return (task.description ?? "").trim() !== "";
 }
 
-function group(id: string, title: string | null, rows: Row[], collapsed: ReadonlySet<string>, options: Partial<Pick<Group, "tone" | "color" | "depth" | "collapsible">> = {}): Group {
+function group(
+  id: string,
+  title: string | null,
+  rows: Row[],
+  collapsed: ReadonlySet<string>,
+  options: Partial<Pick<Group, "tone" | "color" | "depth" | "collapsible">> = {},
+  events: EventRow[] = [],
+): Group {
   const collapsible = options.collapsible ?? false;
   return {
     id,
@@ -228,6 +240,7 @@ function group(id: string, title: string | null, rows: Row[], collapsed: Readonl
     collapsed: collapsible && collapsed.has(id),
     count: rows.length,
     rows,
+    events,
   };
 }
 
@@ -326,21 +339,22 @@ export function timedTasks(data: TaskData, now: Date, options: ViewOptions = {})
   return timed.sort((a, b) => a.at - b.at || (a.task.id < b.task.id ? -1 : 1));
 }
 
-function todayView(context: Context, collapsed: ReadonlySet<string>): ViewModel {
+function todayView(context: Context, collapsed: ReadonlySet<string>, events: readonly CalendarEvent[], now: Date): ViewModel {
   const { overdue, dueToday } = dueNow(context);
+  const todaysEvents = eventsOnDay(events, context.today, now);
 
   const groups: Group[] = [];
   if (overdue.length > 0) {
     groups.push(group(OVERDUE_GROUP, "Overdue", overdue.map((task) => row(context, task, "full", true)), collapsed, { tone: "overdue" }));
   }
-  if (dueToday.length > 0) {
+  if (dueToday.length > 0 || todaysEvents.length > 0) {
     // "Today" only needs saying when there is an Overdue list above it.
-    groups.push(group("today", overdue.length > 0 ? "Today" : null, dueToday.map((task) => row(context, task, "time", true)), collapsed));
+    groups.push(group("today", overdue.length > 0 ? "Today" : null, dueToday.map((task) => row(context, task, "time", true)), collapsed, {}, todaysEvents));
   }
   return model(groups, "Nothing due today");
 }
 
-function upcomingView(context: Context, data: TaskData, collapsed: ReadonlySet<string>): ViewModel {
+function upcomingView(context: Context, data: TaskData, collapsed: ReadonlySet<string>, events: readonly CalendarEvent[], now: Date): ViewModel {
   const dated = context.visible.filter((task) => dueOf(context, task) !== null).sort(byDue(context));
   const groups: Group[] = [];
 
@@ -351,8 +365,9 @@ function upcomingView(context: Context, data: TaskData, collapsed: ReadonlySet<s
   for (let offset = 0; offset < UPCOMING_DAYS; offset++) {
     const day = addDays(context.today, offset);
     const tasks = dated.filter((task) => dueOf(context, task)!.day === day);
-    if (tasks.length === 0) continue;
-    groups.push(group(`day:${day}`, formatDayHeading(day, context.today), tasks.map((task) => row(context, task, "time", true)), collapsed));
+    const onDay = eventsOnDay(events, day, now);
+    if (tasks.length === 0 && onDay.length === 0) continue;
+    groups.push(group(`day:${day}`, formatDayHeading(day, context.today), tasks.map((task) => row(context, task, "time", true)), collapsed, {}, onDay));
   }
 
   const projectOrder = new Map(projectTree(data.projects).map(({ project }, index) => [project.id, index]));
@@ -432,6 +447,9 @@ function filterView(context: Context, tasks: Task[], collapsed: ReadonlySet<stri
 /**
  * Builds what `view` shows. `filterTasks` is the filter endpoint's answer and is
  * only used by the filter view; `collapsed` holds the ids of folded groups.
+ * `events` are calendar events: they are listed in the Today view and on the
+ * days of the Upcoming view, and nowhere else. They are not tasks, so no total
+ * or count includes them.
  */
 export function buildView(
   view: View,
@@ -440,13 +458,14 @@ export function buildView(
   collapsed: ReadonlySet<string>,
   now: Date,
   options: ViewOptions = {},
+  events: readonly CalendarEvent[] = [],
 ): ViewModel {
   const context = createContext(data, now, options);
   switch (view.kind) {
     case "today":
-      return todayView(context, collapsed);
+      return todayView(context, collapsed, events, now);
     case "upcoming":
-      return upcomingView(context, data, collapsed);
+      return upcomingView(context, data, collapsed, events, now);
     case "projects":
       return context.showProjects ? allProjectsView(context, data, collapsed) : allTasksView(context, collapsed);
     case "project":

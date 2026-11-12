@@ -29,6 +29,7 @@
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
+  import GoogleSection from "./GoogleSection.svelte";
   import HotkeyField from "./HotkeyField.svelte";
   import SkinPicker from "./SkinPicker.svelte";
   import SourceSection from "./SourceSection.svelte";
@@ -302,6 +303,8 @@
       </section>
 
       <SourceSection {ui} {status} />
+
+      <GoogleSection {ui} />
     {/if}
   </div>
 </main>

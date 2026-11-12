@@ -40,6 +40,9 @@ pub struct TaskEdit {
     /// Moves the task to the top level of this project.
     #[serde(default)]
     pub project_id: Option<String>,
+    /// The new description; the pages send it only for a source with `edit_descriptions`.
+    #[serde(default)]
+    pub description: Option<String>,
 }
 
 /// A task that one of several changes did not reach, for the page to name.
@@ -731,8 +734,9 @@ fn changes_for(task: &Task, edit: &TaskEdit) -> Result<Vec<Change>, String> {
         }
     }
     let due = edit.due.as_ref().map(Option::as_ref);
+    let description = edit.description.as_deref().filter(|description| *description != task.description);
 
-    let mut changes: Vec<Change> = Change::update(&task.id, content, priority, due).into_iter().collect();
+    let mut changes: Vec<Change> = Change::update(&task.id, content, description, priority, due).into_iter().collect();
     if let Some(project_id) = edit.project_id.as_deref().filter(|id| task.project_id.as_deref() != Some(*id)) {
         changes.push(Change::move_to_project(&task.id, project_id));
     }
@@ -756,6 +760,9 @@ fn preview_edit(snapshot: &mut Snapshot, edit: &TaskEdit) -> Vec<(Task, Task)> {
     if let Some(due) = &edit.due {
         after.due = due.as_ref().map(DueInput::preview);
     }
+    if let Some(description) = &edit.description {
+        after.description = description.clone();
+    }
     if let Some(project_id) = edit.project_id.as_ref().filter(|id| before.project_id.as_ref() != Some(*id)) {
         // The task becomes the last top-level task of the project, and its subtasks go with it.
         let last = snapshot
@@ -768,7 +775,8 @@ fn preview_edit(snapshot: &mut Snapshot, edit: &TaskEdit) -> Vec<(Task, Task)> {
         after.project_id = Some(project_id.clone());
         after.section_id = None;
         after.parent_id = None;
-        after.child_order = last + 1;
+        // A source's order may be as large as an i64 goes.
+        after.child_order = last.saturating_add(1);
         for id in snapshot.descendants(&edit.id) {
             let subtask = snapshot.tasks[&id].clone();
             let mut moved = subtask.clone();
@@ -923,6 +931,25 @@ mod tests {
     }
 
     #[test]
+    fn a_description_is_changed_only_when_the_page_sends_another_one() {
+        use crate::source::ChangeKind;
+        let before = task(json!({ "id": "1", "content": "Call dentist", "description": "Ask about the bill" }));
+        // An edit without one leaves it alone, as every edit did before.
+        assert_eq!(edit(json!({ "id": "1", "content": "Call" })).description, None);
+        assert!(changes_for(&before, &edit(json!({ "id": "1", "description": "Ask about the bill" }))).unwrap().is_empty());
+        let changes = changes_for(&before, &edit(json!({ "id": "1", "description": "" }))).unwrap();
+        assert_eq!(changes.len(), 1);
+        match &changes[0].kind {
+            ChangeKind::Update { description, content, .. } => assert_eq!((description.as_deref(), content.as_deref()), (Some(""), None)),
+            other => panic!("{other:?}"),
+        }
+        let mut snapshot = snapshot_of(vec![before]);
+        let changed = preview_edit(&mut snapshot, &edit(json!({ "id": "1", "description": "Bring the card" })));
+        assert_eq!(changed.len(), 1);
+        assert_eq!(snapshot.tasks["1"].description, "Bring the card");
+    }
+
+    #[test]
     fn an_empty_name_or_an_unreadable_date_is_stopped_before_sending() {
         let before = task(json!({ "id": "1", "content": "Call dentist" }));
         assert!(changes_for(&before, &edit(json!({ "id": "1", "content": "   " }))).is_err());
@@ -971,6 +998,18 @@ mod tests {
 
         assert!(put_back(&mut snapshot, &changed, &HashSet::new()));
         assert_eq!(snapshot.tasks["2"].project_id.as_deref(), Some("home"));
+    }
+
+    #[test]
+    fn a_task_moved_into_a_list_whose_last_order_is_the_largest_there_is_stays_last() {
+        // The largest order there is must not overflow when a task goes after it.
+        let mut snapshot = snapshot_of(vec![
+            task(json!({ "id": "1", "content": "moving", "project_id": "home", "child_order": 1 })),
+            task(json!({ "id": "2", "content": "already there", "project_id": "work", "child_order": i64::MAX })),
+        ]);
+        let changed = preview_edit(&mut snapshot, &edit(json!({ "id": "1", "projectId": "work" })));
+        assert_eq!(changed.len(), 1);
+        assert_eq!((snapshot.tasks["1"].project_id.as_deref(), snapshot.tasks["1"].child_order), (Some("work"), i64::MAX));
     }
 
     #[test]

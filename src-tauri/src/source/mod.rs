@@ -1,11 +1,12 @@
 //! Where the tasks come from. The core (the sync engine, the cache, the pages'
 //! payloads) talks to a task service only through the `Source` trait, and
 //! one source is active at a time. Todoist is the first, and sends exactly
-//! the requests it always has; Notion is the second.
+//! the requests it always has; Notion is the second, Google Tasks the third.
 //!
 //! Each source keeps its own secret (in Credential Manager), its own cache
 //! file and, in a test run, its own stand-in address.
 
+pub mod google_tasks;
 pub mod model;
 pub mod notion;
 pub mod todoist;
@@ -20,9 +21,11 @@ use std::sync::{Arc, OnceLock};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+use self::google_tasks::GoogleTasksSource;
 use self::model::{ApiError, CompletedTask, DueInput, Refusals, SyncDelta, Task};
 use self::notion::{NotionMapping, NotionSource};
 use self::todoist::TodoistSource;
+use crate::google::GoogleAuth;
 
 /// What a source's requests return: a boxed future, so that the trait can be
 /// used as `dyn Source`.
@@ -35,16 +38,19 @@ pub enum SourceKind {
     #[default]
     Todoist,
     Notion,
+    /// Signed in with Google rather than given a token (`google`).
+    GoogleTasks,
 }
 
 impl SourceKind {
     /// Every source, in the order the pages list them.
-    pub const ALL: [SourceKind; 2] = [SourceKind::Todoist, SourceKind::Notion];
+    pub const ALL: [SourceKind; 3] = [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks];
 
     pub fn name(self) -> &'static str {
         match self {
             SourceKind::Todoist => "Todoist",
             SourceKind::Notion => "Notion",
+            SourceKind::GoogleTasks => "Google Tasks",
         }
     }
 
@@ -53,24 +59,31 @@ impl SourceKind {
         match self {
             SourceKind::Todoist => "API token",
             SourceKind::Notion => "integration token",
+            SourceKind::GoogleTasks => "sign-in",
         }
     }
 
     /// The name of its entry in Credential Manager. A test run against
     /// stand-ins uses entries of its own and never touches the real ones.
-    /// Todoist's names are the ones every earlier version used.
+    /// Todoist's names are the ones every earlier version used. Google
+    /// Tasks' is the Google sign-in, which the calendar shares.
     pub fn credential_target(self, mock: bool) -> &'static str {
         match (self, mock) {
             (SourceKind::Todoist, false) => "Tickpane: Todoist API token",
             (SourceKind::Todoist, true) => "Tickpane (mock API): Todoist API token",
             (SourceKind::Notion, false) => "Tickpane: Notion integration token",
             (SourceKind::Notion, true) => "Tickpane (mock API): Notion integration token",
+            (SourceKind::GoogleTasks, false) => "Tickpane: Google refresh token",
+            (SourceKind::GoogleTasks, true) => "Tickpane (mock API): Google refresh token",
         }
     }
 
     /// The user name the entry is saved with.
     pub fn credential_user(self) -> &'static str {
-        self.name()
+        match self {
+            SourceKind::GoogleTasks => "Google",
+            other => other.name(),
+        }
     }
 
     /// Its cache file, in the cache folder. Todoist's is the one every earlier version used.
@@ -78,6 +91,7 @@ impl SourceKind {
         match self {
             SourceKind::Todoist => "cache.json",
             SourceKind::Notion => "cache-notion.json",
+            SourceKind::GoogleTasks => "cache-google-tasks.json",
         }
     }
 
@@ -86,6 +100,7 @@ impl SourceKind {
         match self {
             SourceKind::Todoist => "Todoist did not accept that token. Check that you copied all of it.".to_string(),
             SourceKind::Notion => "Notion did not accept the integration token. Check that you copied all of it.".to_string(),
+            SourceKind::GoogleTasks => "Google did not accept the sign-in. Sign in with Google again.".to_string(),
         }
     }
 }
@@ -126,6 +141,10 @@ pub struct Capabilities {
     pub completed_today: bool,
     /// Saved filters and filter queries.
     pub filters: bool,
+    /// The description can be changed from the widget (Google Tasks' notes).
+    pub edit_descriptions: bool,
+    /// Every task must be in a project, so adding offers a choice of one (Google Tasks' lists).
+    pub choose_project_on_add: bool,
 }
 
 /// One change to one task, with an id made when the change is made and used
@@ -142,7 +161,8 @@ pub enum ChangeKind {
     /// Completes a task the way the service's apps do: a repeating task moves to its next date.
     Close { task_id: String },
     /// Changes the fields that are set. For `due`, `Some(None)` removes the date.
-    Update { task_id: String, content: Option<String>, priority: Option<u8>, due: Option<Option<DueInput>> },
+    /// `description` is only set by the pages for a source with `edit_descriptions`.
+    Update { task_id: String, content: Option<String>, description: Option<String>, priority: Option<u8>, due: Option<Option<DueInput>> },
     /// Makes the task the last top-level task of another project.
     Move { task_id: String, project_id: String },
     /// Brings a completed task back.
@@ -165,13 +185,14 @@ impl Change {
     }
 
     /// `None` when there is nothing to change.
-    pub fn update(task_id: &str, content: Option<&str>, priority: Option<u8>, due: Option<Option<&DueInput>>) -> Option<Change> {
-        if content.is_none() && priority.is_none() && due.is_none() {
+    pub fn update(task_id: &str, content: Option<&str>, description: Option<&str>, priority: Option<u8>, due: Option<Option<&DueInput>>) -> Option<Change> {
+        if content.is_none() && description.is_none() && priority.is_none() && due.is_none() {
             return None;
         }
         Some(Change::new(ChangeKind::Update {
             task_id: task_id.to_string(),
             content: content.map(str::to_string),
+            description: description.map(str::to_string),
             priority,
             due: due.map(|due| due.cloned()),
         }))
@@ -209,6 +230,19 @@ pub trait Source: Send + Sync {
     fn setup_needed(&self) -> Option<String> {
         None
     }
+    /// Why it may not be made the active source now, as a sentence; `None`
+    /// when it may. (Google Tasks: signed in without Tasks allowed.)
+    fn refuses_switch(&self) -> Option<String> {
+        None
+    }
+    /// The account is being forgotten (a disconnect): the ticked tasks have
+    /// been sent, and its secret (`None` when there is none) is deleted next.
+    /// A source that must first end the account at the service does it here
+    /// (Google revokes the sign-in). `Ok` may carry a note for the user;
+    /// `Err` stops the disconnect, with nothing more changed.
+    fn forget_account<'a>(&'a self, _secret: Option<&'a str>) -> Fut<'a, Result<Option<String>, String>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Checks a secret before it is saved. A source that reads everything to
     /// do so (Todoist's full sync) returns it, so connecting can show the tasks at once.
     fn check<'a>(&'a self, secret: &'a str) -> Fut<'a, Result<Option<SyncDelta>, ApiError>>;
@@ -239,33 +273,42 @@ pub trait Source: Send + Sync {
 pub struct Sources {
     todoist: Arc<dyn Source>,
     notion: Arc<dyn Source>,
+    google_tasks: Arc<dyn Source>,
     /// The same Notion source, for what only it does: its databases, their
     /// schemas and the mapping. `None` when tests put a stand-in in its place.
     notion_source: Option<Arc<NotionSource>>,
 }
 
 impl Sources {
-    pub fn new(notion_mapping: Option<NotionMapping>) -> Result<Sources, String> {
+    /// `google` is the Google sign-in, which Google Tasks shares with the calendar.
+    pub fn new(notion_mapping: Option<NotionMapping>, google: Arc<GoogleAuth>) -> Result<Sources, String> {
         let notion = Arc::new(NotionSource::new(notion_mapping)?);
-        Ok(Sources { todoist: Arc::new(TodoistSource::new()?), notion: notion.clone(), notion_source: Some(notion) })
+        Ok(Sources {
+            todoist: Arc::new(TodoistSource::new()?),
+            notion: notion.clone(),
+            google_tasks: Arc::new(GoogleTasksSource::new(google)),
+            notion_source: Some(notion),
+        })
     }
 
-    /// Stand-ins for both sources.
+    /// Stand-ins for every source.
     #[cfg(test)]
-    pub fn of(todoist: Arc<dyn Source>, notion: Arc<dyn Source>) -> Sources {
-        Sources { todoist, notion, notion_source: None }
+    pub fn of(todoist: Arc<dyn Source>, notion: Arc<dyn Source>, google_tasks: Arc<dyn Source>) -> Sources {
+        Sources { todoist, notion, google_tasks, notion_source: None }
     }
 
-    /// A stand-in for Todoist, and this build's Notion source.
+    /// A stand-in for Todoist and Google Tasks, and this build's Notion source.
     #[cfg(test)]
     pub fn with_notion(todoist: Arc<dyn Source>, notion: Arc<NotionSource>) -> Sources {
-        Sources { todoist, notion: notion.clone(), notion_source: Some(notion) }
+        let google_tasks = Arc::new(fake::FakeSource::plain(SourceKind::GoogleTasks, "google-test-secret"));
+        Sources { todoist, notion: notion.clone(), google_tasks, notion_source: Some(notion) }
     }
 
     pub fn get(&self, kind: SourceKind) -> Arc<dyn Source> {
         match kind {
             SourceKind::Todoist => self.todoist.clone(),
             SourceKind::Notion => self.notion.clone(),
+            SourceKind::GoogleTasks => self.google_tasks.clone(),
         }
     }
 
@@ -290,15 +333,17 @@ pub struct SourceInfo {
     pub setup: Option<String>,
 }
 
-/// The addresses of the stand-ins a debug build was pointed at, one per source.
+/// The addresses of the stand-ins a debug build was pointed at, one per
+/// service: Google's stands in for all of Google (Tasks, Calendar, sign-in).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MockAddresses {
     pub todoist: Option<String>,
     pub notion: Option<String>,
+    pub google: Option<String>,
 }
 
 impl MockAddresses {
-    /// What this run was given: for each source, the address built in when
+    /// What this run was given: for each service, the address built in when
     /// the program was built, which comes first, or the one given when it
     /// starts. The installer's test build has Todoist's built in
     /// (tools/installer-tests.ps1), so the copy it installs keeps to the
@@ -310,12 +355,13 @@ impl MockAddresses {
         MockAddresses {
             todoist: pick(option_env!("TICKPANE_BUILT_IN_API_BASE"), std::env::var("TICKPANE_API_BASE").ok()),
             notion: pick(option_env!("TICKPANE_BUILT_IN_NOTION_API_BASE"), std::env::var("TICKPANE_NOTION_API_BASE").ok()),
+            google: pick(option_env!("TICKPANE_BUILT_IN_GOOGLE_API_BASE"), std::env::var("TICKPANE_GOOGLE_API_BASE").ok()),
         }
     }
 
-    /// A test run: any source has a stand-in.
+    /// A test run: any service has a stand-in.
     pub fn any(&self) -> bool {
-        self.todoist.is_some() || self.notion.is_some()
+        self.todoist.is_some() || self.notion.is_some() || self.google.is_some()
     }
 
     /// Where a source's requests go: the real service outside a test run; in
@@ -325,11 +371,12 @@ impl MockAddresses {
         if !self.any() {
             return Ok(real.to_string());
         }
-        let own = match kind {
-            SourceKind::Todoist => &self.todoist,
-            SourceKind::Notion => &self.notion,
+        let (own, service) = match kind {
+            SourceKind::Todoist => (&self.todoist, "Todoist"),
+            SourceKind::Notion => (&self.notion, "Notion"),
+            SourceKind::GoogleTasks => (&self.google, "Google"),
         };
-        own.clone().ok_or_else(|| format!("this test run has no mock address for {}", kind.name()))
+        own.clone().ok_or_else(|| format!("this test run has no mock address for {service}"))
     }
 }
 
@@ -369,7 +416,19 @@ mod tests {
         assert_eq!(SourceKind::Notion.credential_target(true), "Tickpane (mock API): Notion integration token");
         assert_eq!((SourceKind::Todoist.credential_user(), SourceKind::Notion.credential_user()), ("Todoist", "Notion"));
         assert_eq!((SourceKind::Todoist.cache_file(), SourceKind::Notion.cache_file()), ("cache.json", "cache-notion.json"));
-        assert_eq!(SourceKind::ALL, [SourceKind::Todoist, SourceKind::Notion]);
+        assert_eq!(SourceKind::ALL, [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks]);
+    }
+
+    #[test]
+    fn google_tasks_keeps_the_google_sign_in_and_a_cache_of_its_own() {
+        let google = SourceKind::GoogleTasks;
+        assert_eq!(google.credential_target(false), "Tickpane: Google refresh token");
+        assert_eq!(google.credential_target(true), "Tickpane (mock API): Google refresh token");
+        assert_eq!((google.name(), google.token_word(), google.credential_user()), ("Google Tasks", "sign-in", "Google"));
+        assert_eq!(google.cache_file(), "cache-google-tasks.json");
+        assert_eq!(google.rejected_on_connect(), "Google did not accept the sign-in. Sign in with Google again.");
+        assert_eq!(serde_json::to_value(google).unwrap(), "googletasks");
+        assert_eq!(serde_json::from_str::<SourceKind>(r#""googletasks""#).unwrap(), google);
     }
 
     #[test]
@@ -387,12 +446,15 @@ mod tests {
             natural_language_add: false,
             completed_today: true,
             filters: false,
+            edit_descriptions: false,
+            choose_project_on_add: false,
         };
         assert_eq!(
             serde_json::to_value(&capabilities).unwrap(),
             serde_json::json!({
                 "projects": true, "labels": false, "priorities": true, "timesOfDay": true, "repeating": false,
-                "subtasks": false, "descriptions": "onDemand", "naturalLanguageAdd": false, "completedToday": true, "filters": false
+                "subtasks": false, "descriptions": "onDemand", "naturalLanguageAdd": false, "completedToday": true, "filters": false,
+                "editDescriptions": false, "chooseProjectOnAdd": false
             })
         );
         assert_eq!(serde_json::to_value(Descriptions::Inline).unwrap(), "inline");
@@ -405,26 +467,45 @@ mod tests {
         assert_eq!(close.id().len(), 36);
         assert_ne!(Change::close("t1").id(), close.id());
         assert_eq!(close.clone().id(), close.id());
-        assert!(Change::update("t1", None, None, None).is_none());
-        let cleared = Change::update("t1", None, None, Some(None)).unwrap();
-        assert_eq!(cleared.kind, ChangeKind::Update { task_id: "t1".into(), content: None, priority: None, due: Some(None) });
+        assert!(Change::update("t1", None, None, None, None).is_none());
+        let cleared = Change::update("t1", None, None, None, Some(None)).unwrap();
+        assert_eq!(cleared.kind, ChangeKind::Update { task_id: "t1".into(), content: None, description: None, priority: None, due: Some(None) });
+        let notes = Change::update("t1", None, Some(""), None, None).unwrap();
+        assert_eq!(notes.kind, ChangeKind::Update { task_id: "t1".into(), content: None, description: Some(String::new()), priority: None, due: None });
     }
 
     #[test]
     fn a_test_run_with_only_a_notion_stand_in_keeps_todoist_off_the_real_service() {
-        let only_notion = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()) };
+        let only_notion = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()), google: None };
         assert!(only_notion.any());
         assert_eq!(only_notion.base(SourceKind::Notion, "https://api.notion.com").unwrap(), "http://127.0.0.1:8788");
         assert_eq!(
             only_notion.base(SourceKind::Todoist, "https://api.todoist.com").unwrap_err(),
             "this test run has no mock address for Todoist"
         );
-        let only_todoist = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: None };
+        let only_todoist = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: None, google: None };
         assert_eq!(only_todoist.base(SourceKind::Notion, "https://api.notion.com").unwrap_err(), "this test run has no mock address for Notion");
         // Not a test run: the real services.
         let none = MockAddresses::default();
         assert!(!none.any());
         assert_eq!(none.base(SourceKind::Todoist, "https://api.todoist.com").unwrap(), "https://api.todoist.com");
+    }
+
+    #[test]
+    fn a_test_run_without_a_google_stand_in_keeps_google_off_the_real_service() {
+        // A test run that set only the Todoist and Notion stand-ins.
+        let without_google = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: Some("http://127.0.0.1:8788".into()), google: None };
+        assert_eq!(
+            without_google.base(SourceKind::GoogleTasks, "https://tasks.googleapis.com").unwrap_err(),
+            "this test run has no mock address for Google"
+        );
+        assert_eq!(crate::google::GoogleUrls::of(&without_google).unwrap_err(), "this test run has no mock address for Google");
+        // Only Google's: a test run all the same, and the others reach nothing.
+        let only_google = MockAddresses { google: Some("http://127.0.0.1:8789".into()), ..MockAddresses::default() };
+        assert!(only_google.any());
+        assert_eq!(only_google.base(SourceKind::GoogleTasks, "https://tasks.googleapis.com").unwrap(), "http://127.0.0.1:8789");
+        assert_eq!(only_google.base(SourceKind::Todoist, "https://api.todoist.com").unwrap_err(), "this test run has no mock address for Todoist");
+        assert_eq!(only_google.base(SourceKind::Notion, "https://api.notion.com").unwrap_err(), "this test run has no mock address for Notion");
     }
 
     #[test]

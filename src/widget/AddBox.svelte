@@ -1,8 +1,8 @@
 <script lang="ts">
   import { onMount } from "svelte";
   import type { Day } from "../lib/dates";
-  import type { DueInput } from "../lib/todoist";
-  import { addBoxDue } from "../lib/source";
+  import type { DueInput, Project } from "../lib/todoist";
+  import { addBoxDue, chosenAddProject } from "../lib/source";
   import DuePicker from "./DuePicker.svelte";
 
   let {
@@ -14,11 +14,17 @@
     timesOfDay = false,
     today = "",
     weekStart = 1,
+    chooseProject = false,
+    projects = [],
+    viewedProject = null,
     title = "Todoist reads dates, #project, @label and p1 to p4 from the text.",
     placeholder = "Add a task, e.g. Dentist tomorrow 9am p1",
   }: {
-    /** Resolves to a line saying what was added; rejects with a message for the user. `due` is only given with `plainDate`. */
-    onadd: (text: string, due: DueInput | null) => Promise<string>;
+    /**
+     * Resolves to a line saying what was added; rejects with a message for the
+     * user. `due` is only given with `plainDate`, `projectId` only with `chooseProject`.
+     */
+    onadd: (text: string, due: DueInput | null, projectId: string | null) => Promise<string>;
     onclose: () => void;
     /** Shown under the field while there is nothing else to say. */
     hint?: string;
@@ -31,6 +37,11 @@
     /** With `plainDate`: today, and the day weeks start on, for the date buttons. */
     today?: Day;
     weekStart?: number;
+    /** The source needs a list chosen for each new task (Google Tasks): a select of `projects` shows next to the date. Needs `plainDate`. */
+    chooseProject?: boolean;
+    projects?: Project[];
+    /** The project being viewed, where the choice starts. */
+    viewedProject?: string | null;
     /** The tooltip on the field, and what the field says while it is empty. */
     title?: string;
     placeholder?: string;
@@ -39,6 +50,9 @@
   /** The day and the time chosen under the field, with `plainDate`. */
   let day = $state<Day | null>(null);
   let time = $state("");
+  /** The list chosen by hand; null until then, when the box starts where the view is. */
+  let picked = $state<string | null>(null);
+  const listId = $derived(chosenAddProject({ chooseProjectOnAdd: chooseProject }, projects, picked, viewedProject));
 
   /** How long "Added to …" stays up. */
   const CONFIRMATION_MS = 8000;
@@ -63,6 +77,7 @@
     text = "";
     day = null;
     time = "";
+    picked = null;
     dropNote();
   }
 
@@ -93,7 +108,7 @@
     }
     busy = true;
     try {
-      const added = await onadd(typed, due);
+      const added = await onadd(typed, due, listId);
       // Ready for the next one; the text stays if adding failed.
       text = "";
       day = null;
@@ -141,6 +156,13 @@
   {#if plainDate}
     <div class="when">
       <DuePicker {day} {today} {weekStart} onpick={(next) => (day = next)} />
+      {#if chooseProject && projects.length > 0}
+        <select class="list" aria-label="List" title="The list the task goes to" value={listId} onchange={(event) => (picked = event.currentTarget.value)} disabled={busy}>
+          {#each projects as project (project.id)}
+            <option value={project.id}>{project.name}</option>
+          {/each}
+        </select>
+      {/if}
       {#if timesOfDay}
         <input class="time" bind:value={time} type="text" aria-label="Due time" placeholder="time" title="For example 14:30 or 2pm. Leave empty for no time." autocomplete="off" spellcheck="false" readonly={busy} />
       {/if}
@@ -179,6 +201,23 @@
   .when :global(.picker) {
     flex: 1;
     min-width: 0;
+  }
+
+  .list {
+    flex: none;
+    max-width: var(--list-select-max-width);
+    padding: var(--list-select-padding);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+    background: var(--fill-sunken);
+    font: inherit;
+    font-size: var(--text-size-small);
+    color: inherit;
+  }
+
+  .list:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   .time {

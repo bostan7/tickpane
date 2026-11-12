@@ -6,7 +6,7 @@
 import type { Capabilities, SourceInfo } from "./backend";
 import type { Day } from "./dates";
 import { dueInput, parseTime } from "./edits";
-import type { DueInput, Task } from "./todoist";
+import type { DueInput, Project, Task } from "./todoist";
 import type { View, ViewOptions } from "./views";
 import { hasDescription } from "./views";
 
@@ -22,6 +22,8 @@ export const TODOIST_CAPABILITIES: Capabilities = {
   naturalLanguageAdd: true,
   completedToday: true,
   filters: true,
+  editDescriptions: false,
+  chooseProjectOnAdd: false,
 };
 
 export function capabilitiesOf(source: Pick<SourceInfo, "capabilities"> | null | undefined): Capabilities {
@@ -106,4 +108,38 @@ export function addBoxDue(day: Day | null, timeText: string, today: Day, timesOf
   if (time === undefined) return { due: null, problem: "That time is not clear. Try 14:30 or 2pm." };
   const when = day ?? (time ? today : null);
   return { due: when === null ? null : dueInput(when, time, null), problem: null };
+}
+
+/**
+ * The project the add box starts on, for a source where every task must be in
+ * one (Google Tasks): the one being viewed, else the default one (what the
+ * source marks as `inbox_project`), else the first. Null when there are none.
+ */
+export function startProjectId(projects: Pick<Project, "id" | "inbox_project">[], viewed: string | null): string | null {
+  if (viewed !== null && projects.some((each) => each.id === viewed)) return viewed;
+  return (projects.find((each) => each.inbox_project) ?? projects[0])?.id ?? null;
+}
+
+/** The project being viewed, or null when the view is not a project. */
+export function viewedProjectId(view: View): string | null {
+  return view.kind === "project" ? view.projectId : null;
+}
+
+/**
+ * The project a task goes to from the add box: what was chosen if that
+ * project is still there, else where the box starts. Null for a source with
+ * no chooser, which keeps its requests as they were.
+ */
+export function chosenAddProject(caps: Pick<Capabilities, "chooseProjectOnAdd">, projects: Pick<Project, "id" | "inbox_project">[], chosen: string | null, viewed: string | null): string | null {
+  if (!caps.chooseProjectOnAdd) return null;
+  return chosen !== null && projects.some((each) => each.id === chosen) ? chosen : startProjectId(projects, viewed);
+}
+
+/**
+ * The sources the connect screen offers in place of the one being connected:
+ * the others that are not in use. Google Tasks is left out until it can be
+ * used, as it has nothing to switch to before a sign-in and its setup is done.
+ */
+export function switchOptions(sources: SourceInfo[], kind: SourceInfo["kind"]): SourceInfo[] {
+  return sources.filter((each) => each.kind !== kind && !each.active && (each.kind !== "googletasks" || (each.connected && !each.setup)));
 }

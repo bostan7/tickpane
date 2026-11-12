@@ -79,6 +79,34 @@ pub fn checked(address: &str, app_scheme: Option<&str>) -> Result<Link, String> 
     Ok(Link(safe))
 }
 
+/// Whether an address is a page of Google Calendar, which "Open in Google
+/// Calendar" may open: https on calendar.google.com, or on www.google.com
+/// under /calendar/ (where Google's event links point). No user name, no
+/// port, no `..` in the path. `checked` still has to let it through.
+pub fn is_calendar_link(address: &str) -> bool {
+    let address = address.trim();
+    if address.is_empty() || address.len() > MAX_LENGTH || address.chars().any(|character| character.is_control() || character.is_whitespace()) {
+        return false;
+    }
+    let Some((scheme, rest)) = address.split_once("://") else {
+        return false;
+    };
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, after) = rest.split_at(host_end);
+    // A user name (`calendar.google.com@elsewhere`), a port or a backslash makes it some other place.
+    if !scheme.eq_ignore_ascii_case("https") || host.contains(['@', ':', '\\']) {
+        return false;
+    }
+    let path = &after[..after.find(['?', '#']).unwrap_or(after.len())];
+    if path.split('/').any(|segment| segment == ".." || segment == "." || segment.to_ascii_lowercase().contains("%2e")) {
+        return false;
+    }
+    if host.eq_ignore_ascii_case("calendar.google.com") {
+        return true;
+    }
+    host.eq_ignore_ascii_case("www.google.com") && path.starts_with("/calendar/")
+}
+
 /// What an address may hold as it is: letters, digits, and the punctuation
 /// that RFC 3986 gives a meaning to, the percent sign of an encoding among it.
 fn allowed_as_is(character: char) -> bool {
@@ -228,6 +256,47 @@ mod tests {
         // Allowing one app scheme allows no other, and web addresses stay allowed.
         assert!(checked("ms-settings://display", Some("todoist")).is_err());
         assert!(checked("https://app.todoist.com/app/task/1", Some("todoist")).is_ok());
+    }
+
+    #[test]
+    fn only_google_calendar_s_own_pages_count_as_event_links() {
+        for good in [
+            "https://www.google.com/calendar/event?eid=YWJjIHRpY2twYW5lLXRlc3RAZXhhbXBsZS5jb20",
+            "https://calendar.google.com/calendar/u/0/r/eventedit/abc",
+            "https://calendar.google.com/",
+            "https://calendar.google.com",
+            "HTTPS://WWW.GOOGLE.COM/calendar/event?eid=x",
+            "  https://Calendar.Google.com/calendar/event?eid=x  ",
+        ] {
+            assert!(is_calendar_link(good), "{good} should pass");
+            assert!(checked(good, None).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://www.google.com/calendar/event?eid=x",
+            "http://calendar.google.com/",
+            "https://www.google.com/maps/place/x",
+            "https://www.google.com/",
+            "https://www.google.com/calendarx/event",
+            "https://www.google.com?/calendar/event",
+            "https://www.google.com#/calendar/",
+            "https://google.com/calendar/event?eid=x",
+            "https://calendar.google.com.evil.example/calendar/event",
+            "https://evil.example/calendar.google.com/",
+            "https://calendar.google.com@evil.example/",
+            "https://user@calendar.google.com/",
+            "https://www.google.com@evil.example/calendar/event",
+            "https://calendar.google.com:8443/",
+            "https://www.google.com\\@evil.example/calendar/",
+            "https://www.google.com/calendar/../url?q=https://evil.example",
+            "https://www.google.com/calendar/%2E%2E/url?q=x",
+            "https://www.google.com/calendar/ event",
+            "https://www.google.com/calendar/ev\nent",
+            "javascript:alert(1)//calendar.google.com",
+            "calendar.google.com/calendar",
+            "",
+        ] {
+            assert!(!is_calendar_link(bad), "{bad:?} should be refused");
+        }
     }
 
     #[test]

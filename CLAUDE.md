@@ -2,10 +2,11 @@
 
 Tickpane is a Windows 11 desktop to-do widget. It is pinned directly above the
 desktop icons so it never covers the user's windows, and it shows the user's
-Todoist tasks. Stack: Tauri 2.11.6 (pinned) + Svelte 5 + TypeScript; Rust 1.89.
-All Todoist calls are made in Rust against API v1. Todoist is the single source
-of truth; the widget keeps only a cache. Branch `main`, private GitHub repo
-`bostan7/tickpane`.
+tasks from one source at a time (Todoist, Notion or Google Tasks), with Google
+Calendar events read-only beside them. Stack: Tauri 2.11.6 (pinned) + Svelte 5
++ TypeScript; Rust 1.89. All service calls are made in Rust. The service is
+the single source of truth; the widget keeps only a cache. Branch `main`,
+private GitHub repo `bostan7/tickpane`.
 
 The project memory (`MEMORY.md` and the notes it links) holds the decisions,
 measurements and history of each milestone. Read it before changing anything
@@ -14,16 +15,22 @@ brief.
 
 ## Safety rules (not negotiable, for sessions and subagents alike)
 
-- **The user's real Todoist and Notion accounts are connected.** Never
-  create, change, complete or restore tasks or pages in them by any route,
-  including the Todoist and Notion connectors. Test against the mocks only
-  (`tools/mock-todoist.mjs`, `tools/mock-notion.mjs`; see `/tickpane-test-rig`).
-- **Never ask for or handle a token.** Never read out, change or delete the
-  Credential Manager entries "Tickpane: Todoist API token" and "Tickpane:
-  Notion integration token". Listing entry *names* with `cmdkey /list` is fine.
-- **Never start a debug build without `TICKPANE_API_BASE` and
-  `TICKPANE_NOTION_API_BASE`** pointing at the mocks. Without them, the build
-  uses the real tokens and the real files.
+- **The user's real Todoist and Notion accounts are connected, and their
+  Google account may be signed in (Google Tasks and Google Calendar).** Never
+  create, change, complete or restore tasks, pages or events in them, and
+  never read their Google data, by any route, including the Todoist, Notion,
+  Gmail and Google Calendar connectors. Never open a real Google sign-in page
+  from a test. Test against the mocks only (`tools/mock-todoist.mjs`,
+  `tools/mock-notion.mjs`, `tools/mock-google.mjs`; see `/tickpane-test-rig`).
+- **Never ask for or handle a token or a client secret.** Never read out,
+  change or delete the Credential Manager entries "Tickpane: Todoist API
+  token", "Tickpane: Notion integration token", "Tickpane: Google OAuth
+  client" and "Tickpane: Google refresh token". Listing entry *names* with
+  `cmdkey /list` is fine.
+- **Never start a debug build without `TICKPANE_API_BASE`,
+  `TICKPANE_NOTION_API_BASE` and `TICKPANE_GOOGLE_API_BASE`** pointing at the
+  mocks. Without any of them, the build uses the real tokens and the real
+  files; with only some, the sources without a mock refuse every request.
 - **The user's copy is the installed one.** Its folder is the uninstall
   entry's `InstallLocation`; read it through WMI. The real Run value "Tickpane"
   starts it at sign-in.
@@ -74,10 +81,14 @@ brief.
   z-order or visibility. `quick_add.rs` alone shows or focuses the popup, and
   `settings_window.rs` the settings window. After touching any of these, run
   `tools\verify-pinning.ps1`; it must report `directly-above-host=True`.
-- Todoist is reached only from Rust (`todoist.rs`, `sync/`). The pages call
-  Tauri commands. Keep new source operations in that layer: a later milestone
-  puts a source interface (Todoist, Notion, Google Tasks) between the core and
-  Todoist.
+- Every service is reached only from Rust. The core (`sync.rs`, `sync/`)
+  talks to task services through the `Source` trait (`src-tauri/src/source/`:
+  Todoist, Notion, Google Tasks); Google sign-in is `src-tauri/src/google/`,
+  and Google Calendar's read-only events are `src-tauri/src/calendar.rs`. The
+  pages call Tauri commands. Keep service-specific rules out of `sync/`.
+- Never log, show or write to a file any token, authorization code, PKCE
+  verifier or client secret; they live only in Credential Manager (and access
+  tokens only in memory).
 - New UI takes colours and sizes from the variables in `src/app.css`, ready
   for installable skins.
 - New logic gets unit tests (vitest for `src/lib`, `#[cfg(test)]` in Rust).

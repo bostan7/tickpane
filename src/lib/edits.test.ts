@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { addMonths, clockOf, draftOf, draftProblem, dueInput, editFor, monthOf, monthWeeks, moveAllTo, parseTime, quickDay, rescheduleEdit, rescheduled } from "./edits";
+import { addMonths, clockOf, draftOf, draftProblem, dueInput, editFor, monthOf, monthWeeks, moveAllTo, noteLength, parseTime, quickDay, rescheduleEdit, rescheduled } from "./edits";
 import type { Due, Task } from "./todoist";
 
 // Monday 9 November 2026.
@@ -160,6 +160,7 @@ describe("saving an edit", () => {
       time: "09:00",
       level: 1,
       projectId: "home",
+      description: "",
     });
     expect(draftOf(task())).toMatchObject({ day: null, time: "", level: 4 });
   });
@@ -200,6 +201,53 @@ describe("saving an edit", () => {
     expect(draftProblem({ ...draft, time: "later" })).toMatch(/time/);
     expect(editFor(task(), { ...draft, content: "" }, TODAY)).toBeNull();
     expect(editFor(task(), { ...draft, content: "New name", time: "later" }, TODAY)).toBeNull();
+  });
+});
+
+describe("editing the notes (Google Tasks)", () => {
+  const before = task({ description: "Bring the card" });
+
+  it("never sends a description unless the source can edit it", () => {
+    const draft = { ...draftOf(before), description: "Something else entirely" };
+    expect(editFor(before, draft, TODAY)).toBeNull();
+    expect(editFor(before, { ...draft, content: "New name" }, TODAY)).toEqual({ id: "t1", content: "New name" });
+    expect(editFor(before, draft, TODAY, false)).toBeNull();
+  });
+
+  it("sends the notes only when they changed", () => {
+    expect(editFor(before, draftOf(before), TODAY, true)).toBeNull();
+    expect(editFor(before, { ...draftOf(before), description: "Bring the card\nand the form" }, TODAY, true)).toEqual({
+      id: "t1",
+      description: "Bring the card\nand the form",
+    });
+    expect(editFor(before, { ...draftOf(before), content: "New name" }, TODAY, true)).toEqual({ id: "t1", content: "New name" });
+  });
+
+  it("can clear the notes", () => {
+    expect(editFor(before, { ...draftOf(before), description: "" }, TODAY, true)).toEqual({ id: "t1", description: "" });
+  });
+
+  it("does not count a Windows-style line break as a change", () => {
+    const multi = task({ description: "one\r\ntwo" });
+    expect(draftOf(multi).description).toBe("one\ntwo");
+    expect(editFor(multi, draftOf(multi), TODAY, true)).toBeNull();
+  });
+
+  it("refuses notes over 8192 characters, only where they are edited", () => {
+    const long = { ...draftOf(before), description: "x".repeat(8193) };
+    expect(draftProblem(long, true)).toMatch(/are 1 character too long.*8192/);
+    expect(draftProblem({ ...long, description: "x".repeat(8200) }, true)).toMatch(/are 8 characters too long/);
+    expect(editFor(before, long, TODAY, true)).toBeNull();
+    expect(draftProblem(long)).toBeNull();
+    expect(editFor(before, { ...long, description: "x".repeat(8192) }, TODAY, true)).toEqual({ id: "t1", description: "x".repeat(8192) });
+  });
+
+  it("counts an emoji as one character, as the backend does", () => {
+    const emoji = "😀".repeat(5000);
+    expect(emoji.length).toBe(10000);
+    expect(noteLength(emoji)).toBe(5000);
+    expect(draftProblem({ ...draftOf(before), description: emoji }, true)).toBeNull();
+    expect(draftProblem({ ...draftOf(before), description: "😀".repeat(8193) }, true)).toMatch(/are 1 character too long/);
   });
 });
 

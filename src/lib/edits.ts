@@ -115,7 +115,18 @@ export interface Draft {
   /** 1 (P1, urgent) to 4, numbered the way the Todoist apps do. */
   level: 1 | 2 | 3 | 4;
   projectId: string | null;
+  /** The notes, as typed. Only used for a source whose descriptions can be edited. */
+  description: string;
 }
+
+/** The longest notes Google Tasks keeps, in characters. */
+export const MAX_DESCRIPTION = 8192;
+
+/** How many characters notes hold, counted as the backend counts them: an emoji is one, not two. */
+export const noteLength = (text: string): number => [...text].length;
+
+/** Line breaks the way a text box gives them, so that a Windows-style break is not a change. */
+const normalLines = (text: string) => text.replace(/\r\n?/g, "\n");
 
 export function draftOf(task: Task): Draft {
   const clock = clockOf(task.due);
@@ -125,26 +136,40 @@ export function draftOf(task: Task): Draft {
     time: clock ? clockText(clock) : "",
     level: priorityLevel(task),
     projectId: task.project_id,
+    description: normalLines(task.description ?? ""),
   };
 }
 
-/** Why the draft cannot be saved as it stands, or null if it can. */
-export function draftProblem(draft: Draft): string | null {
+/**
+ * Why the draft cannot be saved as it stands, or null if it can. With
+ * `editDescriptions`, notes over the limit are a problem too.
+ */
+export function draftProblem(draft: Draft, editDescriptions = false): string | null {
   if (draft.content.trim() === "") return "A task needs a name.";
   if (parseTime(draft.time) === undefined) return "That time is not clear. Try 14:30 or 2pm.";
+  if (editDescriptions && noteLength(draft.description) > MAX_DESCRIPTION) {
+    const over = noteLength(draft.description) - MAX_DESCRIPTION;
+    return `The notes are ${over} ${over === 1 ? "character" : "characters"} too long. Google Tasks keeps notes up to ${MAX_DESCRIPTION} characters.`;
+  }
   return null;
 }
 
 /**
  * What saving the draft has to change about the task: only the fields that
  * differ from it. Null when nothing does, or when the draft has a problem.
+ * The notes are looked at only with `editDescriptions` (Google Tasks): for
+ * Todoist and Notion the edit never has a `description`.
  */
-export function editFor(task: Task, draft: Draft, today: Day): TaskEdit | null {
-  if (draftProblem(draft) !== null) return null;
+export function editFor(task: Task, draft: Draft, today: Day, editDescriptions = false): TaskEdit | null {
+  if (draftProblem(draft, editDescriptions) !== null) return null;
 
   const edit: TaskEdit = { id: task.id };
   const content = draft.content.trim();
   if (content !== task.content) edit.content = content;
+  if (editDescriptions) {
+    const notes = normalLines(draft.description);
+    if (notes !== normalLines(task.description ?? "")) edit.description = notes;
+  }
   if (draft.level !== priorityLevel(task)) edit.priority = storedPriority(draft.level);
   if (draft.projectId !== null && draft.projectId !== task.project_id) edit.projectId = draft.projectId;
 

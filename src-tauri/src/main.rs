@@ -6,10 +6,12 @@ compile_error!("Tickpane only runs on Windows.");
 
 mod app;
 mod autostart;
+mod calendar;
 mod credentials;
 mod desktop_pin;
 mod effects;
 mod geometry;
+mod google;
 mod hotkey;
 mod links;
 mod notion;
@@ -27,12 +29,17 @@ mod todoist;
 mod tray;
 mod win;
 
+use std::sync::Arc;
 use std::time::Duration;
 
-use tauri::{AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
+use tauri::{AppHandle, Emitter, Manager, RunEvent, WebviewUrl, WebviewWindowBuilder, WindowEvent};
 
+use crate::calendar::CalendarEngine;
+use crate::google::calendar::CalendarInfo;
+use crate::google::oauth::{self, GoogleSignIn, Outcome, SignInState};
+use crate::google::GoogleAuth;
 use crate::reminders::Reminders;
-use crate::source::model::{DueInput, Task};
+use crate::source::model::{DueInput, Project, Task};
 use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema};
 use crate::source::SourceKind;
 use crate::sync::SyncEngine;
@@ -47,6 +54,8 @@ const QUIT_SWITCH: &str = "--quit";
 /// Credential Manager, with the code Disconnect uses, and exits. For the
 /// uninstaller, when the user asks for Tickpane's data to be removed too.
 const REMOVE_TOKEN_SWITCH: &str = "--remove-token";
+/// Tells the pages how a Google sign-in ended (`GoogleSignIn`).
+const GOOGLE_SIGN_IN_EVENT: &str = "google-sign-in";
 
 #[tauri::command]
 fn get_ui_state(app: AppHandle) -> app::UiState {
@@ -66,6 +75,13 @@ fn widget_ready(app: AppHandle) {
 #[tauri::command]
 fn get_data(app: AppHandle) -> sync::DataBundle {
     app.state::<SyncEngine>().bundle()
+}
+
+/// The projects (task lists) alone, for quick add's list chooser: a small
+/// answer, where `get_data` carries every task.
+#[tauri::command]
+fn get_projects(app: AppHandle) -> Vec<Project> {
+    app.state::<SyncEngine>().projects()
 }
 
 /// Makes `kind` the source of the tasks. Tasks ticked in the last few seconds
@@ -95,6 +111,10 @@ async fn connect_todoist(app: AppHandle, token: String) -> Result<(), String> {
 }
 
 async fn connect(app: AppHandle, kind: SourceKind, token: String) -> Result<(), String> {
+    // Google Tasks' secret is the Google sign-in, which only `google_sign_in` makes.
+    if kind == SourceKind::GoogleTasks {
+        return Err("Sign in with Google in Settings → Google.".to_string());
+    }
     app.state::<SyncEngine>().connect_source(&app, kind, token).await?;
     // The pages show which sources are connected.
     let handle = app.clone();
@@ -119,21 +139,141 @@ async fn disconnect(app: AppHandle) -> Result<Option<String>, String> {
 }
 
 async fn forget_account(app: AppHandle, kind: SourceKind) -> Result<Option<String>, String> {
+    // For Google Tasks this is signing out of Google: the ticked tasks are
+    // sent, the sign-in is revoked at Google and its entry and the Google
+    // Tasks cache are removed (`GoogleTasksSource::forget_account`).
     let (note, was_active) = app.state::<SyncEngine>().disconnect_source(&app, kind).await?;
-    // The settings and the widget window belong to the main thread.
-    let handle = app.clone();
     if was_active {
         app.state::<Reminders>().forget();
-        app.run_on_main_thread(move || app::after_disconnect(&handle)).map_err(|error| error.to_string())?;
-    } else {
-        app.run_on_main_thread(move || app::broadcast(&handle)).map_err(|error| error.to_string())?;
     }
+    // The settings and the widget window belong to the main thread.
+    let handle = app.clone();
+    let google = kind == SourceKind::GoogleTasks;
+    app.run_on_main_thread(move || {
+        if was_active {
+            app::after_disconnect(&handle);
+        }
+        if google {
+            app::after_google_sign_out(&handle);
+        } else if !was_active {
+            app::broadcast(&handle);
+        }
+    })
+    .map_err(|error| error.to_string())?;
     Ok(note)
 }
 
+/// Saves the user's own OAuth client (a "Desktop app" client from Google
+/// Cloud) in Credential Manager. Refused while signed in. The error is a
+/// message for the user.
+#[tauri::command]
+fn google_save_client(app: AppHandle, client_id: String, client_secret: String) -> Result<(), String> {
+    app.state::<Arc<GoogleAuth>>().save_client(&client_id, &client_secret)
+}
+
+/// Forgets the saved OAuth client. Refused while signed in.
+#[tauri::command]
+fn google_forget_client(app: AppHandle) -> Result<(), String> {
+    app.state::<Arc<GoogleAuth>>().forget_client()
+}
+
+/// Starts a Google sign-in for Tasks, Calendar or both: the consent page
+/// opens in the browser and the address of it is returned, to offer opening
+/// it again. How it ends comes as `google-sign-in`. The error is a message
+/// for the user.
+#[tauri::command]
+async fn google_sign_in(app: AppHandle, tasks: bool, calendar: bool) -> Result<String, String> {
+    let google = app.state::<Arc<GoogleAuth>>().inner().clone();
+    let pending = oauth::SignIn::start(google, tasks, calendar).await?;
+    let url = pending.url().to_string();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move { finish_google_sign_in(handle, pending).await });
+    // A test run opens nothing: it says on the console what it would have opened.
+    match links::checked(&url, None) {
+        Ok(link) => {
+            if let Err(error) = links::open(link).await {
+                eprintln!("google: the sign-in page could not be opened ({error})");
+            }
+        }
+        Err(error) => eprintln!("google: the sign-in page is not an address to open ({error})"),
+    }
+    Ok(url)
+}
+
+/// Waits for the browser's answer, then hands the sign-in to Google Tasks
+/// and the calendar and tells the pages how it ended.
+async fn finish_google_sign_in(app: AppHandle, pending: oauth::SignIn) {
+    let asked = pending.asked();
+    let ended = match pending.finish().await {
+        Outcome::Done(done) => {
+            // Google Tasks takes the new sign-in whether or not it may read
+            // tasks with it; what stands in its way is said when Tasks was ticked.
+            let problem = app.state::<SyncEngine>().take_secret(&app, SourceKind::GoogleTasks, done.secret).await;
+            let handle = app.clone();
+            if let Err(error) = app.run_on_main_thread(move || app::after_google_sign_in(&handle)) {
+                eprintln!("google: {error}");
+            }
+            GoogleSignIn { state: SignInState::Done, message: problem.filter(|_| asked.tasks), tasks_allowed: done.granted.tasks, calendar_allowed: done.granted.calendar }
+        }
+        Outcome::Failed(message) => GoogleSignIn { state: SignInState::Failed, message: Some(message), tasks_allowed: false, calendar_allowed: false },
+        Outcome::Cancelled => GoogleSignIn { state: SignInState::Cancelled, message: None, tasks_allowed: false, calendar_allowed: false },
+        // Another sign-in took its place, and will say how it ends.
+        Outcome::Superseded => return,
+    };
+    if let Err(error) = app.emit(GOOGLE_SIGN_IN_EVENT, ended) {
+        eprintln!("could not send {GOOGLE_SIGN_IN_EVENT} to the pages: {error}");
+    }
+}
+
+/// Stops a Google sign-in that is waiting for the browser.
+#[tauri::command]
+fn google_cancel_sign_in(app: AppHandle) {
+    app.state::<Arc<GoogleAuth>>().cancel_sign_in();
+}
+
+/// Signs out of Google, the same as Disconnect on the Google Tasks card:
+/// tasks just ticked are sent first, the sign-in is revoked at Google when it
+/// can be, and the sign-in and the copies on this PC are removed. The OAuth
+/// client stays. Returns a note when something did not go cleanly.
+#[tauri::command]
+async fn google_sign_out(app: AppHandle) -> Result<Option<String>, String> {
+    forget_account(app, SourceKind::GoogleTasks).await
+}
+
+/// Chooses the calendars whose events the widget shows, by id; they are read in full now.
+#[tauri::command]
+fn set_google_calendars(app: AppHandle, ids: Vec<String>) {
+    app::set_google_calendars(&app, ids);
+}
+
+/// The user's calendars, read from Google now, with which are chosen. The
+/// error is a message for the user.
+#[tauri::command]
+async fn google_calendars(app: AppHandle) -> Result<Vec<CalendarInfo>, String> {
+    let calendar = app.state::<CalendarEngine>();
+    calendar.calendars(&app).await
+}
+
+/// The calendar events the widget shows, and how reading them goes.
+#[tauri::command]
+fn get_calendar_events(app: AppHandle) -> calendar::CalendarData {
+    app.state::<CalendarEngine>().data()
+}
+
+/// Opens an event in Google Calendar in the browser: only an event the
+/// widget holds, and only at a Google Calendar address. The error is a
+/// message for the user.
+#[tauri::command]
+async fn open_event(app: AppHandle, key: String) -> Result<(), String> {
+    let link = app.state::<CalendarEngine>().event_link(&key)?;
+    links::open(links::checked(&link, None)?).await
+}
+
+/// The widget's Refresh: the tasks, and the calendar (at most every 30 seconds).
 #[tauri::command]
 fn refresh(app: AppHandle) {
     app.state::<SyncEngine>().refresh();
+    app.state::<CalendarEngine>().refresh();
 }
 
 /// Hides the task as done; Todoist is told a few seconds later unless `undo_complete` comes first.
@@ -482,6 +622,7 @@ fn main() {
             set_locked,
             widget_ready,
             get_data,
+            get_projects,
             set_source,
             connect_source,
             connect_todoist,
@@ -492,6 +633,15 @@ fn main() {
             notion_schema,
             get_notion_mapping,
             set_notion_mapping,
+            google_save_client,
+            google_forget_client,
+            google_sign_in,
+            google_cancel_sign_in,
+            google_sign_out,
+            set_google_calendars,
+            google_calendars,
+            get_calendar_events,
+            open_event,
             refresh,
             complete_task,
             undo_complete,
@@ -588,9 +738,10 @@ fn main() {
         });
 }
 
-/// For `--remove-token`: every source's token of this build's mode. The exit
-/// code tells the uninstaller how it went: 0 when no token is saved any more,
-/// 1 when Credential Manager refused to remove one of them.
+/// For `--remove-token`: every source's token of this build's mode, the
+/// Google sign-in and the Google OAuth client among them. The exit code tells
+/// the uninstaller how it went: 0 when no token is saved any more, 1 when
+/// Credential Manager refused to remove one of them.
 fn remove_token() -> i32 {
     let targets = credentials::removal_targets(source::mock_mode());
     match credentials::remove_all(&credentials::CredentialManager, &targets) {
@@ -644,12 +795,30 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let locked = loaded.settings.locked;
     let (reminders_on, reminder_lead) = (loaded.settings.reminders, loaded.settings.reminder_lead);
 
+    // The Google sign-in, for Google Tasks and the calendar, kept in the same
+    // Credential Manager the engine uses. Whatever it changes, the pages are told.
+    let google = Arc::new(GoogleAuth::new(Arc::new(credentials::CredentialManager), source::mock_mode())?);
+    let listener_app = app.clone();
+    google.on_change(move || {
+        let handle = listener_app.clone();
+        let _ = listener_app.run_on_main_thread(move || {
+            if handle.try_state::<app::AppState>().is_some() && handle.try_state::<SyncEngine>().is_some() {
+                app::broadcast(&handle);
+            }
+        });
+    });
+    app.manage(google.clone());
+    // Google Calendar's events, read-only, beside whatever source is in use;
+    // its cache (`calendar::CACHE_FILE`) is in the cache folder too.
+    app.manage(CalendarEngine::new(google.clone(), &cache_dir, loaded.settings.google.calendars.clone()));
+
     // Each source's cache file is in the cache folder (`SourceKind::cache_file`).
     let engine = SyncEngine::new(
         cache_dir.clone(),
         loaded.settings.source,
         loaded.settings.view.filter_query(),
         loaded.settings.notion.mapping.clone(),
+        google,
     )?;
     app.manage(engine);
     app.manage(app::AppState::new(loaded, settings_path, skins_dir, skin));
@@ -697,6 +866,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     autostart::repair();
 
     sync::start(app);
+    calendar::start(app);
     app::reveal_after(app, REVEAL_TIMEOUT);
     Ok(())
 }

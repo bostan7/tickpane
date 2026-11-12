@@ -6,13 +6,17 @@ import {
   addProjectId,
   addTitle,
   capabilitiesOf,
+  chosenAddProject,
   effectiveView,
   quickAddHint,
   repeatRule,
   shownLevel,
   showsDescription,
   sourceNameOf,
+  startProjectId,
+  switchOptions,
   TODOIST_CAPABILITIES,
+  viewedProjectId,
   viewOptions,
 } from "./source";
 import { EMPTY_DATA, type Project, type Task, type TaskData } from "./todoist";
@@ -29,9 +33,11 @@ const NOTION: Capabilities = {
   naturalLanguageAdd: false,
   completedToday: true,
   filters: false,
+  editDescriptions: false,
+  chooseProjectOnAdd: false,
 };
 
-const notion = (caps: Partial<Capabilities> = {}): SourceInfo => ({
+const notion =(caps: Partial<Capabilities> = {}): SourceInfo => ({
   kind: "notion",
   name: "Notion",
   capabilities: { ...NOTION, ...caps },
@@ -229,5 +235,71 @@ describe("the due date of a task added from the date field", () => {
     expect(addBoxDue("2026-11-12", "9:30", today, false).due).toEqual({ date: "2026-11-12" });
     expect(addBoxDue(null, "9:30", today, false).due).toBeNull();
     expect(addBoxDue(null, "soonish", today, false).problem).toBeNull();
+  });
+});
+
+describe("choosing the list when adding (Google Tasks)", () => {
+  const lists = [
+    { id: "a", inbox_project: false },
+    { id: "b", inbox_project: true },
+    { id: "c", inbox_project: false },
+  ];
+  const GOOGLE: Capabilities = { ...NOTION, projects: true, chooseProjectOnAdd: true, timesOfDay: false, editDescriptions: true };
+
+  it("starts on the list being viewed, else the default one, else the first", () => {
+    expect(startProjectId(lists, "c")).toBe("c");
+    expect(startProjectId(lists, null)).toBe("b");
+    expect(startProjectId(lists, "gone")).toBe("b");
+    expect(
+      startProjectId(
+        [
+          { id: "x", inbox_project: false },
+          { id: "y", inbox_project: false },
+        ],
+        null,
+      ),
+    ).toBe("x");
+    expect(startProjectId([], "c")).toBeNull();
+  });
+
+  it("reads the viewed project from the view", () => {
+    expect(viewedProjectId({ kind: "project", projectId: "c" })).toBe("c");
+    expect(viewedProjectId({ kind: "today" })).toBeNull();
+  });
+
+  it("keeps a choice that is still there, else starts again", () => {
+    expect(chosenAddProject(GOOGLE, lists, "a", "c")).toBe("a");
+    expect(chosenAddProject(GOOGLE, lists, "deleted", "c")).toBe("c");
+    expect(chosenAddProject(GOOGLE, lists, null, null)).toBe("b");
+  });
+
+  it("offers no list for Todoist or Notion, so their add requests stay as they are", () => {
+    expect(chosenAddProject(TODOIST_CAPABILITIES, lists, "a", "c")).toBeNull();
+    expect(chosenAddProject(NOTION, lists, "a", "c")).toBeNull();
+  });
+});
+
+describe("the sources the connect screen switches to", () => {
+  const info = (kind: SourceInfo["kind"], fields: Partial<SourceInfo> = {}): SourceInfo => ({
+    kind,
+    name: kind,
+    capabilities: TODOIST_CAPABILITIES,
+    tokenEntry: "",
+    connected: false,
+    active: false,
+    setup: null,
+    ...fields,
+  });
+
+  it("offers the other sources, not the one in use or the one being connected", () => {
+    const all = [info("todoist", { active: true }), info("notion"), info("googletasks", { connected: true })];
+    expect(switchOptions(all, "todoist").map((each) => each.kind)).toEqual(["notion", "googletasks"]);
+    expect(switchOptions(all, "notion").map((each) => each.kind)).toEqual(["googletasks"]);
+  });
+
+  it("leaves Google Tasks out until it is signed in and needs no setup", () => {
+    const base = [info("todoist", { active: true }), info("notion", { connected: true })];
+    expect(switchOptions([...base, info("googletasks")], "todoist").map((each) => each.kind)).toEqual(["notion"]);
+    expect(switchOptions([...base, info("googletasks", { connected: true, setup: "Turn the API on." })], "todoist").map((each) => each.kind)).toEqual(["notion"]);
   });
 });

@@ -27,9 +27,13 @@ pub trait SecretStore: Send + Sync {
     fn delete(&self, target: &str) -> Result<(), String>;
 }
 
-/// The entries `--remove-token` removes: every source's, of the build's mode.
+/// The entries `--remove-token` removes: every source's (the Google sign-in
+/// is Google Tasks'), and the Google OAuth client, of the build's mode. It
+/// does not revoke the Google sign-in: an uninstall goes without the network.
 pub fn removal_targets(mock: bool) -> Vec<&'static str> {
-    SourceKind::ALL.iter().map(|kind| kind.credential_target(mock)).collect()
+    let mut targets: Vec<&'static str> = SourceKind::ALL.iter().map(|kind| kind.credential_target(mock)).collect();
+    targets.push(crate::google::client_entry(mock));
+    targets
 }
 
 /// Removes every entry in `targets`, going on past one that cannot be
@@ -182,19 +186,34 @@ mod tests {
 
     #[test]
     fn removing_the_tokens_takes_every_source_s_entry_of_the_build_s_mode() {
-        assert_eq!(removal_targets(false), ["Tickpane: Todoist API token", "Tickpane: Notion integration token"]);
-        assert_eq!(removal_targets(true), ["Tickpane (mock API): Todoist API token", "Tickpane (mock API): Notion integration token"]);
+        assert_eq!(
+            removal_targets(false),
+            ["Tickpane: Todoist API token", "Tickpane: Notion integration token", "Tickpane: Google refresh token", "Tickpane: Google OAuth client"]
+        );
+        assert_eq!(
+            removal_targets(true),
+            [
+                "Tickpane (mock API): Todoist API token",
+                "Tickpane (mock API): Notion integration token",
+                "Tickpane (mock API): Google refresh token",
+                "Tickpane (mock API): Google OAuth client"
+            ]
+        );
 
         let store = MemoryStore::default();
         let targets = removal_targets(true);
-        store.put(targets[0], "todoist-secret");
-        store.put(targets[1], "notion-secret");
+        for (target, secret) in targets.iter().zip(["todoist-secret", "notion-secret", "google-sign-in", "google-client"]) {
+            store.put(target, secret);
+        }
         // An entry of the other mode is not this run's to remove.
         store.put("Tickpane: Todoist API token", "kept");
+        store.put("Tickpane: Google OAuth client", "kept");
         assert_eq!(remove_all(&store, &targets), Ok(()));
-        assert_eq!(store.secret(targets[0]), None);
-        assert_eq!(store.secret(targets[1]), None);
+        for target in &targets {
+            assert_eq!(store.secret(target), None, "{target}");
+        }
         assert_eq!(store.secret("Tickpane: Todoist API token").as_deref(), Some("kept"));
+        assert_eq!(store.secret("Tickpane: Google OAuth client").as_deref(), Some("kept"));
         // With none saved any more, removing again is still a success.
         assert_eq!(remove_all(&store, &targets), Ok(()));
     }
@@ -209,6 +228,7 @@ mod tests {
         let failed = remove_all(&store, &targets).unwrap_err();
         assert_eq!(failed, ["could not remove the token from Credential Manager (error 5)"]);
         assert_eq!(store.secret(targets[1]), None);
-        assert_eq!(store.log(), [format!("delete {}", targets[0]), format!("delete {}", targets[1])]);
+        let expected: Vec<String> = targets.iter().map(|target| format!("delete {target}")).collect();
+        assert_eq!(store.log(), expected);
     }
 }

@@ -20,12 +20,14 @@ use crate::source::{Change, ChangeKind, NewTask};
 
 const TODOIST_SECRET: &str = "todoist-secret";
 const NOTION_SECRET: &str = "notion-secret";
+const GOOGLE_SECRET: &str = "google-secret";
 const NOTICE_EVENT: &str = "task-notice";
 
 struct Rig {
     app: App<MockRuntime>,
     todoist: Arc<FakeSource>,
     notion: Arc<FakeSource>,
+    google: Arc<FakeSource>,
     secrets: Arc<MemoryStore>,
     dir: PathBuf,
     events: Arc<Mutex<Vec<(String, Value)>>>,
@@ -41,6 +43,7 @@ fn secret_of(kind: SourceKind) -> &'static str {
     match kind {
         SourceKind::Todoist => TODOIST_SECRET,
         SourceKind::Notion => NOTION_SECRET,
+        SourceKind::GoogleTasks => GOOGLE_SECRET,
     }
 }
 
@@ -82,7 +85,8 @@ fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timin
     }
     let todoist = Arc::new(FakeSource::new(SourceKind::Todoist, TODOIST_SECRET));
     let notion = Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET));
-    let sources = Sources::of(todoist.clone(), notion.clone());
+    let google = Arc::new(FakeSource::plain(SourceKind::GoogleTasks, GOOGLE_SECRET));
+    let sources = Sources::of(todoist.clone(), notion.clone(), google.clone());
     let engine = SyncEngine::with_parts(sources, secrets.clone(), true, dir.clone(), active, None, timings);
 
     let app = mock_app();
@@ -95,7 +99,7 @@ fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timin
             events.lock().unwrap().push((name.to_string(), payload));
         });
     }
-    Rig { app, todoist, notion, secrets, dir, events }
+    Rig { app, todoist, notion, google, secrets, dir, events }
 }
 
 /// An engine connected to `kind`, whose service holds `tasks`, and synced once.
@@ -128,6 +132,7 @@ impl Rig {
         match kind {
             SourceKind::Todoist => &self.todoist,
             SourceKind::Notion => &self.notion,
+            SourceKind::GoogleTasks => &self.google,
         }
     }
 
@@ -417,7 +422,10 @@ fn switching_sends_the_ticks_and_leaves_the_other_source_alone_and_back_again_sh
         engine.cycle(app).await;
         assert_eq!(rig.shown(), ["Ticked just now", "Todoist task"]);
         let infos = engine.source_infos();
-        assert_eq!(infos.iter().map(|info| (info.kind, info.connected, info.active)).collect::<Vec<_>>(), [(SourceKind::Todoist, true, true), (SourceKind::Notion, true, false)]);
+        assert_eq!(
+            infos.iter().map(|info| (info.kind, info.connected, info.active)).collect::<Vec<_>>(),
+            [(SourceKind::Todoist, true, true), (SourceKind::Notion, true, false), (SourceKind::GoogleTasks, false, false)]
+        );
         assert_eq!(infos[1].token_entry, "Tickpane (mock API): Notion integration token");
         assert_eq!(engine.token_entry(), "Tickpane (mock API): Todoist API token");
 
@@ -963,4 +971,199 @@ fn a_change_the_source_turns_down_itself_is_not_blamed_on_the_service() {
         let unchanged = engine.update_many(app, vec![edit(json!({ "id": "n1", "priority": 3 }))]).await.unwrap();
         assert_eq!(unchanged, [Unchanged { id: "n1".into(), name: "Notion page".into(), reason: "No option of “Priority” stands for P2.".into() }]);
     });
+}
+
+// ---------------------------------------------------------------- Google Tasks
+
+#[test]
+fn a_source_that_refuses_the_switch_is_not_put_in_use() {
+    let rig = connected("switch-refused", SourceKind::Todoist, &[("t1", "Todoist task")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    let reason = "Google Tasks was not allowed when you signed in. Sign in with Google again and leave Tasks ticked.";
+    rig.google.refuse_switch(reason);
+    rig.secrets.put(entry(SourceKind::GoogleTasks), GOOGLE_SECRET);
+    run(async {
+        assert_eq!(engine.set_source(app, SourceKind::GoogleTasks).await.unwrap_err(), reason);
+        // Nothing changed: the same source, the same tasks, and nothing asked of Google Tasks.
+        assert_eq!(engine.active_kind(), SourceKind::Todoist);
+        assert_eq!(rig.shown(), ["Todoist task"]);
+        assert_eq!(engine.bundle().status.auth, Auth::Ok);
+        assert!(rig.google.calls().is_empty());
+    });
+}
+
+#[test]
+fn disconnecting_ends_the_account_with_its_source_before_the_secret_goes() {
+    let rig = connected_with("forget-account", SourceKind::GoogleTasks, &[("g1", "Google task")], patient());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // A source that cannot end the account stops the disconnect, and nothing more changes.
+        rig.google.answer_forget(Err("Could not remove the sign-in.".into()));
+        assert_eq!(engine.disconnect_source(app, SourceKind::GoogleTasks).await.unwrap_err(), "Could not remove the sign-in.");
+        assert_eq!(rig.secrets.secret(entry(SourceKind::GoogleTasks)).as_deref(), Some(GOOGLE_SECRET));
+        assert_eq!(rig.shown(), ["Google task"]);
+
+        // Its note comes after the one about ticked tasks that could not be sent.
+        engine.complete(app, "g1".into()).unwrap();
+        rig.google.fail(Op::Send, ApiError::Network("no connection".into()));
+        rig.google.answer_forget(Ok(Some("Signed out on this PC.".into())));
+        let (note, active) = engine.disconnect_source(app, SourceKind::GoogleTasks).await.unwrap();
+        assert!(active);
+        assert_eq!(
+            note.as_deref(),
+            Some("1 ticked task could not be sent to Google Tasks before it was disconnected, so it is still open there. Signed out on this PC.")
+        );
+        // The source was given the secret in use; it and the copy are gone.
+        assert_eq!(rig.google.forgotten(), [Some(GOOGLE_SECRET.to_string()), Some(GOOGLE_SECRET.to_string())]);
+        assert_eq!(rig.secrets.secret(entry(SourceKind::GoogleTasks)), None);
+        assert!(!rig.cache(SourceKind::GoogleTasks).exists());
+        assert_eq!(engine.bundle().status.auth, Auth::Missing);
+
+        // Not in use: the saved secret is handed over, or none when there is none.
+        rig.secrets.put(entry(SourceKind::GoogleTasks), GOOGLE_SECRET);
+        rig.google.answer_forget(Ok(None));
+        engine.connect_source(app, SourceKind::Todoist, TODOIST_SECRET.into()).await.unwrap();
+        engine.set_source(app, SourceKind::Todoist).await.unwrap();
+        assert_eq!(engine.disconnect_source(app, SourceKind::GoogleTasks).await.unwrap(), (None, false));
+        assert_eq!(engine.disconnect_source(app, SourceKind::GoogleTasks).await.unwrap(), (None, false));
+        assert_eq!(rig.google.forgotten()[2..], [Some(GOOGLE_SECRET.to_string()), None]);
+        assert_eq!(engine.active_kind(), SourceKind::Todoist);
+    });
+}
+
+/// An engine with the real Google Tasks source on a scripted Google, its
+/// sign-in (with `scope`) in the same store in memory as the other secrets.
+struct GoogleRig {
+    app: App<MockRuntime>,
+    secrets: Arc<MemoryStore>,
+    script: Arc<crate::google::http::script::Script>,
+    auth: Arc<GoogleAuth>,
+    todoist: Arc<FakeSource>,
+    dir: PathBuf,
+}
+
+impl Drop for GoogleRig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn google_rig(name: &str, active: SourceKind, script: crate::google::http::script::Script, scope: Option<&str>) -> GoogleRig {
+    use crate::google::http::script::{self, Script};
+    use crate::google::http::Method;
+    let dir = std::env::temp_dir().join(format!("tickpane-engine-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let script: Arc<Script> = Arc::new(script.on(Method::Post, "/token", vec![script::access("access-1")]));
+    let secrets = crate::google::testing::store(scope.map(|scope| ("refresh-1", scope)));
+    secrets.put(entry(SourceKind::Todoist), TODOIST_SECRET);
+    let auth = crate::google::testing::auth(&secrets, &script);
+    let todoist = Arc::new(FakeSource::new(SourceKind::Todoist, TODOIST_SECRET));
+    todoist.put(fake::task("t1", "Todoist task"));
+    let google = Arc::new(crate::source::google_tasks::GoogleTasksSource::new(auth.clone()));
+    let sources = Sources::of(todoist.clone(), Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET)), google);
+    let app = mock_app();
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), true, dir.clone(), active, None, patient()));
+    GoogleRig { app, secrets, script, auth, todoist, dir }
+}
+
+fn google_lists() -> crate::google::http::script::Script {
+    use crate::google::http::script::{self, Script};
+    use crate::google::http::Method;
+    Script::new()
+        .on(Method::Get, "/tasks/v1/users/@me/lists", vec![script::ok(json!({ "items": [{ "id": "l1", "title": "My Tasks" }] }))])
+        .on(Method::Get, "/tasks/v1/lists/l1/tasks", vec![script::ok(json!({ "items": [{ "id": "g1", "title": "Google task", "status": "needsAction" }] }))])
+}
+
+#[test]
+fn signing_out_of_google_sends_the_ticks_then_revokes_then_removes_the_sign_in_and_the_copy() {
+    use crate::google::http::script;
+    use crate::google::http::Method;
+    let lists = google_lists()
+        .on(Method::Patch, "/tasks/v1/lists/l1/tasks/g1", vec![script::ok(json!({ "id": "g1", "title": "Google task", "status": "completed" }))])
+        .on(Method::Post, "/revoke", vec![script::ok(json!({}))]);
+    let rig = google_rig("google-sign-out", SourceKind::GoogleTasks, lists, Some(crate::google::TASKS_SCOPE));
+    let (engine, app) = (rig.app.state::<SyncEngine>(), rig.app.handle());
+    run(async {
+        engine.cycle(app).await;
+        assert!(rig.dir.join(SourceKind::GoogleTasks.cache_file()).exists());
+        engine.complete(app, "g1".into()).unwrap();
+        let (note, active) = engine.disconnect_source(app, SourceKind::GoogleTasks).await.unwrap();
+        assert_eq!((note, active), (None, true));
+    });
+    // The tick went out before the sign-in was revoked (the engine may read the done list meanwhile).
+    let paths = rig.script.paths();
+    let patch = paths.iter().position(|path| path == "Patch /tasks/v1/lists/l1/tasks/g1").expect("the tick was sent");
+    let revoke = paths.iter().position(|path| path == "Post /revoke").expect("the sign-in was revoked");
+    assert!(patch < revoke, "{paths:?}");
+    assert_eq!(rig.script.sent()[revoke].form("token"), Some("refresh-1"));
+    // The sign-in and the Google Tasks copy are gone; the OAuth client and Todoist stay.
+    assert_eq!(rig.secrets.secret(crate::google::sign_in_entry(true)), None);
+    assert!(rig.secrets.secret(crate::google::client_entry(true)).is_some());
+    assert_eq!(rig.secrets.secret(entry(SourceKind::Todoist)).as_deref(), Some(TODOIST_SECRET));
+    assert!(!rig.dir.join(SourceKind::GoogleTasks.cache_file()).exists());
+    assert!(!rig.auth.status().signed_in);
+    assert_eq!(rig.app.state::<SyncEngine>().bundle().status.auth, Auth::Missing);
+}
+
+#[test]
+fn signing_out_of_google_that_cannot_be_reached_says_so_and_signs_out_here() {
+    use crate::google::http::Method;
+    let script = crate::google::http::script::Script::new().on_results(Method::Post, "/revoke", vec![Err("no connection".into())]);
+    let rig = google_rig("google-sign-out-offline", SourceKind::Todoist, script, Some(crate::google::TASKS_SCOPE));
+    let (engine, app) = (rig.app.state::<SyncEngine>(), rig.app.handle());
+    let (note, active) = run(engine.disconnect_source(app, SourceKind::GoogleTasks)).unwrap();
+    assert!(!active);
+    assert_eq!(note.as_deref(), Some(crate::google::REVOKE_FAILED));
+    assert_eq!(rig.secrets.secret(crate::google::sign_in_entry(true)), None);
+    assert!(rig.secrets.secret(crate::google::client_entry(true)).is_some());
+    assert!(!engine.source_infos()[2].connected);
+}
+
+#[test]
+fn switching_to_google_tasks_signed_in_without_tasks_is_refused_with_what_to_do() {
+    use crate::google::{CALENDAR_EVENTS_SCOPE, CALENDAR_LIST_SCOPE};
+    let scope = format!("{CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE}");
+    let rig = google_rig("google-not-allowed", SourceKind::Todoist, google_lists(), Some(&scope));
+    let (engine, app) = (rig.app.state::<SyncEngine>(), rig.app.handle());
+    let not_allowed = "Google Tasks was not allowed when you signed in. Sign in with Google again and leave Tasks ticked.";
+    run(async {
+        engine.cycle(app).await;
+        assert_eq!(engine.set_source(app, SourceKind::GoogleTasks).await.unwrap_err(), not_allowed);
+        assert_eq!(engine.active_kind(), SourceKind::Todoist);
+    });
+    let google = &engine.source_infos()[2];
+    assert_eq!((google.kind, google.name, google.connected), (SourceKind::GoogleTasks, "Google Tasks", true));
+    assert_eq!(google.setup.as_deref(), Some(not_allowed));
+    assert!(google.capabilities.edit_descriptions && google.capabilities.choose_project_on_add);
+    // Nothing was asked of Google.
+    assert!(rig.script.sent().is_empty());
+    assert!(!rig.todoist.calls().is_empty());
+}
+
+#[test]
+fn a_google_sign_in_is_put_in_use_with_its_tasks_or_with_what_stands_in_the_way() {
+    use crate::google::{CALENDAR_EVENTS_SCOPE, CALENDAR_LIST_SCOPE, TASKS_SCOPE};
+    // Signed in for the first time while Google Tasks is the source: its tasks show at once.
+    let rig = google_rig("google-take", SourceKind::GoogleTasks, google_lists(), None);
+    let (engine, app) = (rig.app.state::<SyncEngine>(), rig.app.handle());
+    assert_eq!(engine.bundle().status.auth, Auth::Missing);
+    let secret = crate::google::testing::entry("refresh-1", TASKS_SCOPE);
+    rig.secrets.put(crate::google::sign_in_entry(true), &secret);
+    assert_eq!(run(engine.take_secret(app, SourceKind::GoogleTasks, secret.clone())), None);
+    let bundle = engine.bundle();
+    assert_eq!((bundle.status.auth, bundle.status.has_snapshot), (Auth::Ok, true));
+    let names: Vec<&str> = bundle.data.snapshot.tasks.iter().map(|task| task.content.as_str()).collect();
+    assert_eq!(names, ["Google task"]);
+    assert!(engine.source_infos()[2].connected);
+    // The secret was saved by the sign-in, not again here.
+    assert!(!rig.secrets.log().iter().any(|each| each == &format!("save {}", crate::google::sign_in_entry(true))));
+
+    // Signed in again for the calendar only: in use all the same, saying why the tasks cannot be read.
+    let calendar = crate::google::testing::entry("refresh-2", &format!("{CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE}"));
+    let problem = run(engine.take_secret(app, SourceKind::GoogleTasks, calendar)).unwrap();
+    assert_eq!(problem, "Google Tasks was not allowed when you signed in. Sign in with Google again and leave Tasks ticked.");
+    assert!(!engine.bundle().status.has_snapshot);
+    assert_eq!(run(engine.cycle(app)), WAIT_FOR_SETUP);
+    assert_eq!(engine.bundle().status.setup.as_deref(), Some(problem.as_str()));
 }

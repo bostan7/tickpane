@@ -246,7 +246,7 @@
   {/if}
 
   <p class="note quiet">
-    {dropping ? "Drop the file to install it." : "Skins are files ending in .tickpane-skin.json. Anyone can make one: see the guide in Tickpane’s README."}
+    {dropping ? "Drop the file to install it." : "Skins are files ending in .tickpane-skin.json. Anyone can make one: see the skin guide, docs/skins.md, on Tickpane’s GitHub page."}
   </p>
 </section>
 

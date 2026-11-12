@@ -7,9 +7,11 @@
     dismissSettingsProblem,
     dismissSkinNotice,
     endPeek,
+    getCalendarEvents,
     getData,
     getDoneToday,
     getUiState,
+    onCalendarEvents,
     onDoneToday,
     onFilterResult,
     onNotice,
@@ -33,6 +35,7 @@
     updateTask,
     updateTasks,
     widgetReady,
+    type CalendarData,
     type DoneToday as DoneList,
     type FilterResult,
     type SyncStatus,
@@ -44,7 +47,7 @@
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
   import { hotkeyWarning } from "../lib/hotkeys";
   import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
-  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, effectiveView, sourceNameOf, viewOptions } from "../lib/source";
+  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, effectiveView, sourceNameOf, switchOptions, viewedProjectId, viewOptions } from "../lib/source";
   import { EMPTY_DATA, isCompletable, type DueInput, type Task, type TaskData } from "../lib/todoist";
   import {
     addedSummary,
@@ -63,6 +66,7 @@
   import AddBox from "./AddBox.svelte";
   import ConnectPanel from "./ConnectPanel.svelte";
   import DoneToday from "./DoneToday.svelte";
+  import EventRow from "./EventRow.svelte";
   import MoveOverdue from "./MoveOverdue.svelte";
   import TaskRow from "./TaskRow.svelte";
   import ViewSwitcher from "./ViewSwitcher.svelte";
@@ -77,6 +81,10 @@
   /** The list of what was completed today shows in place of the tasks. */
   let showDone = $state(false);
   let now = $state(new Date());
+  /** Google Calendar events and how reading them goes; read-only, and never tasks. */
+  let calendar = $state.raw<CalendarData | null>(null);
+  /** The event that is opened, showing its details. One at a time. */
+  let eventOpen = $state<string | null>(null);
 
   /** The add-task box is showing. */
   let adding = $state(false);
@@ -126,7 +134,15 @@
 
   /** The filter answer on hand belongs to the filter being shown. */
   const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
-  const model = $derived(buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, options));
+  const model = $derived(buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, options, calendar?.events ?? []));
+  /** Events are showing in this view, whether or not there are tasks. */
+  const hasEvents = $derived(model.groups.some((each) => each.events.length > 0));
+  /** What the footer says about the calendar, only when the user has to know; the cached events stay shown. */
+  const calendarNote = $derived.by(() => {
+    if (calendar?.state === "signedOut") return "Google Calendar: sign in to Google again in Settings.";
+    if (calendar?.state === "error") return calendar.message ?? "Google Calendar could not be read.";
+    return null;
+  });
 
   type Body = "starting" | "connect" | "setup" | "loading" | "unreachable" | "filter-loading" | "filter-error" | "empty" | "list";
 
@@ -142,7 +158,8 @@
       if (!filterAnswer) return "filter-loading";
       if (filterAnswer.tasks === null) return "filter-error";
     }
-    return model.total === 0 ? "empty" : "list";
+    // Events are shown even when no task is.
+    return model.total === 0 && !hasEvents ? "empty" : "list";
   });
 
   const dateLabel = $derived(
@@ -251,6 +268,14 @@
     keep(onTaskData((next) => ((heard.data = true), (data = next))));
     keep(onFilterResult((next) => ((heard.filter = true), (filter = next))));
     keep(onDoneToday((next) => (done = next)));
+    // The calendar has a reading of its own, so that a failure there never holds the widget back.
+    let heardCalendar = false;
+    keep(onCalendarEvents((next) => ((heardCalendar = true), (calendar = next))));
+    getCalendarEvents()
+      .then((initial) => {
+        if (!heardCalendar) calendar = initial;
+      })
+      .catch((error) => console.error("could not read the calendar events", error));
     keep(onRevealTask((id) => revealTask(id)));
     // A ticked task that could not be completed is back in the list; say why.
     keep(onNotice((next) => say(closeFailure(next.tasks, next.reason))));
@@ -290,6 +315,7 @@
   function chooseView(next: View) {
     open = null;
     detailsFor = null;
+    eventOpen = null;
     showDone = false;
     void setView(next);
   }
@@ -471,6 +497,11 @@
       showDone = false;
       return;
     }
+    if (eventOpen !== null && !event.defaultPrevented) {
+      event.preventDefault();
+      eventOpen = null;
+      return;
+    }
     if (!peeking) return;
     setTimeout(() => {
       if (!event.defaultPrevented && ui?.peeking) void endPeek();
@@ -523,9 +554,9 @@
     }
   }
 
-  async function add(text: string, due: DueInput | null): Promise<string> {
-    // Todoist reads the text and ignores both; a source that does not read it takes the date, and the project being viewed.
-    const added = await addTask(text, due, addProjectId(view, caps));
+  async function add(text: string, due: DueInput | null, chosen: string | null): Promise<string> {
+    // Todoist reads the text and ignores both; a source that does not read it takes the date, and the list chosen in the add box (Google Tasks) or else the project being viewed.
+    const added = await addTask(text, due, chosen ?? addProjectId(view, caps));
     return addedSummary(added, data, new Date());
   }
 
@@ -652,6 +683,9 @@
       onclose={() => (adding = false)}
       plainDate={!caps.naturalLanguageAdd}
       timesOfDay={caps.timesOfDay}
+      chooseProject={caps.chooseProjectOnAdd}
+      projects={data.projects}
+      viewedProject={viewedProjectId(view)}
       {today}
       weekStart={ui?.firstWeekday ?? 1}
       title={addTitle(caps, sourceName)}
@@ -663,7 +697,7 @@
     {#if showDone && connected && caps.completedToday}
       <DoneToday rows={doneToday} projects={data.projects} note={doneText} {sourceName} onrestore={restore} onclose={() => (showDone = false)} />
     {:else if body === "connect"}
-      <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} other={ui?.sources.find((each) => !each.active) ?? null} />
+      <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} />
     {:else if body === "list"}
       {#each model.groups as group (group.id)}
         <section class="group" class:overdue={group.tone === "overdue"} class:muted={group.tone === "muted"}>
@@ -686,14 +720,29 @@
             {:else}
               <h2 class="group-head" class:with-action={group.id === OVERDUE_GROUP}>
                 <span class="group-title">{group.title}</span>
-                <span class="count">{group.count}</span>
+                <!-- A day that only has events has no tasks to count. -->
+                <span class="count">{group.count > 0 || group.events.length === 0 ? group.count : ""}</span>
                 {#if group.id === OVERDUE_GROUP}
                   <MoveOverdue count={group.count} onmove={() => moveOverdue(group.rows.map((each) => each.task))} />
                 {/if}
               </h2>
             {/if}
           {/if}
-          {#if !group.collapsed}
+          {#if group.events.length > 0}
+            <!-- Calendar events, above the tasks of the day: read-only, reached with Tab, never counted. -->
+            <ul class="rows events">
+              {#each group.events as event (event.key)}
+                <EventRow
+                  row={event}
+                  {today}
+                  open={eventOpen === event.key}
+                  ontoggle={() => (eventOpen = eventOpen === event.key ? null : event.key)}
+                  onopenlink={openAddress}
+                />
+              {/each}
+            </ul>
+          {/if}
+          {#if !group.collapsed && group.rows.length > 0}
             <ul class="rows">
               {#each group.rows as row (row.task.id)}
                 <TaskRow
@@ -720,6 +769,9 @@
           {/if}
         </section>
       {/each}
+      {#if model.total === 0 && hasEvents && view.kind === "today"}
+        <p class="events-only">{model.emptyMessage}</p>
+      {/if}
     {:else}
       <div class="notice" class:pulse={body === "loading" || body === "filter-loading" || body === "starting"}>
         {#if body === "empty"}
@@ -795,6 +847,8 @@
     <span class="status-dot {statusLine.tone}"></span>
     <span class="status" title={peeking ? PEEK_KEYS : (status?.error ?? undefined)}>{statusLine.text}</span>
     {#if hotkeyProblem}<span class="hotkey-problem" title={hotkeyProblem.detail}>{hotkeyProblem.label}</span>{/if}
+    <!-- During a peek the keys need the room. -->
+    {#if calendarNote && !peeking}<span class="calendar-note" title={calendarNote}>{calendarNote}</span>{/if}
     {#if doneCount}
       <button class="done-button" class:active={showDone} type="button" aria-expanded={showDone} title={showDone ? "Back to the tasks" : "What was completed today"} onclick={toggleDone}>
         {doneLabel(doneCount)}
@@ -1074,6 +1128,18 @@
     color: var(--text-2);
   }
 
+  /* Calendar events sit above the day's tasks, a little apart from them. */
+  .rows.events {
+    margin-bottom: 4px;
+  }
+
+  /* Said small, under events that stand in for an empty list of tasks. */
+  .events-only {
+    margin: 6px 0 0;
+    font-size: var(--text-size-small);
+    color: var(--text-3);
+  }
+
   .notice {
     display: flex;
     flex-direction: column;
@@ -1245,6 +1311,16 @@
   .hotkey-problem {
     flex: none;
     color: var(--warn);
+  }
+
+  .calendar-note {
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: var(--footer-note-max-width);
+    overflow: hidden;
+    color: var(--warn);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .version {

@@ -1,13 +1,13 @@
 ---
 name: tickpane-test-rig
-description: Run Tickpane safely against the mock Todoist API, read the real files and registry through WMI, and clean up afterwards. Use before starting any debug build, the installer test build or a screenshot run, and whenever you need to know what the user's real copy has on disk or in the registry.
+description: Run Tickpane safely against the mock Todoist, Notion and Google APIs, read the real files and registry through WMI, and clean up afterwards. Use before starting any debug build, the installer test build or a screenshot run, and whenever you need to know what the user's real copy has on disk or in the registry.
 ---
 
 # Tickpane test rig
 
-The user's real Todoist account is connected, and the Code shell is sandboxed.
-This skill keeps tests away from the real account and gets true readings
-despite the sandbox. The full history and the traps met so far are in the
+The user's real Todoist and Notion accounts are connected, their Google
+account may be signed in, and the Code shell is sandboxed. This skill keeps
+tests away from the real accounts and gets true readings despite the sandbox. The full history and the traps met so far are in the
 memory note `tickpane-test-rig.md`; read it when something below doesn't
 behave.
 
@@ -24,20 +24,35 @@ behave.
 3. Check whether the user is at the PC (`GetLastInputInfo`) before anything
    that injects input, opens windows on their screen or toggles Show desktop.
 
-## 2. The mock and a debug build
+## 2. The mocks and a debug build
 
-- Mock: `node tools/mock-todoist.mjs 8787`, or with `demo` for ordinary-looking
-  tasks. The token is `test-token`. Control endpoints are under `/control/`
-  (`add`, `complete`, `fail`, `echo`, `slow`, `refuse`, `overdue`, `state`,
-  `log`, `reset`); see the top of the file.
+- Three mocks, all three every time (each explains itself at the top):
+  - `node tools/mock-todoist.mjs 8787` (token `test-token`; controls `add`,
+    `complete`, `fail`, `echo`, `slow`, `refuse`, `overdue`, `state`, `log`,
+    `reset`, …);
+  - `node tools/mock-notion.mjs 8788` (token `test-notion-token`);
+  - `node tools/mock-google.mjs 8789`: OAuth, Tasks and Calendar in one
+    (client ID `test-client.apps.googleusercontent.com`, secret
+    `test-secret`; `/control/authorize?mode=…` decides how the consent page
+    answers).
+  Each takes `demo` for ordinary-looking data (pictures).
 - Build: `npx tauri build --debug --no-bundle` (Rust on PATH, see `CLAUDE.md`).
 - Start the build only through .NET `ProcessStartInfo`, with
   `CreateNoWindow = true` and per-process `Environment` holding:
-  - `TICKPANE_API_BASE=http://127.0.0.1:8787` (never leave it out)
+  - `TICKPANE_API_BASE=http://127.0.0.1:8787`
+  - `TICKPANE_NOTION_API_BASE=http://127.0.0.1:8788`
+  - `TICKPANE_GOOGLE_API_BASE=http://127.0.0.1:8789`
   - `WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS=--remote-debugging-port=9222`
 
-  Run it as `cmd /c "<exe> > out 2> err"` to capture stderr. Then:
+  Never leave one of the three addresses out. Run it as
+  `cmd /c "<exe> > out 2> err"` to capture stderr. Then:
 - Connect: `node tools/cdp.mjs "fill:Todoist API token=test-token" "click:Connect"`.
+- Google sign-in in a mock run opens no browser: `google_sign_in` (through
+  `cdp.mjs eval:` or the Settings page) returns the consent address on
+  127.0.0.1:8789, which stderr also prints ("open: a test run does not open
+  …"). Fetch that address with redirects followed (Node `fetch`); the mock
+  sends it on to the app's loopback port, and the sign-in finishes. Never
+  open or fetch a real `accounts.google.com` address.
 - Park the hotkeys so the user's presses don't reach the test copy, using
   `set_hotkey` through `cdp.mjs eval:`: quick add on `Ctrl+Alt+Shift+F17`,
   peek on `Ctrl+Alt+Shift+F16`.
@@ -46,9 +61,15 @@ behave.
   `get_autostart` gives `entry`. Both must name the mock entries.
 
 A mock run uses its own entries:
-- the credential "Tickpane (mock API): Todoist API token"
+- the credentials "Tickpane (mock API): Todoist API token", "Tickpane (mock
+  API): Notion integration token", "Tickpane (mock API): Google OAuth client"
+  and "Tickpane (mock API): Google refresh token" (`get_ui_state` gives
+  `sources[].tokenEntry`, `google.clientEntry` and `google.tokenEntry`: check
+  them before Connect, Sign in, Disconnect or Sign out)
 - the Run value "Tickpane (mock API)"
-- settings and cache in `mock` subfolders of the app-data folders
+- settings and caches (`cache.json`, `cache-notion.json`,
+  `cache-google-tasks.json`, `calendar-google.json`) in `mock` subfolders of
+  the app-data folders
 
 ## 3. Tools in `tools/`
 
@@ -93,9 +114,10 @@ $a = @{ hDefKey = [uint32]2147483649
 
 ## 5. Cleanup after a run
 
-- Quit the test copy (`--quit`) and stop the mock.
-- Delete the mock credential with `CredDeleteW(target, 1, 0)` through
-  `Add-Type`. `cmdkey /delete` fails on the name.
+- Quit the test copy (`--quit`) and stop the mocks.
+- Delete the four mock credentials with `CredDeleteW(target, 1, 0)` through
+  `Add-Type`. `cmdkey /delete` fails on the name. Never touch an entry whose
+  name lacks "(mock API)".
 - Delete the two `mock` folders, and the "Tickpane (mock API)" Run value with
   its StartupApproved note if the run made them.
 - Run `tools\installer-tests.ps1 -Cleanup` after installer tests.

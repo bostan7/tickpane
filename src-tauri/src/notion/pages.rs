@@ -710,14 +710,14 @@ mod tests {
         let day = DueInput { date: "2026-11-12".into(), timezone: None, string: None, lang: None, is_recurring: false };
         assert_eq!(body(&Change::uncomplete_occurrence("p1", &day), &mapping).unwrap(), json!({ "properties": { "Kq%7BN": { "checkbox": false } } }));
 
-        let rename = Change::update("p1", Some("Call the dentist"), None, None).unwrap();
+        let rename = Change::update("p1", Some("Call the dentist"), None, None, None).unwrap();
         assert_eq!(body(&rename, &mapping).unwrap(), json!({ "properties": { "title": { "title": [{ "text": { "content": "Call the dentist" } }] } } }));
-        let urgent = Change::update("p1", None, Some(4), None).unwrap();
+        let urgent = Change::update("p1", None, None, Some(4), None).unwrap();
         assert_eq!(body(&urgent, &mapping).unwrap(), json!({ "properties": { "r%40Bd": { "select": { "id": "o-urg" } } } }));
-        let low = Change::update("p1", None, Some(1), None).unwrap();
+        let low = Change::update("p1", None, None, Some(1), None).unwrap();
         assert_eq!(body(&low, &mapping).unwrap(), json!({ "properties": { "r%40Bd": { "select": { "id": "o-lo" } } } }));
         let floating = DueInput { date: "2026-11-12T09:00:00".into(), ..day.clone() };
-        let all = Change::update("p1", Some("Call"), Some(3), Some(Some(&floating))).unwrap();
+        let all = Change::update("p1", Some("Call"), None, Some(3), Some(Some(&floating))).unwrap();
         assert_eq!(
             body(&all, &mapping).unwrap(),
             json!({ "properties": {
@@ -726,7 +726,7 @@ mod tests {
                 "%3AUPp": { "date": { "start": "2026-11-12T09:00:00.000+01:00" } }
             } })
         );
-        let cleared = Change::update("p1", None, None, Some(None)).unwrap();
+        let cleared = Change::update("p1", None, None, None, Some(None)).unwrap();
         assert_eq!(body(&cleared, &mapping).unwrap(), json!({ "properties": { "%3AUPp": { "date": null } } }));
         let moved = Change::move_to_project("p1", "o-work");
         assert_eq!(body(&moved, &mapping).unwrap(), json!({ "properties": { "h%5DwZ": { "select": { "id": "o-work" } } } }));
@@ -735,7 +735,7 @@ mod tests {
 
         // An end date stays while it is after the new start.
         let old = NotionDate { start: "2026-11-10".into(), end: Some("2026-11-14".into()), time_zone: None };
-        let later = Change::update("p1", None, None, Some(Some(&day))).unwrap();
+        let later = Change::update("p1", None, None, None, Some(Some(&day))).unwrap();
         assert_eq!(change_body(&later.kind, &mapping, Some(&old), &plus_one).unwrap()["properties"]["%3AUPp"], json!({ "date": { "start": "2026-11-12", "end": "2026-11-14" } }));
     }
 
@@ -750,23 +750,23 @@ mod tests {
     #[test]
     fn what_the_mapping_cannot_hold_is_refused_with_a_sentence() {
         let (_, mapping) = board();
-        assert_eq!(body(&Change::update("p1", None, Some(4), None).unwrap(), &mapping).unwrap_err(), "Priorities are not mapped to a property of this Notion database.");
+        assert_eq!(body(&Change::update("p1", None, None, Some(4), None).unwrap(), &mapping).unwrap_err(), "Priorities are not mapped to a property of this Notion database.");
         let unfiled = NotionMapping { project: None, ..mapping };
         assert_eq!(body(&Change::move_to_project("p1", "p-2"), &unfiled).unwrap_err(), "Projects are not mapped to a property of this Notion database.");
 
         // A level with no option is refused, except P4, which then clears the priority.
         let (_, mut tasks) = tasks();
         tasks.priority = Some(PriorityMapping { property: PropertyRef { id: "r%40Bd".into(), name: "Priority".into() }, levels: vec![PriorityLevel { option_id: "o-urg".into(), level: 1 }] });
-        assert_eq!(body(&Change::update("p1", None, Some(3), None).unwrap(), &tasks).unwrap_err(), "No option of “Priority” stands for P2.");
-        assert_eq!(body(&Change::update("p1", None, Some(1), None).unwrap(), &tasks).unwrap()["properties"]["r%40Bd"], json!({ "select": null }));
+        assert_eq!(body(&Change::update("p1", None, None, Some(3), None).unwrap(), &tasks).unwrap_err(), "No option of “Priority” stands for P2.");
+        assert_eq!(body(&Change::update("p1", None, None, Some(1), None).unwrap(), &tasks).unwrap()["properties"]["r%40Bd"], json!({ "select": null }));
 
         let long = "é".repeat(2_001);
-        assert_eq!(body(&Change::update("p1", Some(&long), None, None).unwrap(), &tasks).unwrap_err(), "Notion takes names of up to 2,000 characters, and this one has 2001.");
-        assert!(body(&Change::update("p1", Some(&"é".repeat(2_000)), None, None).unwrap(), &tasks).is_ok());
+        assert_eq!(body(&Change::update("p1", Some(&long), None, None, None).unwrap(), &tasks).unwrap_err(), "Notion takes names of up to 2,000 characters, and this one has 2001.");
+        assert!(body(&Change::update("p1", Some(&"é".repeat(2_000)), None, None, None).unwrap(), &tasks).is_ok());
         // An emoji is two of Notion's characters.
-        assert!(body(&Change::update("p1", Some(&"🎉".repeat(1_001)), None, None).unwrap(), &tasks).is_err());
+        assert!(body(&Change::update("p1", Some(&"🎉".repeat(1_001)), None, None, None).unwrap(), &tasks).is_err());
         let bad = DueInput { date: "soon".into(), timezone: None, string: None, lang: None, is_recurring: false };
-        assert_eq!(body(&Change::update("p1", None, None, Some(Some(&bad))).unwrap(), &tasks).unwrap_err(), "That date could not be read.");
+        assert_eq!(body(&Change::update("p1", None, None, None, Some(Some(&bad))).unwrap(), &tasks).unwrap_err(), "That date could not be read.");
     }
 
     #[test]

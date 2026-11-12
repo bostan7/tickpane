@@ -26,7 +26,8 @@ use self::actions::{ClosingTask, Closings};
 pub use self::done::DoneToday;
 use self::done::{Done, DONE_EVENT};
 use crate::credentials::{CredentialManager, SecretStore};
-use crate::source::model::{self, ApiError, SyncDelta, Task, FULL_SYNC_TOKEN};
+use crate::google::GoogleAuth;
+use crate::source::model::{self, ApiError, Project, SyncDelta, Task, FULL_SYNC_TOKEN};
 use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema, NOT_AVAILABLE};
 use crate::source::{self, Source, SourceInfo, SourceKind, Sources};
 use crate::store::{self, DataView, Snapshot};
@@ -276,13 +277,15 @@ impl Inner {
 }
 
 impl SyncEngine {
+    /// `google` is the Google sign-in, which Google Tasks shares with the calendar.
     pub fn new(
         cache_dir: PathBuf,
         active: SourceKind,
         filter_query: Option<String>,
         notion_mapping: Option<NotionMapping>,
+        google: Arc<GoogleAuth>,
     ) -> Result<SyncEngine, String> {
-        let sources = Sources::new(notion_mapping)?;
+        let sources = Sources::new(notion_mapping, google)?;
         Ok(SyncEngine::with_parts(sources, Arc::new(CredentialManager), source::mock_mode(), cache_dir, active, filter_query, Timings::default()))
     }
 
@@ -333,6 +336,12 @@ impl SyncEngine {
     pub fn bundle(&self) -> DataBundle {
         let inner = self.lock();
         DataBundle { status: status_of(&inner), data: task_data(&inner), filter: inner.filter.clone() }
+    }
+
+    /// The projects (task lists) alone, in their order: what quick add's
+    /// list chooser needs, without every task.
+    pub fn projects(&self) -> Vec<Project> {
+        self.lock().snapshot.projects_in_order()
     }
 
     /// The source the tasks come from now.
@@ -429,7 +438,29 @@ impl SyncEngine {
             other => sentence(&other.describe(kind)),
         })?;
         self.secrets.save(kind.credential_target(self.mock), kind.credential_user(), &token)?;
+        self.put_in_use(app, kind, token, checked);
+        Ok(())
+    }
 
+    /// Takes a secret that the source's own sign-in has already saved (the
+    /// Google sign-in): checked like a connected one, and put in use with the
+    /// tasks its check read. It stays in use when the check fails, since the
+    /// sign-in stands all the same; the failure comes back as a sentence.
+    pub async fn take_secret<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind, secret: String) -> Option<String> {
+        let _accounts = self.accounts.lock().await;
+        let (checked, problem) = match self.sources.get(kind).check(&secret).await {
+            Ok(checked) => (checked, None),
+            Err(ApiError::Network(_)) => (None, Some(format!("Could not reach {} to read the tasks yet; they come at the next try.", kind.name()))),
+            Err(error) => (None, Some(sentence(&error.describe(kind)))),
+        };
+        self.put_in_use(app, kind, secret, checked);
+        problem
+    }
+
+    /// A secret saved for `kind` now: the source counts as connected, and,
+    /// if it is the active one, the widget starts over with it and with what
+    /// its check read.
+    fn put_in_use<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind, token: String, checked: Option<SyncDelta>) {
         let now = now_ms();
         let mut fresh = Snapshot::default();
         if let Some(delta) = checked {
@@ -442,7 +473,7 @@ impl SyncEngine {
         };
         if !active {
             self.keep_cache(kind, &fresh);
-            return Ok(());
+            return;
         }
 
         let (snapshot, data) = {
@@ -471,7 +502,6 @@ impl SyncEngine {
         self.want_done(app);
         // The loop may be parked waiting for a token; get it going again.
         self.wake.notify_one();
-        Ok(())
     }
 
     /// Makes another source the one the tasks come from. The tasks ticked in
@@ -486,6 +516,9 @@ impl SyncEngine {
         let leaving = self.active_kind();
         if leaving == kind {
             return Ok(false);
+        }
+        if let Some(reason) = self.sources.get(kind).refuses_switch() {
+            return Err(reason);
         }
         let token = self.secrets.load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
         let snapshot = if token.is_some() { store::load(&self.cache_path(kind)) } else { Snapshot::default() };
@@ -541,13 +574,22 @@ impl SyncEngine {
     /// says whether it was the active source.
     pub async fn disconnect_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind) -> Result<(Option<String>, bool), String> {
         let _accounts = self.accounts.lock().await;
+        let source = self.sources.get(kind);
         if self.active_kind() != kind {
+            let secret = self.secrets.load(kind.credential_target(self.mock)).unwrap_or_else(|error| {
+                eprintln!("credentials: {error}");
+                None
+            });
+            let ended = source.forget_account(secret.as_deref()).await?;
             self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
             self.lock().connected.remove(&kind);
-            return Ok((self.forget_cache(kind), false));
+            return Ok((joined(ended, self.forget_cache(kind)), false));
         }
 
         let unsent = self.send_waiting_closes().await;
+        // The ticked tasks are sent first, while there is still a secret to send them with.
+        let secret = self.lock().token.clone();
+        let ended = source.forget_account(secret.as_deref()).await?;
         self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
 
         let data = {
@@ -574,10 +616,7 @@ impl SyncEngine {
         // cache; let it finish, so that the file is not written after it is deleted.
         let _ = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await;
         let unsent = (unsent > 0).then(|| not_sent_before_disconnect(unsent, kind));
-        let note = match (unsent, self.forget_cache(kind)) {
-            (Some(unsent), Some(cache)) => Some(format!("{unsent} {cache}")),
-            (unsent, cache) => unsent.or(cache),
-        };
+        let note = joined(joined(unsent, ended), self.forget_cache(kind));
 
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         emit(app, DATA_EVENT, data);
@@ -1007,6 +1046,14 @@ fn ticked_tasks(count: usize) -> String {
 fn not_sent_yet(count: usize, kind: SourceKind) -> String {
     let name = kind.name();
     format!("{} could not be sent to {name} yet. Try again when {name} can be reached.", ticked_tasks(count))
+}
+
+/// Two notes as one, either of which may be missing.
+fn joined(first: Option<String>, second: Option<String>) -> Option<String> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(format!("{first} {second}")),
+        (first, second) => first.or(second),
+    }
 }
 
 /// What a disconnect could not do before the token went.

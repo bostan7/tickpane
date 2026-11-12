@@ -271,6 +271,18 @@ mod tests {
             version: "0.0.0",
             source: todoist(),
             sources: vec![todoist()],
+            google: crate::google::GoogleStatus {
+                client_saved: false,
+                client_id_hint: None,
+                signed_in: false,
+                tasks_allowed: false,
+                calendar_allowed: false,
+                signing_in: false,
+                problem: None,
+                client_entry: "Tickpane: Google OAuth client",
+                token_entry: "Tickpane: Google refresh token",
+                calendars: Vec::new(),
+            },
         }
     }
 

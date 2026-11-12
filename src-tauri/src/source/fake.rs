@@ -58,6 +58,12 @@ struct State {
     /// `apply` answers with the changed tasks only and reads nothing back, as Notion does.
     writes_only: bool,
     added: u32,
+    /// Why switching to this source is refused, as Google Tasks' is without Tasks allowed.
+    refuses_switch: Option<String>,
+    /// The secrets `forget_account` was given, in order.
+    forgotten: Vec<Option<String>>,
+    /// What `forget_account` answers.
+    forget_note: Option<Result<Option<String>, String>>,
 }
 
 /// A task as the services describe one.
@@ -125,6 +131,21 @@ impl FakeSource {
 
     pub fn calls(&self) -> Vec<Call> {
         self.held().calls.clone()
+    }
+
+    /// From now on switching to this source is refused, for `reason`.
+    pub fn refuse_switch(&self, reason: &str) {
+        self.held().refuses_switch = Some(reason.to_string());
+    }
+
+    /// What `forget_account` answers from now on: a note, or an error that stops the disconnect.
+    pub fn answer_forget(&self, answer: Result<Option<String>, String>) {
+        self.held().forget_note = Some(answer);
+    }
+
+    /// The secrets the engine handed `forget_account`, in order.
+    pub fn forgotten(&self) -> Vec<Option<String>> {
+        self.held().forgotten.clone()
     }
 
     /// The changes of every request that made changes, in order.
@@ -222,13 +243,16 @@ fn carry_out(state: &mut State, changes: &[Change]) -> Refusals {
         }
         match &change.kind {
             ChangeKind::Close { .. } => close(state, &task_id, now_ms()),
-            ChangeKind::Update { content, priority, due, .. } => {
+            ChangeKind::Update { content, description, priority, due, .. } => {
                 let Some(mut task) = state.open.get(&task_id).cloned() else {
                     refused.insert(change.id.clone(), "Item not found".to_string());
                     continue;
                 };
                 if let Some(content) = content {
                     task.content = content.clone();
+                }
+                if let Some(description) = description {
+                    task.description = description.clone();
                 }
                 if let Some(priority) = priority {
                     task.priority = *priority;
@@ -271,6 +295,18 @@ impl Source for FakeSource {
 
     fn capabilities(&self) -> Capabilities {
         self.capabilities.clone()
+    }
+
+    fn refuses_switch(&self) -> Option<String> {
+        self.held().refuses_switch.clone()
+    }
+
+    fn forget_account<'a>(&'a self, secret: Option<&'a str>) -> Fut<'a, Result<Option<String>, String>> {
+        Box::pin(async move {
+            let mut state = self.held();
+            state.forgotten.push(secret.map(str::to_string));
+            state.forget_note.clone().unwrap_or(Ok(None))
+        })
     }
 
     fn check<'a>(&'a self, secret: &'a str) -> Fut<'a, Result<Option<SyncDelta>, ApiError>> {

@@ -3,7 +3,8 @@
   // and one card per service with its token, its state and, for Notion, the
   // database and the mapping. Every action takes effect at once, through the
   // backend, and the state that comes back is what this shows.
-  import { connectSource, disconnectSource, setSource, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
+  import { connectSource, disconnectSource, googleSignOut, setSource, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
+  import { googleTasksCardNote, SIGN_OUT_TEXT } from "../lib/google";
   import NotionSetup from "./NotionSetup.svelte";
 
   let { ui, status }: { ui: UiState; status: SyncStatus | null } = $props();
@@ -67,7 +68,8 @@
     disconnecting = true;
     notes[source.kind] = null;
     try {
-      const note = await disconnectSource(source.kind);
+      // One Google sign-in serves Tasks and Calendar, so disconnecting Google Tasks signs both out.
+      const note = source.kind === "googletasks" ? await googleSignOut() : await disconnectSource(source.kind);
       notes[source.kind] = note ? { tone: "note", text: note } : null;
       confirming = null;
     } catch (reason) {
@@ -100,7 +102,9 @@
   {#if switchError}<p class="note error" role="alert">{switchError}</p>{/if}
 
   {#each cards as source (source.kind)}
-    {@const other = ui.sources.find((each) => each.kind !== source.kind)}
+    {@const others = ui.sources.filter((each) => each.kind !== source.kind).map((each) => each.name)}
+    {@const google = source.kind === "googletasks"}
+    {@const signInNote = googleTasksCardNote(source, ui.google)}
     <div class="card" class:active={source.active}>
       <div class="head">
         <p class="name">{source.name}</p>
@@ -111,7 +115,11 @@
         <div class="confirm" role="alertdialog" aria-labelledby="confirm-title-{source.kind}" aria-describedby="confirm-text-{source.kind}" use:reveal>
           <p class="name" id="confirm-title-{source.kind}">Disconnect from {source.name}?</p>
           <p class="note" id="confirm-text-{source.kind}">
-            Only {source.name}’s token and the copy of its tasks kept on this PC are removed. Nothing changes in {source.name}{other ? `, and ${other.name} stays as it is` : ""}.
+            {#if google}
+              {SIGN_OUT_TEXT}
+            {:else}
+              Only {source.name}’s token and the copy of its tasks kept on this PC are removed. Nothing changes in {source.name}{others.length > 0 ? `, and ${others.join(" and ")} ${others.length > 1 ? "stay" : "stays"} as ${others.length > 1 ? "they are" : "it is"}` : ""}.
+            {/if}
             {#if source.active}The widget goes back to its connect screen.{/if}
           </p>
           <div class="choices">
@@ -124,15 +132,20 @@
       {:else}
         {#if source.connected}
           <p class="note">
-            {#if rejected(source)}{source.name} no longer accepts the saved token. Paste a new one below.{:else}Connected. The token is kept in Windows Credential Manager as “{source.tokenEntry}”.{/if}
+            {#if google && rejected(source)}{ui.google.problem ?? "Google no longer accepts the saved sign-in. Sign in with Google again in the Google section below."}
+            {:else if rejected(source)}{source.name} no longer accepts the saved token. Paste a new one below.
+            {:else}Connected. The {google ? "sign-in" : "token"} is kept in Windows Credential Manager as “{source.tokenEntry}”.{/if}
           </p>
         {:else}
           <p class="note">Not connected.</p>
         {/if}
         <!-- Only once connected: before that, connecting is the thing to do. Notion's own block below says it, with Remap. -->
-        {#if source.setup && source.connected && !(source.kind === "notion" && !rejected(source))}<p class="note warn">{source.setup}</p>{/if}
+        {#if source.setup && (source.connected || google) && !(source.kind === "notion" && !rejected(source))}<p class="note warn">{source.setup}</p>{/if}
 
-        {#if !source.connected || rejected(source)}
+        {#if google}
+          <!-- No token to paste: the sign-in is in the Google section. -->
+          {#if signInNote}<p class="note">{signInNote}</p>{/if}
+        {:else if !source.connected || rejected(source)}
           <form class="token" onsubmit={(event) => void connect(event, source)}>
             <input
               type="password"
@@ -159,7 +172,7 @@
 
         {#if source.connected}
           <button class="button {rejected(source) ? 'quiet' : ''}" type="button" onclick={() => ((confirming = source.kind), (notes[source.kind] = null))}>
-            {rejected(source) ? "Remove the saved token instead…" : "Disconnect…"}
+            {rejected(source) ? (google ? "Remove the saved sign-in instead…" : "Remove the saved token instead…") : "Disconnect…"}
           </button>
         {/if}
 
@@ -176,6 +189,23 @@
 </section>
 
 <style>
+  /* The settings page's "section + section" gap and heading style do not reach
+     this component's section, so it carries them itself. */
+  section {
+    margin-top: 18px;
+  }
+
+  h2 {
+    margin: 0 0 9px;
+    padding-bottom: 5px;
+    border-bottom: 1px solid var(--hairline);
+    font-size: var(--text-size-caption);
+    font-weight: 600;
+    letter-spacing: 0.04em;
+    color: var(--text-3);
+    text-transform: uppercase;
+  }
+
   p {
     margin: 0;
   }

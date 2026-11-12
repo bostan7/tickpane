@@ -29,6 +29,9 @@ pub fn capabilities() -> Capabilities {
         natural_language_add: true,
         completed_today: true,
         filters: true,
+        // The pages edit no description for Todoist, so nothing it is sent changes.
+        edit_descriptions: false,
+        choose_project_on_add: false,
     }
 }
 
@@ -107,15 +110,15 @@ mod tests {
         let close = Change::close("t1");
         assert_eq!(sent(&close), json!({ "type": "item_close", "uuid": close.id(), "args": { "id": "t1" } }));
 
-        let rename = Change::update("t1", Some("New name"), None, None).unwrap();
+        let rename = Change::update("t1", Some("New name"), None, None, None).unwrap();
         assert_eq!(sent(&rename), json!({ "type": "item_update", "uuid": rename.id(), "args": { "id": "t1", "content": "New name" } }));
         // Todoist stores 4 for what the apps call P1, and takes nothing above it.
-        let urgent = Change::update("t1", None, Some(9), None).unwrap();
+        let urgent = Change::update("t1", None, None, Some(9), None).unwrap();
         assert_eq!(sent(&urgent)["args"], json!({ "id": "t1", "priority": 4 }));
         let day: DueInput = serde_json::from_value(json!({ "date": "2026-11-12" })).unwrap();
-        let all = Change::update("t1", Some("Call"), Some(2), Some(Some(&day))).unwrap();
+        let all = Change::update("t1", Some("Call"), None, Some(2), Some(Some(&day))).unwrap();
         assert_eq!(sent(&all)["args"], json!({ "id": "t1", "content": "Call", "priority": 2, "due": { "date": "2026-11-12" } }));
-        let cleared = Change::update("t1", None, None, Some(None)).unwrap();
+        let cleared = Change::update("t1", None, None, None, Some(None)).unwrap();
         assert_eq!(sent(&cleared)["args"], json!({ "id": "t1", "due": null }));
 
         let moved = Change::move_to_project("t1", "p2");
@@ -142,6 +145,24 @@ mod tests {
     }
 
     #[test]
+    fn an_item_update_names_the_description_only_when_one_is_given() {
+        // Without one, the very bytes every earlier version sent.
+        let rename = Change::update("t1", Some("Call"), None, Some(2), None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&Command::from(&rename)).unwrap(),
+            format!(r#"{{"type":"item_update","uuid":"{}","args":{{"content":"Call","id":"t1","priority":2}}}}"#, rename.id())
+        );
+        // With one, which no page sends for Todoist today, beside the rest.
+        let described = Change::update("t1", None, Some("Ask about the bill"), None, None).unwrap();
+        assert_eq!(
+            serde_json::to_string(&Command::from(&described)).unwrap(),
+            format!(r#"{{"type":"item_update","uuid":"{}","args":{{"description":"Ask about the bill","id":"t1"}}}}"#, described.id())
+        );
+        let emptied = Change::update("t1", None, Some(""), None, None).unwrap();
+        assert_eq!(sent(&emptied)["args"], json!({ "id": "t1", "description": "" }));
+    }
+
+    #[test]
     fn a_retried_change_goes_out_under_the_same_uuid() {
         let close = Change::close("t1");
         let first = commands(std::slice::from_ref(&close));
@@ -165,7 +186,7 @@ mod tests {
     #[test]
     fn with_only_a_notion_stand_in_todoist_is_never_asked() {
         // A test run that set only TICKPANE_NOTION_API_BASE.
-        let addresses = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()) };
+        let addresses = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()), google: None };
         let source = TodoistSource { client: Client::with_base(addresses.base(SourceKind::Todoist, "https://api.todoist.com")).unwrap() };
         let answer = tauri::async_runtime::block_on(source.sync("a-token", FULL_SYNC_TOKEN));
         match answer {

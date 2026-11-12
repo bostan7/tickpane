@@ -204,6 +204,26 @@
           "$ref": "#/$defs/color",
           "description": "Sets --done-mark."
         },
+        "eventText": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --event-text."
+        },
+        "eventTime": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --event-time."
+        },
+        "eventAccent": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --event-accent."
+        },
+        "eventBackground": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --event-surface."
+        },
+        "eventHover": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --event-hover."
+        },
         "track": {
           "$ref": "#/$defs/color",
           "description": "Sets --track."

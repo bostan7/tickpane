@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { addDays, dayOf, daysBetween, formatDay, formatTime, parseDue } from "./dates";
+import type { CalendarEvent } from "./backend";
 import { isCompletable, plainText, priorityLevel, storedPriority, type Project, type Section, type Task, type TaskData } from "./todoist";
 import {
   addedSummary,
@@ -13,6 +14,7 @@ import {
   overdueCount,
   projectTree,
   subtaskRows,
+  timedTasks,
   undoSummary,
   viewTitle,
 } from "./views";
@@ -477,5 +479,119 @@ describe("an opened task's subtasks", () => {
     expect(hasDescription(task({ description: "Bring two photos." }))).toBe(true);
     expect(hasDescription(task({ description: "  \n " }))).toBe(false);
     expect(hasDescription(task())).toBe(false);
+  });
+});
+
+describe("calendar events in the views", () => {
+  let eventId = 1;
+  const none = { date: null, dateTime: null, timeZone: null };
+
+  /** A timed event on a local day, given as an instant so that the PC's zone does not matter. */
+  function timed(title: string, day: string, hour: number, hours = 1): CalendarEvent {
+    const [y, m, d] = day.split("-").map(Number);
+    return {
+      key: `c|${eventId++}`,
+      calendarId: "c",
+      calendarName: "Personal",
+      color: null,
+      title,
+      start: { ...none, dateTime: new Date(y, m - 1, d, hour).toISOString() },
+      end: { ...none, dateTime: new Date(y, m - 1, d, hour + hours).toISOString() },
+      allDay: false,
+      location: null,
+      description: null,
+      recurring: false,
+      tentative: false,
+      hasLink: false,
+    };
+  }
+
+  function allDay(title: string, from: string, to: string): CalendarEvent {
+    return { ...timed(title, from, 0), start: { ...none, date: from }, end: { ...none, date: to }, allDay: true };
+  }
+
+  const eventTitles = (group: { events: { title: string }[] }) => group.events.map((each) => each.title);
+
+  it("every group has an events list, empty unless events are given", () => {
+    const view = buildView({ kind: "today" }, dataset([task({ on: TODAY })]), null, NONE, NOW);
+    expect(view.groups[0].events).toEqual([]);
+    expect(buildView({ kind: "upcoming" }, dataset([task({ on: TODAY }), task()]), null, NONE, NOW).groups.every((each) => each.events.length === 0)).toBe(true);
+  });
+
+  it("the today group holds today's events, and exists with no task due today", () => {
+    const events = [timed("Lunch", TODAY, 13), allDay("Holiday", TODAY, addDays(TODAY, 1)), timed("Tomorrow", addDays(TODAY, 1), 9)];
+    const view = buildView({ kind: "today" }, dataset([]), null, NONE, NOW, {}, events);
+    expect(view.groups).toHaveLength(1);
+    expect(view.groups[0].id).toBe("today");
+    expect(view.groups[0].title).toBeNull();
+    expect(eventTitles(view.groups[0])).toEqual(["Holiday", "Lunch"]);
+    expect(view.groups[0].rows).toEqual([]);
+  });
+
+  it("the today group keeps its heading rule: a title only when overdue tasks come above it", () => {
+    const events = [timed("Lunch", TODAY, 13)];
+    const plain = buildView({ kind: "today" }, dataset([task({ on: TODAY })]), null, NONE, NOW, {}, events);
+    expect(titles(plain.groups)).toEqual([null]);
+    expect(eventTitles(plain.groups[0])).toEqual(["Lunch"]);
+    const overdue = buildView({ kind: "today" }, dataset([task({ on: addDays(TODAY, -1) })]), null, NONE, NOW, {}, events);
+    expect(titles(overdue.groups)).toEqual(["Overdue", "Today"]);
+    expect(overdue.groups[0].events).toEqual([]);
+    expect(eventTitles(overdue.groups[1])).toEqual(["Lunch"]);
+  });
+
+  it("upcoming gives each of the 7 days its events, and a day with only events gets a group", () => {
+    const events = [
+      timed("Today thing", TODAY, 15),
+      timed("Wednesday", addDays(TODAY, 2), 9),
+      allDay("Trip", addDays(TODAY, 3), addDays(TODAY, 5)),
+      timed("Too far", addDays(TODAY, 7), 9),
+      timed("Yesterday", addDays(TODAY, -1), 9),
+    ];
+    const data = dataset([task({ content: "on day 2", on: addDays(TODAY, 2) })]);
+    const view = buildView({ kind: "upcoming" }, data, null, NONE, NOW, {}, events);
+    expect(view.groups.map((each) => each.id)).toEqual([
+      "day:" + TODAY,
+      "day:" + addDays(TODAY, 2),
+      "day:" + addDays(TODAY, 3),
+      "day:" + addDays(TODAY, 4),
+    ]);
+    expect(view.groups.map(eventTitles)).toEqual([["Today thing"], ["Wednesday"], ["Trip"], ["Trip"]]);
+    expect(view.groups[1].count).toBe(1);
+    expect(view.groups[0].count).toBe(0);
+  });
+
+  it("no events in Overdue, No date, projects, a project or a filter", () => {
+    const events = [timed("Lunch", TODAY, 13), allDay("Holiday", TODAY, addDays(TODAY, 1))];
+    const data = dataset([task({ content: "old", on: addDays(TODAY, -2) }), task({ content: "undated" })]);
+    const upcoming = buildView({ kind: "upcoming" }, data, null, NONE, NOW, {}, events);
+    for (const id of ["overdue", "undated"]) expect(upcoming.groups.find((each) => each.id === id)?.events).toEqual([]);
+    const filter = Array.from(data.tasks);
+    for (const view of [{ kind: "projects" }, { kind: "project", projectId: "inbox" }, { kind: "filter", query: "x" }] as const) {
+      const built = buildView(view, data, filter, NONE, NOW, {}, events);
+      expect(built.groups.length).toBeGreaterThan(0);
+      for (const each of built.groups) expect(each.events).toEqual([]);
+    }
+    expect(buildView({ kind: "projects" }, data, null, NONE, NOW, { projects: false }, events).groups.every((each) => each.events.length === 0)).toBe(true);
+  });
+
+  it("events are never counted: not in totals, counts, overdue, labels or reminders", () => {
+    const events = [timed("Lunch", TODAY, 13), timed("Call", TODAY, 16), allDay("Holiday", TODAY, addDays(TODAY, 1))];
+    const data = dataset([task({ content: "old", on: addDays(TODAY, -1) }), task({ content: "due", on: TODAY })]);
+    const without = buildView({ kind: "today" }, data, null, NONE, NOW);
+    const withEvents = buildView({ kind: "today" }, data, null, NONE, NOW, {}, events);
+    expect(withEvents.total).toBe(without.total);
+    expect(withEvents.total).toBe(2);
+    expect(withEvents.groups.map((each) => each.count)).toEqual(without.groups.map((each) => each.count));
+    expect(overdueCount(withEvents)).toBe(overdueCount(without));
+    expect(countLabel(withEvents.total)).toBe("2 tasks");
+    expect(dueCounts(data, NOW)).toEqual({ today: 1, overdue: 1 });
+    expect(timedTasks(data, NOW)).toEqual([]);
+
+    // With no tasks at all the total is still zero while the events show.
+    const empty = buildView({ kind: "today" }, dataset([]), null, NONE, NOW, {}, events);
+    expect(empty.total).toBe(0);
+    expect(countLabel(empty.total)).toBe("No tasks");
+    expect(empty.groups[0].events).toHaveLength(3);
+    expect(buildView({ kind: "upcoming" }, dataset([]), null, NONE, NOW, {}, events).total).toBe(0);
   });
 });

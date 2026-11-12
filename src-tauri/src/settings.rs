@@ -106,6 +106,50 @@ pub struct Settings {
     /// What Tickpane keeps about Notion that is not secret.
     #[serde(deserialize_with = "notion_or_default")]
     pub notion: NotionSettings,
+    /// What Tickpane keeps about Google that is not secret.
+    #[serde(deserialize_with = "google_or_default")]
+    pub google: GoogleSettings,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct GoogleSettings {
+    /// The calendars whose events the widget shows, by Google's id. They stay
+    /// when signing out, so that signing in again (which Google asks for every
+    /// week while the user's Cloud app is in Testing) shows the same ones.
+    #[serde(deserialize_with = "calendars_or_none")]
+    pub calendars: Vec<String>,
+}
+
+/// Settings for Google that cannot be read are the defaults; the rest stays.
+fn google_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<GoogleSettings, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
+}
+
+/// At most this many calendars are kept, each id at most this long.
+const MAX_CALENDARS: usize = 100;
+const MAX_CALENDAR_ID: usize = 1024;
+
+/// The calendar ids the pages chose, as they are kept: each once, in the
+/// order given, without the empty, the overlong or those with control characters.
+pub fn calendar_ids(ids: Vec<String>) -> Vec<String> {
+    let mut kept: Vec<String> = Vec::new();
+    for id in ids {
+        let id = id.trim().to_string();
+        let usable = !id.is_empty() && id.len() <= MAX_CALENDAR_ID && !id.chars().any(char::is_control);
+        if usable && !kept.contains(&id) && kept.len() < MAX_CALENDARS {
+            kept.push(id);
+        }
+    }
+    kept
+}
+
+/// A list of calendars that cannot be read is none; an id that is not text is left out.
+fn calendars_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<String>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let ids = value.as_ref().and_then(serde_json::Value::as_array).map(|ids| ids.iter().filter_map(serde_json::Value::as_str).map(str::to_string).collect());
+    Ok(ids.unwrap_or_default())
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -155,6 +199,7 @@ impl Default for Settings {
             skin: skins::DEFAULT_ID.to_string(),
             source: SourceKind::Todoist,
             notion: NotionSettings::default(),
+            google: GoogleSettings::default(),
         }
     }
 }
@@ -478,6 +523,29 @@ mod tests {
         }
         let written = serde_json::to_string(&Settings::default()).unwrap();
         assert!(written.contains(r#""source":"todoist","notion":{"mapping":null}"#), "{written}");
+    }
+
+    #[test]
+    fn the_chosen_calendars_are_kept_and_odd_values_lose_nothing_else() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        // A file from before Google: no calendars, and Google Tasks can be the source.
+        assert_eq!(read(r#"{"locked":true}"#).google, GoogleSettings::default());
+        assert_eq!(read(r#"{"source":"googletasks"}"#).source, SourceKind::GoogleTasks);
+        let chosen = read(r#"{"google":{"calendars":["tickpane-test@example.com","en.romanian#holiday@group.v.calendar.google.com"]}}"#);
+        assert_eq!(chosen.google.calendars, ["tickpane-test@example.com", "en.romanian#holiday@group.v.calendar.google.com"]);
+        for odd in [r#"{"calendars":"x"}"#, r#"{"calendars":null}"#, "[]", "null", "7", r#""google""#] {
+            let settings = read(&format!(r#"{{"locked":true,"source":"notion","google":{odd}}}"#));
+            assert!(settings.google.calendars.is_empty(), "{odd}");
+            assert!(settings.locked && settings.source == SourceKind::Notion, "{odd}");
+        }
+        assert_eq!(read(r#"{"google":{"calendars":["a",7,null,"b"]}}"#).google.calendars, ["a", "b"]);
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(written.contains(r#""google":{"calendars":[]}"#), "{written}");
+
+        // What the pages choose is kept once each, without what cannot be an id.
+        let given = ["work@example.com", " work@example.com ", "", "a\nb", &"x".repeat(1_025), "home@example.com"].map(str::to_string).to_vec();
+        assert_eq!(calendar_ids(given), ["work@example.com", "home@example.com"]);
+        assert_eq!(calendar_ids((0..150).map(|index| format!("c{index}")).collect()).len(), 100);
     }
 
     #[test]

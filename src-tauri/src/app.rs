@@ -3,15 +3,17 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicIsize, Ordering::Relaxed};
-use std::sync::{Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, LogicalSize, Manager};
 
+use crate::calendar::CalendarEngine;
 use crate::desktop_pin::{self, PinEvent, PinStatus};
 use crate::effects::{self, Backdrop, Tint};
 use crate::geometry::{self, SavedGeometry};
+use crate::google::{GoogleAuth, GoogleStatus};
 use crate::hotkey::{self, Action, HotkeyEvent, HotkeyStatus};
 use crate::quick_add;
 use crate::reminders::Reminders;
@@ -177,6 +179,8 @@ pub struct UiState {
     pub source: SourceInfo,
     /// Every source, Todoist first.
     pub sources: Vec<SourceInfo>,
+    /// The Google sign-in, for Google Tasks and Google Calendar.
+    pub google: GoogleStatus,
 }
 
 #[derive(Clone, Serialize)]
@@ -194,6 +198,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
     let engine = app.state::<SyncEngine>();
     let sources = engine.source_infos();
     let source = sources.iter().find(|each| each.active).or(sources.first()).cloned().expect("there is always a source");
+    let google = GoogleStatus { calendars: settings.google.calendars.clone(), ..app.state::<Arc<GoogleAuth>>().status() };
     UiState {
         locked: settings.locked,
         visible: settings.visible,
@@ -223,6 +228,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         version: env!("CARGO_PKG_VERSION"),
         source,
         sources,
+        google,
     }
 }
 
@@ -562,8 +568,9 @@ fn start_peek(app: &AppHandle) {
     // which the widget then takes it, so that it goes back there after the peek.
     quick_add::close(app);
     if desktop_pin::peek() {
-        // The list is being looked at: worth asking Todoist for what changed.
+        // The list is being looked at: worth asking the source and the calendar for what changed.
         app.state::<SyncEngine>().refresh();
+        app.state::<CalendarEngine>().refresh();
     }
 }
 
@@ -614,6 +621,33 @@ pub fn notion_mapping(app: &AppHandle) -> Option<NotionMapping> {
 /// whose capabilities follow it.
 pub fn set_notion_mapping(app: &AppHandle, mapping: NotionMapping) {
     update(app, |settings| settings.notion.mapping = Some(mapping));
+    broadcast(app);
+}
+
+/// A Google sign-in went through, for Tasks, Calendar or both. Google Tasks
+/// has the new sign-in by now (`SyncEngine::take_secret`); the pages are told.
+pub fn after_google_sign_in(app: &AppHandle) {
+    // The calendar reads its list and the chosen calendars in full, if Calendar was allowed.
+    app.state::<CalendarEngine>().signed_in(app);
+    broadcast(app);
+}
+
+/// Google was signed out of (Settings → Google, or Disconnect on the Google
+/// Tasks card, which mean the same): the sign-in is revoked and gone, and so
+/// is the Google Tasks cache (`SyncEngine::disconnect_source`).
+pub fn after_google_sign_out(app: &AppHandle) {
+    // The calendar's events leave memory and its cache file goes; the pages
+    // are told it is off. The chosen calendars stay in the settings.
+    app.state::<CalendarEngine>().signed_out(app);
+    broadcast(app);
+}
+
+/// Keeps the calendars chosen for the widget, has the calendar read them in
+/// full, and tells the pages.
+pub fn set_google_calendars(app: &AppHandle, ids: Vec<String>) {
+    let ids = settings::calendar_ids(ids);
+    update(app, |settings| settings.google.calendars = ids.clone());
+    app.state::<CalendarEngine>().choose(app, ids);
     broadcast(app);
 }
 

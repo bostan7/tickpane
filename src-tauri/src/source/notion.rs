@@ -19,7 +19,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use super::model::{is_id, parse_instant, ApiError, CompletedTask, Project, Refusals, SyncDelta, Task};
-use super::{mock_addresses, Capabilities, Change, Descriptions, Fut, NewTask, Source, SourceKind};
+use super::{mock_addresses, Capabilities, Change, ChangeKind, Descriptions, Fut, NewTask, Source, SourceKind};
 use crate::notion::blocks;
 use crate::notion::client::{self, Client, Http, Method, Pace, Purpose, Retries, Transport};
 use crate::notion::dates::{self, http_date, NotionDate};
@@ -32,6 +32,8 @@ use crate::notion::pages::{self, Cursor, OVERLAP_MS};
 pub const NOT_AVAILABLE: &str = "Notion is not available in this build yet.";
 /// What must be done before anything can be read.
 pub const CHOOSE_DATABASE: &str = "Choose the Notion database to show in Settings → Source.";
+/// Why a description change is not made: the user reads "Not changed." before it.
+const NO_DESCRIPTION_EDITS: &str = "Notion page content cannot be edited from Tickpane.";
 /// The scheme the Notion desktop app registers with Windows.
 const APP_SCHEME: &str = "notion";
 const WEB_PAGE_BASE: &str = "www.notion.so/";
@@ -453,6 +455,10 @@ impl NotionSource {
         if !is_id(page_id) {
             return Err(Made::NotMade("That is not a Notion page.".to_string()));
         }
+        // The page's content is what Tickpane shows as the description; it is only read.
+        if matches!(change.kind, ChangeKind::Update { description: Some(_), .. }) {
+            return Err(Made::NotMade(NO_DESCRIPTION_EDITS.to_string()));
+        }
         let old = if pages::sets_a_date(&change.kind) { self.date_of(secret, mapping, page_id, retries).await? } else { None };
         let body = pages::change_body(&change.kind, mapping, old.as_ref(), &dates::local_offset_at).map_err(Made::NotMade)?;
         let answer = self.client.call(secret, Method::Patch, &format!("pages/{page_id}"), Some(&body), Purpose::Page, retries).await?;
@@ -567,6 +573,8 @@ pub fn capabilities_of(mapping: Option<&NotionMapping>) -> Capabilities {
         natural_language_add: false,
         completed_today: true,
         filters: false,
+        edit_descriptions: false,
+        choose_project_on_add: false,
     }
 }
 
@@ -1020,9 +1028,9 @@ mod tests {
         let day = DueInput { date: "2026-11-13".into(), timezone: None, string: None, lang: None, is_recurring: false };
         let changes = [
             Change::close("p-1"),
-            Change::update("p-2", None, None, Some(Some(&day))).unwrap(),
+            Change::update("p-2", None, None, None, Some(Some(&day))).unwrap(),
             Change::move_to_project("p-3", "o-work"),
-            Change::update("p-4", Some(&"x".repeat(2_001)), None, None).unwrap(),
+            Change::update("p-4", Some(&"x".repeat(2_001)), None, None, None).unwrap(),
             Change::uncomplete("p-5"),
             Change::close("../users"),
         ];
@@ -1048,11 +1056,23 @@ mod tests {
 
         // The date is known now: moving it again asks nothing first, and past the end drops the end.
         let later = DueInput { date: "2026-11-20".into(), ..day };
-        let refused = run(source.send("secret", &[Change::update("p-2", None, None, Some(Some(&later))).unwrap()])).unwrap();
+        let refused = run(source.send("secret", &[Change::update("p-2", None, None, None, Some(Some(&later))).unwrap()])).unwrap();
         assert!(refused.is_empty());
         let sent = script.sent();
         assert_eq!(sent.len(), 6);
         assert_eq!(sent[5].body.as_ref().unwrap(), &json!({ "properties": { "%3AUPp": { "date": { "start": "2026-11-20" } } } }));
+    }
+
+    #[test]
+    fn a_description_change_is_refused_before_anything_is_sent() {
+        let script = Arc::new(Script::new());
+        let source = scripted(Some(tasks_mapping()), &script);
+        let change = Change::update("p-1", Some("Renamed"), Some("New notes"), None, None).unwrap();
+        let refused = run(source.send("secret", std::slice::from_ref(&change))).unwrap();
+        assert_eq!(refused[change.id()], "Notion page content cannot be edited from Tickpane.");
+        assert!(refused.made_here(change.id()));
+        assert!(script.sent().is_empty());
+        assert!(!source.capabilities().edit_descriptions && !source.capabilities().choose_project_on_add);
     }
 
     #[test]
@@ -1069,7 +1089,7 @@ mod tests {
                 .on(Method::Patch, "pages/p-2", vec![script::error(400, "validation_error", "Project is expected to be select.")]),
         );
         let source = scripted(Some(mapping), &routes);
-        let to_p2 = || Change::update("p-1", None, Some(3), None).unwrap();
+        let to_p2 = || Change::update("p-1", None, None, Some(3), None).unwrap();
 
         // Before a full read the schema is not known: the name it was saved with.
         let early = to_p2();

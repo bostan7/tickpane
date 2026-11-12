@@ -3,7 +3,7 @@
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ReminderEntry } from "./reminders";
-import type { DueInput, Task, TaskData } from "./todoist";
+import type { DueInput, Project, Task, TaskData } from "./todoist";
 import type { View } from "./views";
 
 export type PinMode = "desktop" | "fallback" | "disabled";
@@ -34,7 +34,7 @@ export interface DueCounts {
 }
 
 /** Where the tasks come from. Mirrors `SourceKind` in src-tauri/src/source/mod.rs. */
-export type SourceKind = "todoist" | "notion";
+export type SourceKind = "todoist" | "notion" | "googletasks";
 /** How a source gives a task's description: with the task, when the task is opened, or not at all. */
 export type Descriptions = "inline" | "onDemand" | "none";
 
@@ -51,6 +51,103 @@ export interface Capabilities {
   naturalLanguageAdd: boolean;
   completedToday: boolean;
   filters: boolean;
+  /** The description (Google Tasks' notes) can be changed from the widget. */
+  editDescriptions: boolean;
+  /** Every task must be in a project (a Google task list), so adding offers a choice of one. */
+  chooseProjectOnAdd: boolean;
+}
+
+/**
+ * The Google sign-in, shared by Google Tasks and Google Calendar. Mirrors
+ * `GoogleStatus` in src-tauri/src/google/mod.rs. Never holds a token or the
+ * client secret.
+ */
+export interface GoogleStatus {
+  /** An OAuth client ID and secret are saved. */
+  clientSaved: boolean;
+  /** The start and end of the saved client ID, for the user to recognise it; never the secret. */
+  clientIdHint: string | null;
+  signedIn: boolean;
+  /** Google Tasks was allowed at sign-in. */
+  tasksAllowed: boolean;
+  /** Google Calendar (both read-only permissions) was allowed at sign-in. */
+  calendarAllowed: boolean;
+  /** A sign-in is waiting for the browser. */
+  signingIn: boolean;
+  /** Why Google cannot be used now, as a sentence (signed out by Google, client refused); null when nothing. */
+  problem: string | null;
+  /** The Credential Manager entry names, for Settings to show. */
+  clientEntry: string;
+  tokenEntry: string;
+  /** The calendars chosen for the widget, by id. */
+  calendars: string[];
+}
+
+/** How a sign-in ended. Sent as `google-sign-in`. */
+export interface GoogleSignIn {
+  state: "done" | "failed" | "cancelled";
+  /** What to tell the user, as a sentence; on "done" a note such as a Setup sentence, or null. */
+  message: string | null;
+  tasksAllowed: boolean;
+  calendarAllowed: boolean;
+}
+
+/** One of the user's Google calendars. Mirrors `CalendarInfo` in src-tauri/src/google/calendar.rs. */
+export interface CalendarInfo {
+  id: string;
+  /** The user's own name for it, else Google's. */
+  name: string;
+  /** "#rrggbb", or null. */
+  color: string | null;
+  primary: boolean;
+  /** Chosen for the widget. */
+  chosen: boolean;
+}
+
+/** A start or end as Google gives it: `date` for an all-day event, else `dateTime` with its offset. */
+export interface EventTime {
+  date: string | null;
+  dateTime: string | null;
+  timeZone: string | null;
+}
+
+/** A calendar event the widget shows, read-only. Mirrors `CalendarEvent` in src-tauri/src/google/calendar.rs. */
+export interface CalendarEvent {
+  /** "<calendarId>|<eventId>"; what `openEvent` takes. */
+  key: string;
+  calendarId: string;
+  calendarName: string;
+  /** Its calendar's colour, "#rrggbb", or null. */
+  color: string | null;
+  /** "(No title)" when it has none. */
+  title: string;
+  start: EventTime;
+  /** For an all-day event the day after its last day, as Google gives it. */
+  end: EventTime;
+  allDay: boolean;
+  location: string | null;
+  /** Plain text, links as [text](https://…), at most 4000 characters. */
+  description: string | null;
+  /** One occurrence of a repeating event. */
+  recurring: boolean;
+  /** Not confirmed, or the user answered "maybe". */
+  tentative: boolean;
+  /** "Open in Google Calendar" can open it. */
+  hasLink: boolean;
+}
+
+export type CalendarState = "off" | "ok" | "syncing" | "offline" | "error" | "signedOut";
+
+/** The events to show and how reading them goes. Mirrors `CalendarData` in src-tauri/src/calendar.rs. */
+export interface CalendarData {
+  /** From yesterday to nine days ahead, sorted by start; declined, cancelled and working-location events left out. */
+  events: CalendarEvent[];
+  /** "off" when Calendar is not allowed or no calendar is chosen: nothing to show and nothing to say. */
+  state: CalendarState;
+  /** Why, as a sentence, for "offline", "error" and "signedOut"; null otherwise. */
+  message: string | null;
+  /** When the events were last read, in Unix milliseconds. */
+  syncedAt: number | null;
 }
 
 /** One source of tasks. Mirrors `SourceInfo` in src-tauri/src/app.rs. */
@@ -124,6 +221,8 @@ export interface UiState {
   source: SourceInfo;
   /** Every source, Todoist first. */
   sources: SourceInfo[];
+  /** The Google sign-in, for Google Tasks and Google Calendar. */
+  google: GoogleStatus;
   /** A test run against a stand-in for the Todoist API. */
   mockApi: boolean;
   version: string;
@@ -184,6 +283,8 @@ export interface TaskEdit {
   due?: DueInput | null;
   /** Moves the task to the top level of this project. */
   projectId?: string;
+  /** The new description (Google Tasks' notes). Only for a source with `editDescriptions`. */
+  description?: string;
 }
 
 /** A task that one of several changes did not reach. */
@@ -272,6 +373,8 @@ export const setLocked = (locked: boolean) => invoke<void>("set_locked", { locke
 export const widgetReady = () => invoke<void>("widget_ready");
 
 export const getData = () => invoke<DataBundle>("get_data");
+/** The projects (task lists) alone, in their order: far less than `getData`, for quick add's list chooser. */
+export const getProjects = () => invoke<Project[]>("get_projects");
 /**
  * Makes `kind` the source of the tasks; the one already in use changes
  * nothing. Rejects with a message for the user, and then nothing has changed,
@@ -480,6 +583,38 @@ export const getNotionMapping = () => invoke<NotionMapping | null>("get_notion_m
  */
 export const setNotionMapping = (mapping: NotionMapping) => invoke<void>("set_notion_mapping", { mapping });
 
+// Google: one sign-in for Google Tasks and Google Calendar. Mirrors src-tauri/src/google.
+
+/**
+ * Saves the user's own OAuth client (a "Desktop app" client from Google Cloud)
+ * in Credential Manager. Rejects with a message for the user, as while signed in.
+ */
+export const googleSaveClient = (clientId: string, clientSecret: string) =>
+  invoke<void>("google_save_client", { clientId, clientSecret });
+/** Forgets the saved OAuth client. Rejects with a message for the user, as while signed in. */
+export const googleForgetClient = () => invoke<void>("google_forget_client");
+/**
+ * Starts a sign-in in the browser for Tasks, Calendar or both, and resolves
+ * to the address of Google's page, to offer opening it again. How it ends
+ * comes as `onGoogleSignIn`. Rejects with a message for the user.
+ */
+export const googleSignIn = (tasks: boolean, calendar: boolean) => invoke<string>("google_sign_in", { tasks, calendar });
+/** Stops a sign-in that is waiting for the browser. */
+export const googleCancelSignIn = () => invoke<void>("google_cancel_sign_in");
+/**
+ * Signs out of Google: tasks just ticked are sent first, the sign-in is
+ * revoked at Google when it can be, and the sign-in and both copies on this
+ * PC are removed. Resolves to a note if something did not go cleanly.
+ */
+export const googleSignOut = () => invoke<string | null>("google_sign_out");
+/** The user's calendars, read from Google now, with which are chosen. Rejects with a message for the user. */
+export const googleCalendars = () => invoke<CalendarInfo[]>("google_calendars");
+/** Chooses the calendars whose events the widget shows. */
+export const setGoogleCalendars = (ids: string[]) => invoke<void>("set_google_calendars", { ids });
+export const getCalendarEvents = () => invoke<CalendarData>("get_calendar_events");
+/** Opens an event in Google Calendar in the browser. Rejects with a message for the user. */
+export const openEvent = (key: string) => invoke<void>("open_event", { key });
+
 // The settings window.
 export const openSettings = () => invoke<void>("open_settings");
 /** Tells the backend the settings page has drawn, so it can show the window. */
@@ -509,6 +644,10 @@ export const onDoneToday = on<DoneToday>("done-today");
 export const onSkinChanged = on<SkinLook>("skin-changed");
 /** A reminder was clicked: the widget is coming to the front, and this task should open. */
 export const onRevealTask = on<string>("reveal-task");
+/** A Google sign-in has ended. */
+export const onGoogleSignIn = on<GoogleSignIn>("google-sign-in");
+/** The calendar events or how reading them goes have changed. */
+export const onCalendarEvents = on<CalendarData>("calendar-events");
 /**
  * The quick-add popup is on screen. `focused` is false when it does not have
  * the keyboard: Windows would not hand it over, or the popup came back by

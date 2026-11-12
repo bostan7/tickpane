@@ -214,7 +214,7 @@ fn notion_mock_end_to_end() {
     assert_eq!(page_by_id(&mock.state(), "Tasks", &present)["props"]["Done"], false);
 
     let wall = format!("{}T09:00:00", day(&state, 2));
-    let rename = Change::update(&present, Some("Buy a present for Ana"), Some(3), Some(Some(&due(&wall)))).unwrap();
+    let rename = Change::update(&present, Some("Buy a present for Ana"), None, Some(3), Some(Some(&due(&wall)))).unwrap();
     let moved = Change::move_to_project(&present, &project_id("Home"));
     let (delta, refused) = run(source.apply(TOKEN, &changes.sync_token, &[rename, moved])).unwrap();
     assert!(refused.is_empty(), "{refused:?}");
@@ -231,10 +231,10 @@ fn notion_mock_end_to_end() {
 
     // A range keeps its end while the new start is before it.
     let conference = find(&full.tasks, "Conference (three days)").id.clone();
-    run(source.send(TOKEN, &[Change::update(&conference, None, None, Some(Some(&due(&day(&state, 2))))).unwrap()])).unwrap();
+    run(source.send(TOKEN, &[Change::update(&conference, None, None, None, Some(Some(&due(&day(&state, 2))))).unwrap()])).unwrap();
     let held = page_by_id(&mock.state(), "Tasks", &conference)["props"]["Due"].clone();
     assert_eq!((held["start"].as_str(), held["end"].as_str()), (Some(day(&state, 2).as_str()), Some(day(&state, 3).as_str())));
-    run(source.send(TOKEN, &[Change::update(&conference, None, None, Some(Some(&due(&day(&state, 5))))).unwrap()])).unwrap();
+    run(source.send(TOKEN, &[Change::update(&conference, None, None, None, Some(Some(&due(&day(&state, 5))))).unwrap()])).unwrap();
     let held = page_by_id(&mock.state(), "Tasks", &conference)["props"]["Due"].clone();
     assert_eq!((held["start"].as_str(), held["end"].is_null()), (Some(day(&state, 5).as_str()), true));
     // A refusal is that change's alone.
@@ -356,7 +356,7 @@ fn notion_mock_end_to_end() {
     let done: Vec<&str> = completed.iter().map(|each| each.task.content.as_str()).collect();
     assert!(done.contains(&"Pick a colour scheme") && !done.contains(&"Test the checkout page") && !done.contains(&"Book the venue"), "{done:?}");
     // What it cannot hold is refused before anything is sent.
-    let refused = run(source.send(TOKEN, &[Change::update(&venue.id, None, Some(4), None).unwrap()])).unwrap();
+    let refused = run(source.send(TOKEN, &[Change::update(&venue.id, None, None, Some(4), None).unwrap()])).unwrap();
     assert_eq!(refused.values().next().map(String::as_str), Some("Priorities are not mapped to a property of this Notion database."));
     mock.control("reset", &[]);
 }

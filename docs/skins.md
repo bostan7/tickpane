@@ -80,6 +80,11 @@ skin, use hex. For example, `rgba(255, 255, 255, 0.92)` is `#ffffffeb`, because
 | `inset`          | The details area and the done-today list.                  | `rgba(0, 0, 0, 0.16)`                                |
 | `insetBorder`    | The edge of the details area and the done-today list.      | `rgba(255, 255, 255, 0.07)`                          |
 | `done`           | The mark on a completed task.                              | `var(--ok)`, that is `ok`                            |
+| `eventText`      | The title of a Google Calendar event in Today and Upcoming. | `var(--text)`, that is `text`                       |
+| `eventTime`      | The time of an event, and its details' secondary text.     | `var(--text-2)`, that is `textMuted`                 |
+| `eventAccent`    | The dot of an event whose calendar has no colour of its own. | `#b8a4ff`                                          |
+| `eventBackground` | The fill behind an event row.                             | `rgba(184, 164, 255, 0.1)`                           |
+| `eventHover`     | The fill behind an event row under the pointer, and behind its opened details. | `rgba(184, 164, 255, 0.18)`     |
 | `track`          | The track of a switch or a slider.                         | `rgba(255, 255, 255, 0.18)`                          |
 | `thumb`          | The knob of a switch or a slider.                          | `#f2f4f8`                                            |
 | `thumbBorder`    | The edge of the knob.                                      | `rgba(0, 0, 0, 0.35)`                                |

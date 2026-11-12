@@ -8,6 +8,7 @@
     addTask,
     closeQuickAdd,
     getData,
+    getProjects,
     getUiState,
     onQuickAddHidden,
     onQuickAddShown,
@@ -19,8 +20,8 @@
     type UiState,
   } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
-  import { addPlaceholder, addTitle, capabilitiesOf, quickAddHint, sourceNameOf } from "../lib/source";
-  import { EMPTY_DATA, type DueInput } from "../lib/todoist";
+  import { addPlaceholder, addTitle, capabilitiesOf, quickAddHint, sourceNameOf, viewedProjectId } from "../lib/source";
+  import { EMPTY_DATA, type DueInput, type Project } from "../lib/todoist";
   import { addedSummary } from "../lib/views";
   import AddBox from "../widget/AddBox.svelte";
 
@@ -35,6 +36,9 @@
   const backdrop = $derived(ui?.backdrop ?? "acrylic");
   const caps = $derived(capabilitiesOf(ui?.source));
   const sourceName = $derived(sourceNameOf(ui?.source));
+  /** The projects (task lists) of a source that needs one chosen for each task, read again whenever the popup opens. */
+  let projects = $state<Project[]>([]);
+  const viewed = $derived(ui?.view ? viewedProjectId(ui.view) : null);
   /** The popup has the keyboard. */
   let focused = $state(true);
   /**
@@ -117,12 +121,26 @@
   function opened(hasKeyboard: boolean) {
     shown = true;
     today = dayOf(new Date());
+    loadProjects();
     focused = hasKeyboard;
     if (!hasKeyboard) return;
     // Here to type: not to be closed under their hands, nor shown old news.
     clearTimeout(closeTimer);
     if (!sending) box?.clearConfirmation();
     box?.focus();
+  }
+
+  // The source may become known after the popup first opened.
+  $effect(() => {
+    if (caps.chooseProjectOnAdd && connected) loadProjects();
+  });
+
+  function loadProjects() {
+    if (!caps.chooseProjectOnAdd) return;
+    getProjects().then(
+      (lists) => (projects = lists),
+      (error) => console.error("could not read the projects", error),
+    );
   }
 
   /** The window left the screen. What was typed stays for the next time; "Added" does not. */
@@ -143,12 +161,13 @@
     close();
   }
 
-  async function add(typed: string, due: DueInput | null): Promise<string> {
+  async function add(typed: string, due: DueInput | null, projectId: string | null): Promise<string> {
     clearTimeout(closeTimer);
     sending = true;
     try {
       // Todoist reads the text and ignores `due`; a source that does not read it takes the chosen day.
-      const added = await addTask(typed, due, null);
+      // `projectId` is only there for a source that asks for a list (Google Tasks).
+      const added = await addTask(typed, due, projectId);
       // Only for the project's name in "Added to …"; failing to get it is not a failure to add.
       const data = await getData().then(
         (bundle) => bundle.data,
@@ -195,6 +214,9 @@
     <AddBox bind:this={box} bind:text onadd={add} onclose={dismiss} hint={focused ? quickAddHint(caps, sourceName) : "Click here to type."}
       plainDate={!caps.naturalLanguageAdd}
       timesOfDay={caps.timesOfDay}
+      chooseProject={caps.chooseProjectOnAdd}
+      {projects}
+      viewedProject={viewed}
       {today}
       weekStart={ui?.firstWeekday ?? 1}
       title={addTitle(caps, sourceName)}

@@ -313,6 +313,8 @@ impl ApiError {
     pub fn describe(&self, source: SourceKind) -> String {
         let name = source.name();
         match self {
+            // Google refused the sign-in: a sentence of its own, saying what to do.
+            ApiError::Unauthorized if source == SourceKind::GoogleTasks => crate::google::GOOGLE_SIGNED_OUT.to_string(),
             ApiError::Unauthorized => format!("{name} did not accept the {}", source.token_word()),
             ApiError::RateLimited(_) => format!("{name} is limiting requests; trying again shortly"),
             ApiError::Rejected { status, message } => format!("{name} refused the request ({status}): {message}"),
@@ -467,6 +469,16 @@ mod tests {
         assert_eq!(ApiError::Network("no connection".into()).describe(SourceKind::Notion), "could not reach Notion: no connection");
         // A setup problem is already a sentence of its own.
         assert_eq!(ApiError::Setup("Choose a database in Settings.".into()).describe(SourceKind::Notion), "Choose a database in Settings.");
+    }
+
+    #[test]
+    fn google_refusing_the_sign_in_says_what_to_do_and_the_rest_names_google_tasks() {
+        assert_eq!(
+            ApiError::Unauthorized.describe(SourceKind::GoogleTasks),
+            "Google signed Tickpane out. Sign in with Google again (Settings → Google). While your Google Cloud app is in Testing, Google does this every 7 days."
+        );
+        assert_eq!(ApiError::Network("no connection".into()).describe(SourceKind::GoogleTasks), "could not reach Google Tasks: no connection");
+        assert_eq!(ApiError::Server("it answered 503".into()).describe(SourceKind::GoogleTasks), "Google Tasks had a problem: it answered 503");
     }
 
     #[test]

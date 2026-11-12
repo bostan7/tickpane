@@ -56,8 +56,8 @@ impl From<&Change> for Command {
             // Completes a task the way the Todoist apps do: a repeating task
             // moves to its next date instead.
             ChangeKind::Close { task_id } => ("item_close", json!({ "id": task_id })),
-            ChangeKind::Update { task_id, content, priority, due } => {
-                ("item_update", update_args(task_id, content.as_deref(), *priority, due.as_ref().map(Option::as_ref)))
+            ChangeKind::Update { task_id, content, description, priority, due } => {
+                ("item_update", update_args(task_id, content.as_deref(), description.as_deref(), *priority, due.as_ref().map(Option::as_ref)))
             }
             // Makes the task the last top-level task of another project.
             ChangeKind::Move { task_id, project_id } => ("item_move", json!({ "id": task_id, "project_id": project_id })),
@@ -76,11 +76,15 @@ impl From<&Change> for Command {
 }
 
 /// The arguments of `item_update`: the given fields of a task, and nothing
-/// else. For `due`, `Some(None)` removes the date.
-fn update_args(task_id: &str, content: Option<&str>, priority: Option<u8>, due: Option<Option<&DueInput>>) -> Value {
+/// else. For `due`, `Some(None)` removes the date. The pages give no
+/// description for Todoist, so what it is sent stays as it always was.
+fn update_args(task_id: &str, content: Option<&str>, description: Option<&str>, priority: Option<u8>, due: Option<Option<&DueInput>>) -> Value {
     let mut args = Map::new();
     if let Some(content) = content {
         args.insert("content".into(), json!(content));
+    }
+    if let Some(description) = description {
+        args.insert("description".into(), json!(description));
     }
     if let Some(priority) = priority {
         args.insert("priority".into(), json!(priority.clamp(1, 4)));
@@ -101,7 +105,7 @@ impl Command {
 
     /// `None` when there is nothing to change.
     pub fn update(task_id: &str, content: Option<&str>, priority: Option<u8>, due: Option<Option<&DueInput>>) -> Option<Command> {
-        Change::update(task_id, content, priority, due).as_ref().map(Command::from)
+        Change::update(task_id, content, None, priority, due).as_ref().map(Command::from)
     }
 
     pub fn move_to_project(task_id: &str, project_id: &str) -> Command {

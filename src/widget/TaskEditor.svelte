@@ -2,7 +2,7 @@
   import { onMount, untrack } from "svelte";
   import type { Capabilities, TaskEdit } from "../lib/backend";
   import type { Day } from "../lib/dates";
-  import { draftOf, draftProblem, editFor, type Draft } from "../lib/edits";
+  import { draftOf, draftProblem, editFor, MAX_DESCRIPTION, noteLength, type Draft } from "../lib/edits";
   import { colorOf, type Project, type Task } from "../lib/todoist";
   import { projectTree } from "../lib/views";
   import DuePicker from "./DuePicker.svelte";
@@ -56,12 +56,12 @@
   async function save(event: SubmitEvent) {
     event.preventDefault();
     if (saving) return;
-    const problem = draftProblem(draft);
+    const problem = draftProblem(draft, caps.editDescriptions);
     if (problem) {
       error = problem;
       return;
     }
-    const edit = editFor(task, draft, today);
+    const edit = editFor(task, draft, today, caps.editDescriptions);
     if (!edit) {
       onclose();
       return;
@@ -153,6 +153,18 @@
   </div>
   {/if}
 
+  {#if caps.editDescriptions}
+  <label class="field top">
+    <span class="label">Notes</span>
+    <span class="control">
+      <textarea class="notes" bind:value={draft.description} rows="3" aria-label="Notes" placeholder="Notes" spellcheck="false" readonly={saving}></textarea>
+      {#if noteLength(draft.description) > MAX_DESCRIPTION - 500}
+        <span class="count" class:over={noteLength(draft.description) > MAX_DESCRIPTION}>{noteLength(draft.description)} / {MAX_DESCRIPTION}</span>
+      {/if}
+    </span>
+  </label>
+  {/if}
+
   {#if error}
     <p class="error" role="alert">{error}</p>
   {/if}
@@ -178,6 +190,53 @@
     display: flex;
     align-items: baseline;
     gap: 8px;
+  }
+
+  .field.top {
+    align-items: flex-start;
+  }
+
+  .field.top .label {
+    padding-top: 4px;
+  }
+
+  .notes {
+    display: block;
+    width: 100%;
+    min-height: var(--notes-min-height);
+    max-height: var(--notes-max-height);
+    box-sizing: border-box;
+    padding: var(--notes-padding);
+    border: 1px solid var(--hairline);
+    border-radius: var(--radius-control);
+    background: var(--fill-sunken);
+    font: inherit;
+    font-size: var(--text-size-small);
+    color: inherit;
+    resize: vertical;
+    user-select: text;
+    -webkit-user-select: text;
+  }
+
+  .notes::placeholder {
+    color: var(--text-3);
+  }
+
+  .notes:focus-visible {
+    border-color: var(--accent);
+    outline: none;
+  }
+
+  .count {
+    display: block;
+    margin-top: 2px;
+    font-size: var(--text-size-smaller);
+    color: var(--text-3);
+    text-align: right;
+  }
+
+  .count.over {
+    color: var(--overdue);
   }
 
   .label {

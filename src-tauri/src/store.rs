@@ -145,17 +145,23 @@ impl Snapshot {
         removed | self.tasks.remove(id).is_some()
     }
 
+    /// The projects alone, in their order, as `view` lists them.
+    pub fn projects_in_order(&self) -> Vec<Project> {
+        let mut projects: Vec<Project> = self.projects.values().cloned().collect();
+        projects.sort_by(|a, b| (a.child_order, &a.id).cmp(&(b.child_order, &b.id)));
+        projects
+    }
+
     pub fn view(&self) -> DataView {
         let mut view = DataView {
             tasks: self.tasks.values().cloned().collect(),
-            projects: self.projects.values().cloned().collect(),
+            projects: self.projects_in_order(),
             sections: self.sections.values().cloned().collect(),
             labels: self.labels.values().cloned().collect(),
             filters: self.filters.values().cloned().collect(),
         };
         // The page does its own sorting; a stable order here just keeps payloads comparable.
         view.tasks.sort_by(|a, b| (a.child_order, &a.id).cmp(&(b.child_order, &b.id)));
-        view.projects.sort_by(|a, b| (a.child_order, &a.id).cmp(&(b.child_order, &b.id)));
         view.sections.sort_by(|a, b| (a.section_order, &a.id).cmp(&(b.section_order, &b.id)));
         view.labels.sort_by(|a, b| a.name.cmp(&b.name));
         view.filters.sort_by(|a, b| (a.item_order, &a.id).cmp(&(b.item_order, &b.id)));

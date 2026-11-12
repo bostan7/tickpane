@@ -12,12 +12,12 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.10.0 and
-#                                        0.10.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.11.0 and
+#                                        0.11.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.9.0, commit
-#                                        2edc081) in a detached git worktree with
+#                                        the user has installed (0.10.0, commit
+#                                        8774f23) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
@@ -38,9 +38,9 @@
 #
 # Before anything it checks, from what was built, that the installers are the
 # test build, and notes the real startup entry, the real uninstall entry, the
-# real token entries (Todoist's, and that there is no Notion one) and the
+# real token entries (Todoist's, and that there is no Notion or Google one) and the
 # running copies of the real program; at the end it checks that they are as
-# they were. It removes what it made, the mock Notion token entry included. A silent install
+# they were. It removes what it made, the mock Notion and Google entries included. A silent install
 # puts "Tickpane Installer Test.lnk" on the real desktop for a moment: Tauri's
 # template makes it, and the hooks remove it, which is one of the checks. A copy started
 # outside this shell's view of the user's folders (Windows, or the installer's
@@ -56,12 +56,12 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.10.0',
-    [string]$Second = '0.10.1',
+    [string]$First = '0.11.0',
+    [string]$Second = '0.11.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.9.0',
-    [string]$PreviousCommit = '2edc081',
+    [string]$Previous = '0.10.0',
+    [string]$PreviousCommit = '8774f23',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
@@ -78,6 +78,9 @@ $runValue = 'Tickpane (mock API)'
 $tokenEntry = 'Tickpane (mock API): Todoist API token'
 # Notion's, since 0.10.0 (src-tauri/src/source/mod.rs, credential_target).
 $notionTokenEntry = 'Tickpane (mock API): Notion integration token'
+# Google's two, since 0.11.0: the sign-in (refresh token) and the OAuth client.
+$googleTokenEntry = 'Tickpane (mock API): Google refresh token'
+$googleClientEntry = 'Tickpane (mock API): Google OAuth client'
 $publisher = 'Antonie Bostan'
 # Where tools/mock-todoist.mjs listens; the test build has this address built in.
 $mockBase = 'http://127.0.0.1:8787'
@@ -86,6 +89,8 @@ $mockBase = 'http://127.0.0.1:8787'
 $realRunValue = 'Tickpane'
 $realToken = 'Tickpane: Todoist API token'
 $realNotionToken = 'Tickpane: Notion integration token'
+$realGoogleToken = 'Tickpane: Google refresh token'
+$realGoogleClient = 'Tickpane: Google OAuth client'
 
 $root = Split-Path -Parent $PSScriptRoot
 $work = Join-Path $root '.installer-test'
@@ -107,6 +112,9 @@ $settingsFile = Join-Path $env:APPDATA "$identifier\mock\settings.json"
 $cacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache.json"
 # Notion's tasks, since 0.10.0; Todoist's stay in cache.json.
 $notionCacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache-notion.json"
+# Google Tasks' tasks and Google Calendar's events, since 0.11.0.
+$googleCacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache-google-tasks.json"
+$calendarCacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\calendar-google.json"
 # What the reminders have announced, so that a restart does not repeat it (since 0.8.0).
 $remindersFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\reminders.json"
 # Installed skins live beside the settings (since 0.9.0); the example skin installs as forest.tickpane-skin.json.
@@ -276,6 +284,15 @@ function Get-CredentialNames {
     @(cmdkey /list | ForEach-Object { if ($_ -match 'target=(.+)$') { $Matches[1].Trim() } })
 }
 
+# Whether all four mock entries are there ($true) or none is ($false).
+function Test-AllMockEntries([bool]$present) {
+    $names = Get-CredentialNames
+    foreach ($entry in $tokenEntry, $notionTokenEntry, $googleTokenEntry, $googleClientEntry) {
+        if (($names -contains $entry) -ne $present) { return $false }
+    }
+    $true
+}
+
 function Get-TestCopies { @(Get-CimInstance Win32_Process -Filter "Name='$exeName'") }
 
 function Get-ShortcutTarget([string]$file) {
@@ -291,7 +308,7 @@ function Test-MockBuiltIn([string]$file) {
 # Nothing that would point a program anywhere: the copies must find the mock
 # by themselves.
 function Clear-Pointers([System.Diagnostics.ProcessStartInfo]$start) {
-    foreach ($name in 'TICKPANE_API_BASE', 'TICKPANE_BUILT_IN_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_BUILT_IN_NOTION_API_BASE', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'TICKPANE_PIN', 'TICKPANE_BACKDROP') {
+    foreach ($name in 'TICKPANE_API_BASE', 'TICKPANE_BUILT_IN_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_BUILT_IN_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE', 'TICKPANE_BUILT_IN_GOOGLE_API_BASE', 'WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS', 'TICKPANE_PIN', 'TICKPANE_BACKDROP') {
         [void]$start.Environment.Remove($name)
     }
 }
@@ -445,15 +462,35 @@ function Get-ShortcutAppId([string]$file) {
 
 # ------------------------------------------------------------------ the real setup
 
+# The real registry, read through WMI. Once this shell has written to a key
+# (the tests write to the Run key), it sees its own copy of that key, which
+# later writes from outside do not reach: the user's real entries must not be
+# read through it. HKCU only.
+function Get-RealValue([string]$key, [string]$name, [switch]$Binary) {
+    $arguments = @{ hDefKey = [uint32]2147483649; sSubKeyName = ($key -replace '^HKCU:\\', ''); sValueName = $name }
+    $method = if ($Binary) { 'GetBinaryValue' } else { 'GetStringValue' }
+    $answer = Invoke-CimMethod -Namespace root/cimv2 -ClassName StdRegProv -MethodName $method -Arguments $arguments
+    if ($answer.ReturnValue -ne 0) { return $null }
+    if ($Binary) { return $answer.uValue }
+    return $answer.sValue
+}
+
+function Test-RealKey([string]$key) {
+    $arguments = @{ hDefKey = [uint32]2147483649; sSubKeyName = ($key -replace '^HKCU:\\', '') }
+    (Invoke-CimMethod -Namespace root/cimv2 -ClassName StdRegProv -MethodName EnumValues -Arguments $arguments).ReturnValue -eq 0
+}
+
 function Get-RealSetup {
     $copies = @(Get-CimInstance Win32_Process -Filter "Name='tickpane.exe'" | ForEach-Object { "$($_.ProcessId) $($_.ExecutablePath)" })
     [ordered]@{
-        'the startup entry "Tickpane"' = "$(Get-Value $runKey $realRunValue)"
-        "Windows' note about it" = ((Get-Value $approvedKey $realRunValue) -join ',')
-        'the uninstall entry "Tickpane"' = "$(Test-Path -LiteralPath $realUninstallKey)"
-        'the installer key "Tickpane"' = "$(Test-Path -LiteralPath "$publisherKey\Tickpane")"
+        'the startup entry "Tickpane"' = "$(Get-RealValue $runKey $realRunValue)"
+        "Windows' note about it" = ((Get-RealValue $approvedKey $realRunValue -Binary) -join ',')
+        'the uninstall entry "Tickpane"' = "$(Test-RealKey $realUninstallKey)"
+        'the installer key "Tickpane"' = "$(Test-RealKey "$publisherKey\Tickpane")"
         'the token entry "Tickpane: Todoist API token"' = "$((Get-CredentialNames) -contains $realToken)"
         'the token entry "Tickpane: Notion integration token"' = "$((Get-CredentialNames) -contains $realNotionToken)"
+        'the sign-in entry "Tickpane: Google refresh token"' = "$((Get-CredentialNames) -contains $realGoogleToken)"
+        'the client entry "Tickpane: Google OAuth client"' = "$((Get-CredentialNames) -contains $realGoogleClient)"
         'the running copies of tickpane.exe' = ($copies -join ' | ')
     }
 }
@@ -515,6 +552,8 @@ function Remove-TestTraces {
     foreach ($file in $shortcut, $desktopShortcut) { Remove-Item -LiteralPath $file -ErrorAction SilentlyContinue }
     [InstallerTests]::DeleteCredential($tokenEntry)
     [InstallerTests]::DeleteCredential($notionTokenEntry)
+    [InstallerTests]::DeleteCredential($googleTokenEntry)
+    [InstallerTests]::DeleteCredential($googleClientEntry)
     foreach ($dir in $dataDirs) {
         Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue
         # The same folder as the rest of Windows sees it, in case a copy ran there.
@@ -618,14 +657,17 @@ function Test-Silent {
     Check "and Windows' note about it is gone" ($null -eq (Get-Value $approvedKey $runValue))
 
     Section 'Removing the tokens, as the uninstaller does when the data is to go (--remove-token)'
-    # Every source's token of the build's mode goes (since 0.10.0): Todoist's and Notion's.
+    # Every source's sign-in of the build's mode goes: Todoist's and Notion's (since 0.10.0), Google's refresh token and its OAuth client (since 0.11.0).
     [InstallerTests]::SaveCredential($notionTokenEntry, 'Notion', 'test-notion-token')
-    Check 'before: both mock token entries are there' (((Get-CredentialNames) -contains $tokenEntry) -and ((Get-CredentialNames) -contains $notionTokenEntry))
+    [InstallerTests]::SaveCredential($googleTokenEntry, 'Google', 'test-google-token')
+    [InstallerTests]::SaveCredential($googleClientEntry, 'Google', 'test-google-client')
+    Check 'before: all four mock entries are there' (Test-AllMockEntries $true)
     & $program --remove-token | Out-Null
     $code = $LASTEXITCODE
     Check 'the program says it removed them (exit code 0)' ($code -eq 0) "exit code $code"
     Check "the Todoist entry `"$tokenEntry`" is gone" (-not ((Get-CredentialNames) -contains $tokenEntry))
     Check "the Notion entry `"$notionTokenEntry`" is gone" (-not ((Get-CredentialNames) -contains $notionTokenEntry))
+    Check "the Google entries `"$googleTokenEntry`" and `"$googleClientEntry`" are gone" (-not ((Get-CredentialNames) -contains $googleTokenEntry) -and -not ((Get-CredentialNames) -contains $googleClientEntry))
     & $program --remove-token | Out-Null
     Check 'with nothing left to remove it still says all is well' ($LASTEXITCODE -eq 0) "exit code $LASTEXITCODE"
     Check 'and no copy was started' ((Get-TestCopies).Count -eq 0)
@@ -659,7 +701,7 @@ function Test-Silent {
 
 # $First over $Previous as the user has it: connected to Todoist, a setting
 # changed, the tasks cached, Windows starting it at sign-in. Everything must
-# carry over, and the update must not make anything of Notion's.
+# carry over, and the update must not make anything of Notion's or Google's.
 function Test-Update {
     $folder = "previous-$Previous"
     Section "An update from $Previous, the version the user has installed, to $First"
@@ -678,7 +720,7 @@ function Test-Update {
     Check 'Windows starts it at sign-in' ($startup.state -eq 'on' -and (Get-Value $runKey $runValue) -eq "`"$program`"") "$($startup.state), $(Get-Value $runKey $runValue)"
     Check 'it has cached its tasks' (Wait-Until { Test-Path -LiteralPath $cacheFile } 20)
     $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
-    Check "its settings know nothing of sources (as $Previous writes them), opacity 40" ($null -eq $settings.PSObject.Properties['source'] -and $settings.opacity -eq 40)
+    Check "its settings name Todoist as the source (as $Previous writes them) and nothing of Google, opacity 40" ($settings.source -eq 'todoist' -and $null -eq $settings.PSObject.Properties['google'] -and $settings.opacity -eq 40) "$($settings.source), opacity $($settings.opacity)"
     $written = [InstallerTests]::CredentialWritten($tokenEntry)
     $ticked = Tick 'Water the plants'
 
@@ -694,6 +736,7 @@ function Test-Update {
     Check 'the cached tasks are kept' (Test-Path -LiteralPath $cacheFile)
     Check 'the token entry was not touched' ([InstallerTests]::CredentialWritten($tokenEntry) -eq $written)
     Check 'no Notion token entry was made' (-not ((Get-CredentialNames) -contains $notionTokenEntry))
+    Check 'no Google entry was made' (-not ((Get-CredentialNames) -contains $googleTokenEntry) -and -not ((Get-CredentialNames) -contains $googleClientEntry))
 
     # With the mock stopped, what the updated copy shows can only come from its cache.
     Stop-Mock
@@ -704,8 +747,10 @@ function Test-Update {
     Check "the updated copy shows Todoist's tasks at once, from the cache" ($data.status.hasSnapshot -and @($data.data.tasks).Count -gt 0 -and $data.status.auth -eq 'ok') "$(@($data.data.tasks).Count) tasks, snapshot $($data.status.hasSnapshot), $($data.status.auth)"
     $ui = Invoke-Backend 'get_ui_state'
     $notion = @($ui.sources | Where-Object { $_.kind -eq 'notion' })[0]
-    Check "settings without a source are read as Todoist, with Todoist's token entry" ($ui.source.kind -eq 'todoist' -and $ui.source.connected -and $ui.tokenEntry -eq $tokenEntry) "$($ui.source.kind), $($ui.tokenEntry)"
+    Check "the settings $Previous wrote are read as Todoist, with Todoist's token entry" ($ui.source.kind -eq 'todoist' -and $ui.source.connected -and $ui.tokenEntry -eq $tokenEntry) "$($ui.source.kind), $($ui.tokenEntry)"
     Check 'and Notion is not connected' ($null -ne $notion -and -not $notion.connected -and $notion.tokenEntry -eq $notionTokenEntry) "$($notion.connected), $($notion.tokenEntry)"
+    $google = @($ui.sources | Where-Object { $_.kind -like 'google*' })[0]
+    Check 'and Google Tasks is not connected' ($null -ne $google -and -not $google.connected) "$($google.kind) $($google.connected)"
     Check "the settings were kept (opacity 40, program version $($ui.version))" ($ui.opacity -eq 40) $ui.opacity
     # A fresh mock, which knows the same test token.
     Start-Mock
@@ -718,6 +763,7 @@ function Test-Update {
     Stop-Copy $program
     Check 'the token entry was still not rewritten' ([InstallerTests]::CredentialWritten($tokenEntry) -eq $written)
     Check 'no Notion token entry and no Notion cache were made' (-not ((Get-CredentialNames) -contains $notionTokenEntry) -and -not (Test-Path -LiteralPath $notionCacheFile))
+    Check 'no Google entry, no Google Tasks cache and no calendar cache were made' (-not ((Get-CredentialNames) -contains $googleTokenEntry) -and -not ((Get-CredentialNames) -contains $googleClientEntry) -and -not (Test-Path -LiteralPath $googleCacheFile) -and -not (Test-Path -LiteralPath $calendarCacheFile))
     $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
     Check "the settings now name Todoist as the source, if they say one" ($null -eq $settings.PSObject.Properties['source'] -or $settings.source -eq 'todoist') "$($settings.source)"
     Check 'the startup entry still starts the installed program' ((Get-Value $runKey $runValue) -eq "`"$program`"") (Get-Value $runKey $runValue)
@@ -897,9 +943,11 @@ function Test-Pages {
     New-Item -ItemType Directory -Force -Path $skinsDir | Out-Null
     Copy-Item -LiteralPath $exampleSkin -Destination $skinFile -Force
     Check 'before: an installed skin is in the skins folder' (Test-Path -LiteralPath $skinFile)
-    # A Notion token as well, as connecting Notion leaves it (since 0.10.0).
+    # A Notion token as well, as connecting Notion leaves it (since 0.10.0), and Google's two (since 0.11.0).
     [InstallerTests]::SaveCredential($notionTokenEntry, 'Notion', 'test-notion-token')
-    Check 'before: both mock token entries are there' (((Get-CredentialNames) -contains $tokenEntry) -and ((Get-CredentialNames) -contains $notionTokenEntry))
+    [InstallerTests]::SaveCredential($googleTokenEntry, 'Google', 'test-google-token')
+    [InstallerTests]::SaveCredential($googleClientEntry, 'Google', 'test-google-client')
+    Check 'before: all four mock entries are there' (Test-AllMockEntries $true)
     $uninstall = Start-Setup (Join-Path $appDir 'uninstall.exe')
     $uninstaller = Find-Window "$product Uninstall"
     $data = Find-Control $uninstaller 'Delete the application data'
@@ -915,7 +963,7 @@ function Test-Pages {
     Check 'the settings and the cached tasks are gone' (-not (Test-Path -LiteralPath $settingsFile) -and -not (Test-Path -LiteralPath $cacheFile))
     Check 'the skins folder and its skins are gone' (-not (Test-Path -LiteralPath $skinsDir))
     Check 'the token entry is gone, removed by the program with --remove-token' (-not ((Get-CredentialNames) -contains $tokenEntry))
-    Check 'and so is the Notion token entry' (-not ((Get-CredentialNames) -contains $notionTokenEntry))
+    Check 'and so are the Notion token entry and both Google entries' (-not ((Get-CredentialNames) -contains $notionTokenEntry) -and -not ((Get-CredentialNames) -contains $googleTokenEntry) -and -not ((Get-CredentialNames) -contains $googleClientEntry))
 }
 
 # ------------------------------------------------------------------ main
@@ -935,6 +983,8 @@ if ($Build) {
         $env:TICKPANE_BUILT_IN_API_BASE = $mockBase
         # Notion gets no stand-in: in a test build its requests fail without reaching anything.
         Remove-Item Env:\TICKPANE_BUILT_IN_NOTION_API_BASE -ErrorAction SilentlyContinue
+        # Nor does Google: in a test build its requests fail without reaching anything.
+        Remove-Item Env:\TICKPANE_BUILT_IN_GOOGLE_API_BASE -ErrorAction SilentlyContinue
         Push-Location $root
         try {
             & npx tauri build --debug --config (Join-Path $PSScriptRoot 'installer-test\tauri.test.json') --config $versionFile *> $log
@@ -1051,7 +1101,7 @@ try {
     foreach ($item in $before.GetEnumerator()) {
         Check "unchanged: $($item.Key)" ($item.Value -eq $after[$item.Key]) "before: $($item.Value); after: $($after[$item.Key])"
     }
-    Check 'no test entry is left' (-not (Test-Path -LiteralPath $uninstallKey) -and $null -eq (Get-Value $runKey $runValue) -and -not ((Get-CredentialNames) -contains $tokenEntry) -and -not ((Get-CredentialNames) -contains $notionTokenEntry))
+    Check 'no test entry is left' (-not (Test-Path -LiteralPath $uninstallKey) -and $null -eq (Get-Value $runKey $runValue) -and -not ((Get-CredentialNames) -contains $tokenEntry) -and -not ((Get-CredentialNames) -contains $notionTokenEntry) -and -not ((Get-CredentialNames) -contains $googleTokenEntry) -and -not ((Get-CredentialNames) -contains $googleClientEntry))
 }
 
 Write-Host ''

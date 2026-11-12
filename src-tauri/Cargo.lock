@@ -3819,11 +3819,12 @@ dependencies = [
 
 [[package]]
 name = "tickpane"
-version = "0.10.0"
+version = "0.11.0"
 dependencies = [
  "reqwest 0.12.28",
  "serde",
  "serde_json",
+ "sha2",
  "tauri",
  "tauri-build",
  "tauri-plugin-single-instance",
