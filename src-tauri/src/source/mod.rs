@@ -14,6 +14,7 @@ pub mod todoist;
 #[cfg(test)]
 pub mod fake;
 
+use std::collections::HashSet;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
@@ -63,19 +64,19 @@ impl SourceKind {
         }
     }
 
-    /// The name of its entry in Credential Manager. A test run against
-    /// stand-ins uses entries of its own and never touches the real ones.
-    /// Todoist's names are the ones every earlier version used. Google
-    /// Tasks' is the Google sign-in, which the calendar shares.
+    /// The name of its entry in Credential Manager, such as "Tickpane:
+    /// Todoist API token". A test run against stand-ins uses entries of its
+    /// own and never touches the real ones, and a debug build's test identity
+    /// names its own too (identity.rs). Todoist's names are the ones every
+    /// earlier version used. Google Tasks' is the Google sign-in, which the
+    /// calendar shares.
     pub fn credential_target(self, mock: bool) -> &'static str {
-        match (self, mock) {
-            (SourceKind::Todoist, false) => "Tickpane: Todoist API token",
-            (SourceKind::Todoist, true) => "Tickpane (mock API): Todoist API token",
-            (SourceKind::Notion, false) => "Tickpane: Notion integration token",
-            (SourceKind::Notion, true) => "Tickpane (mock API): Notion integration token",
-            (SourceKind::GoogleTasks, false) => "Tickpane: Google refresh token",
-            (SourceKind::GoogleTasks, true) => "Tickpane (mock API): Google refresh token",
-        }
+        let what = match self {
+            SourceKind::Todoist => "Todoist API token",
+            SourceKind::Notion => "Notion integration token",
+            SourceKind::GoogleTasks => "Google refresh token",
+        };
+        crate::identity::credential(mock, what)
     }
 
     /// The user name the entry is saved with.
@@ -92,6 +93,15 @@ impl SourceKind {
             SourceKind::Todoist => "cache.json",
             SourceKind::Notion => "cache-notion.json",
             SourceKind::GoogleTasks => "cache-google-tasks.json",
+        }
+    }
+
+    /// The file of its changes waiting to be sent (`sync::queue`), in the cache folder.
+    pub fn queue_file(self) -> &'static str {
+        match self {
+            SourceKind::Todoist => "queue-todoist.json",
+            SourceKind::Notion => "queue-notion.json",
+            SourceKind::GoogleTasks => "queue-google-tasks.json",
         }
     }
 
@@ -149,20 +159,35 @@ pub struct Capabilities {
 
 /// One change to one task, with an id made when the change is made and used
 /// for every attempt to send it, so that a retry cannot carry it out twice.
-#[derive(Clone, Debug, PartialEq)]
+/// Kept in the queue file of changes waiting to be sent, so it reads and
+/// writes itself (camelCase).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Change {
     /// A UUID (v4).
     pub id: String,
     pub kind: ChangeKind,
 }
 
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", rename_all_fields = "camelCase", tag = "type")]
 pub enum ChangeKind {
     /// Completes a task the way the service's apps do: a repeating task moves to its next date.
     Close { task_id: String },
     /// Changes the fields that are set. For `due`, `Some(None)` removes the date.
     /// `description` is only set by the pages for a source with `edit_descriptions`.
-    Update { task_id: String, content: Option<String>, description: Option<String>, priority: Option<u8>, due: Option<Option<DueInput>> },
+    Update {
+        task_id: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        content: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        description: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        priority: Option<u8>,
+        /// Absent: left alone; `null`: the date is removed.
+        #[serde(default, skip_serializing_if = "Option::is_none", with = "present_or_null")]
+        due: Option<Option<DueInput>>,
+    },
     /// Makes the task the last top-level task of another project.
     Move { task_id: String, project_id: String },
     /// Brings a completed task back.
@@ -211,12 +236,32 @@ impl Change {
     }
 }
 
+/// Reads and writes `Option<Option<T>>` so that a missing field (`None`, left
+/// out by `skip_serializing_if`) and `null` (`Some(None)`) stay apart.
+mod present_or_null {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer, T: Serialize>(value: &Option<Option<T>>, serializer: S) -> Result<S::Ok, S::Error> {
+        match value {
+            Some(inner) => inner.serialize(serializer),
+            None => serializer.serialize_none(),
+        }
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>, T: Deserialize<'de>>(deserializer: D) -> Result<Option<Option<T>>, D::Error> {
+        Option::<T>::deserialize(deserializer).map(Some)
+    }
+}
+
 /// A task to add. A source that reads the text for dates and projects
 /// (`natural_language_add`) leaves `due` and `project_id` aside.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct NewTask {
     pub text: String,
+    #[serde(default)]
     pub due: Option<DueInput>,
+    #[serde(default)]
     pub project_id: Option<String>,
 }
 
@@ -255,7 +300,20 @@ pub trait Source: Send + Sync {
     /// Makes changes only, for when the app is closing. Refusals keyed by `Change::id`.
     fn send<'a>(&'a self, secret: &'a str, changes: &'a [Change]) -> Fut<'a, Result<Refusals, ApiError>>;
     /// `None` when the task was added but the answer could not be read.
-    fn add<'a>(&'a self, secret: &'a str, task: NewTask) -> Fut<'a, Result<Option<Task>, ApiError>>;
+    /// `key` is made once for each task to add and given with every attempt
+    /// to add it (`sync::queue`): a source whose service takes such a key
+    /// sends it, so that an attempt that did arrive is not carried out twice.
+    fn add<'a>(&'a self, secret: &'a str, task: NewTask, key: &'a str) -> Fut<'a, Result<Option<Task>, ApiError>>;
+    /// An attempt to add `task` may have reached the service without its
+    /// answer coming back: the task that attempt made, if the service shows
+    /// one, so that it is not added again. `since_ms` is a little before the
+    /// first attempt (Unix milliseconds); `known` holds the ids of the tasks
+    /// already known, which are not it. `Ok(None)` when none is found, and
+    /// always for a source whose service keeps adds from being carried out
+    /// twice by the `key` of `add`.
+    fn find_added<'a>(&'a self, _secret: &'a str, _task: &'a NewTask, _since_ms: u64, _known: &'a HashSet<String>) -> Fut<'a, Result<Option<Task>, ApiError>> {
+        Box::pin(async { Ok(None) })
+    }
     /// Open tasks matching a filter query, in the service's order.
     fn filter<'a>(&'a self, secret: &'a str, query: &'a str) -> Fut<'a, Result<Vec<Task>, ApiError>>;
     /// The tasks completed from `since_ms` (included) to `until_ms` (left out), Unix milliseconds.
@@ -472,6 +530,44 @@ mod tests {
         assert_eq!(cleared.kind, ChangeKind::Update { task_id: "t1".into(), content: None, description: None, priority: None, due: Some(None) });
         let notes = Change::update("t1", None, Some(""), None, None).unwrap();
         assert_eq!(notes.kind, ChangeKind::Update { task_id: "t1".into(), content: None, description: Some(String::new()), priority: None, due: None });
+    }
+
+    #[test]
+    fn each_source_keeps_its_waiting_changes_in_a_file_of_its_own() {
+        let files: Vec<&str> = SourceKind::ALL.into_iter().map(SourceKind::queue_file).collect();
+        assert_eq!(files, ["queue-todoist.json", "queue-notion.json", "queue-google-tasks.json"]);
+        assert!(SourceKind::ALL.into_iter().all(|kind| kind.queue_file() != kind.cache_file()));
+    }
+
+    #[test]
+    fn changes_and_new_tasks_read_back_as_they_were_written_with_a_removed_date_apart_from_an_untouched_one() {
+        let day: DueInput = serde_json::from_value(serde_json::json!({ "date": "2026-11-12", "string": "every day", "is_recurring": true })).unwrap();
+        let changes = [
+            Change::close("t1"),
+            Change::update("t1", Some("Call"), Some(""), Some(4), Some(Some(&day))).unwrap(),
+            Change::update("t1", None, None, None, Some(None)).unwrap(),
+            Change::update("t1", Some("Only the name"), None, None, None).unwrap(),
+            Change::move_to_project("t1", "p2"),
+            Change::uncomplete("t1"),
+            Change::uncomplete_occurrence("t1", &day),
+        ];
+        for change in &changes {
+            let text = serde_json::to_string(change).unwrap();
+            assert_eq!(&serde_json::from_str::<Change>(&text).unwrap(), change, "{text}");
+        }
+        // camelCase, a tag for the kind, `null` for a removed date and nothing for an untouched one.
+        let cleared = serde_json::to_value(&changes[2]).unwrap();
+        assert_eq!(cleared["kind"], serde_json::json!({ "type": "update", "taskId": "t1", "due": null }));
+        let renamed = serde_json::to_value(&changes[3]).unwrap();
+        assert_eq!(renamed["kind"], serde_json::json!({ "type": "update", "taskId": "t1", "content": "Only the name" }));
+        assert_eq!(serde_json::to_value(&changes[4]).unwrap()["kind"], serde_json::json!({ "type": "move", "taskId": "t1", "projectId": "p2" }));
+        assert_eq!(serde_json::to_value(&changes[6]).unwrap()["kind"]["type"], "uncompleteOccurrence");
+
+        let task = NewTask { text: "Buy milk".into(), due: Some(day), project_id: Some("l2".into()) };
+        let text = serde_json::to_string(&task).unwrap();
+        assert!(text.contains(r#""projectId":"l2""#), "{text}");
+        assert_eq!(serde_json::from_str::<NewTask>(&text).unwrap(), task);
+        assert_eq!(serde_json::from_str::<NewTask>(r#"{"text":"x"}"#).unwrap(), NewTask { text: "x".into(), due: None, project_id: None });
     }
 
     #[test]

@@ -1,6 +1,6 @@
 // A stand-in for the Todoist API v1, for testing Tickpane without a real account.
 // Nothing here talks to Todoist.
-//   node mock-todoist.mjs [port] [demo]
+//   node mock-todoist.mjs [port] [demo]   (port 0 picks a free one and prints it)
 // Accepts the token "test-token" and keeps everything in memory. Its tasks are
 // made to try odd cases; with "demo" it starts with ordinary-looking tasks
 // instead, three of them completed earlier today, for pictures such as the
@@ -11,7 +11,14 @@
 //                              (item_close, item_update, item_move, item_uncomplete,
 //                              item_update_date_complete) in one request
 //   GET  /api/v1/tasks/filter  the queries "p1" and "@phone"; "bad..." is refused
-//   POST /api/v1/tasks/quick   Quick Add: today/tomorrow, a time, #Project, @label, p1-p4
+//   POST /api/v1/tasks/quick   Quick Add: today/tomorrow, a time, #Project, @label, p1-p4.
+//                              With an X-Request-Id header already seen in this run it
+//                              adds nothing and answers 200 with the task the first
+//                              request made (Todoist's real answer to a repeat is not
+//                              documented; this is the likely one). Without the header
+//                              every request adds a task, as before. Every quick add is
+//                              logged in /control/log with its "requestId", and a repeat
+//                              also with "repeatOf".
 //   GET  /api/v1/tasks/completed/by_completion_date
 //                              since (included) to until (left out), both RFC 3339
 //                              instants; limit (50, at most 200) and cursor
@@ -23,11 +30,16 @@
 //                      makes the next write fail: Todoist refuses each command,
 //                      answers 503, the connection drops before anything is
 //                      done, the commands are carried out and the answer lost,
-//                      or the token is turned down (401) for that one request
+//                      or the token is turned down (401) for that one request.
+//                      "lost" also applies to POST /api/v1/tasks/quick: the task
+//                      is added and the connection dropped without an answer
 //   /control/echo?on=0 leaves the changed tasks out of the answer to a write
 //                      (they arrive with the next sync instead); on=bare answers
 //                      a write with "full_sync": true and nothing else, the way
 //                      Todoist answers commands sent on their own; on=1 restores
+//   /control/offline?on=1|0   on=1 makes every non-control request fail as if the
+//                      network were down (the socket is destroyed, no answer);
+//                      on=0 ends it. Shown in /control/state as "offline"
 //   /control/slow?ms=N delays every answer to a write by N milliseconds
 //   /control/refuse?id=T   Todoist refuses every change to the task with that
 //                      id from now on, and carries out the others in the same
@@ -54,6 +66,9 @@ import http from "node:http";
 const PORT = Number(process.argv[2] ?? 8787);
 const DEMO = process.argv[3] === "demo";
 const TOKEN = "test-token";
+let offline = false;
+/** X-Request-Id -> the task the first request with it made. Kept for the whole run (not reset). */
+const requestIds = new Map();
 
 const pad = (n) => String(n).padStart(2, "0");
 const dayOf = (d) => `${d.getFullYear()}-${pad(d.getMonth() + 1)}-${pad(d.getDate())}`;
@@ -460,6 +475,9 @@ function control(path, url, res) {
     const times = Number(url.searchParams.get("times") ?? 1);
     for (let count = 0; count < times; count++) faults.push(mode);
     console.log(`control: the next ${times} write(s) will fail (${mode})`);
+  } else if (path === "/control/offline") {
+    offline = url.searchParams.get("on") === "1";
+    console.log(`control: offline ${offline}`);
   } else if (path === "/control/echo") {
     echo = { 0: "off", bare: "bare" }[url.searchParams.get("on")] ?? "on";
     console.log(`control: answers to writes: echo ${echo}`);
@@ -484,7 +502,7 @@ function control(path, url, res) {
     }
     console.log("control: queued three more overdue tasks");
   } else if (path === "/control/state") {
-    return send(res, 200, { items: items.filter((each) => each.id), pending: pending.length });
+    return send(res, 200, { items: items.filter((each) => each.id), pending: pending.length, offline });
   } else if (path === "/control/log") {
     return send(res, 200, log);
   } else if (path === "/control/reset") {
@@ -496,6 +514,7 @@ function control(path, url, res) {
     refusing.clear();
     history = baseHistory();
     completedMode = "ok";
+    offline = false;
     echo = "on";
     slowMs = 0;
     console.log("control: reset");
@@ -510,6 +529,11 @@ const server = http.createServer(async (req, res) => {
   const path = url.pathname;
 
   if (path.startsWith("/control/")) return control(path, url, res);
+
+  if (offline) {
+    console.log(`${req.method} ${path} -> offline, connection dropped`);
+    return req.socket.destroy();
+  }
 
   if (req.headers.authorization !== `Bearer ${TOKEN}`) {
     console.log(`${req.method} ${path} -> 401`);
@@ -588,7 +612,9 @@ const server = http.createServer(async (req, res) => {
 
   if (req.method === "POST" && path === "/api/v1/tasks/quick") {
     const request = JSON.parse((await readBody(req)) || "{}");
-    log.push({ at: new Date().toISOString(), path, body: request });
+    const requestId = req.headers["x-request-id"] ?? null;
+    const earlier = requestId ? requestIds.get(requestId) : null;
+    log.push({ at: new Date().toISOString(), path, body: request, requestId, ...(earlier ? { repeatOf: requestId } : {}) });
     const fault = faults.shift() ?? null;
     if (slowMs > 0) await wait(slowMs);
     if (fault === "drop") {
@@ -606,9 +632,15 @@ const server = http.createServer(async (req, res) => {
     if (typeof request.text !== "string" || request.text.trim() === "") {
       return send(res, 400, { error: "Text is required", error_tag: "INVALID_ARGUMENT_VALUE", http_code: 400 });
     }
+    if (earlier) {
+      console.log(`POST ${path} X-Request-Id ${requestId} seen before -> the first task again, nothing added`);
+      if (fault === "lost") return req.socket.destroy();
+      return send(res, 200, earlier);
+    }
     const added = quickAdd(request.text);
     items.push(added);
     changed(added);
+    if (requestId) requestIds.set(requestId, added);
     console.log(`POST ${path} ${JSON.stringify(request.text)} -> ${JSON.stringify({ content: added.content, project_id: added.project_id, priority: added.priority, due: added.due?.date ?? null, labels: added.labels })}`);
     if (fault === "lost") return req.socket.destroy();
     return send(res, 200, added);
@@ -656,4 +688,4 @@ const server = http.createServer(async (req, res) => {
   send(res, 404, { error: "Not found" });
 });
 
-server.listen(PORT, "127.0.0.1", () => console.log(`mock Todoist API on http://127.0.0.1:${PORT}${DEMO ? " with the demo tasks" : ""}`));
+server.listen(PORT, "127.0.0.1", () => console.log(`mock Todoist API on http://127.0.0.1:${server.address().port}${DEMO ? " with the demo tasks" : ""}`));

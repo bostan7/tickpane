@@ -29,11 +29,13 @@
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
+  import BackupSection from "./BackupSection.svelte";
   import GoogleSection from "./GoogleSection.svelte";
   import HotkeyField from "./HotkeyField.svelte";
   import SkinPicker from "./SkinPicker.svelte";
   import SourceSection from "./SourceSection.svelte";
   import Toggle from "./Toggle.svelte";
+  import Troubleshooting from "./Troubleshooting.svelte";
 
   let ui = $state<UiState | null>(null);
   let status = $state<SyncStatus | null>(null);
@@ -305,6 +307,10 @@
       <SourceSection {ui} {status} />
 
       <GoogleSection {ui} />
+
+      <BackupSection />
+
+      <Troubleshooting />
     {/if}
   </div>
 </main>

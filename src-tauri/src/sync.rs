@@ -6,9 +6,15 @@
 //! One source is active at a time. Each keeps its own secret and cache file;
 //! switching sends the active source's ticked tasks, saves its cache and then
 //! puts the other's token and cache in place, so the other shows at once.
+//!
+//! Changes that cannot reach the source wait in its queue (`queue`), on disk,
+//! and show at once laid over the snapshot; they are sent after the next
+//! successful sync.
 
 mod actions;
 mod done;
+mod queue;
+mod report;
 #[cfg(test)]
 mod tests;
 
@@ -22,10 +28,13 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::Notify;
 
 pub use self::actions::{TaskEdit, Unchanged};
-use self::actions::{ClosingTask, Closings};
+use self::actions::{ClosingTask, Closings, Preview};
 pub use self::done::DoneToday;
 use self::done::{Done, DONE_EVENT};
+pub use self::queue::{PendingItem, PendingMark};
+use self::queue::Queued;
 use crate::credentials::{CredentialManager, SecretStore};
+use crate::diagnostics;
 use crate::google::GoogleAuth;
 use crate::source::model::{self, ApiError, Project, SyncDelta, Task, FULL_SYNC_TOKEN};
 use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema, NOT_AVAILABLE};
@@ -46,6 +55,8 @@ const FILTER_MAX_AGE: Duration = Duration::from_secs(5 * 60);
 const CACHE_SAVE_INTERVAL_MS: u64 = 5 * 60 * 1000;
 /// Waits after consecutive failures, in seconds; the last one repeats.
 const RETRY_DELAYS: [u64; 4] = [15, 30, 60, 120];
+/// While changes wait in the queue, an unreachable source is tried at least this often.
+const QUEUE_RETRY: Duration = Duration::from_secs(30);
 /// With no usable token there is nothing to do until `connect` wakes the loop.
 const WAIT_FOR_TOKEN: Duration = Duration::from_secs(60 * 60);
 /// With something to change in Settings first, the source is asked again
@@ -59,9 +70,8 @@ const WAIT_FOR_SETUP: Duration = Duration::from_secs(5 * 60);
 struct Timings {
     /// How long a ticked task waits before the source is told, so that Undo only has to cancel.
     undo_window: Duration,
-    /// A close that could not be sent is tried once more after this long.
-    retry_delay: Duration,
-    /// How long quitting (or switching) may wait for the last ticked tasks to reach the source.
+    /// How long quitting (or switching) may wait for the last ticked tasks,
+    /// and a switch for the queue, to reach the source.
     exit_timeout: Duration,
     /// How long disconnecting or switching waits for a request that is being answered just then.
     settle_wait: Duration,
@@ -73,7 +83,6 @@ impl Default for Timings {
     fn default() -> Self {
         Timings {
             undo_window: Duration::from_secs(5),
-            retry_delay: Duration::from_secs(2),
             exit_timeout: Duration::from_secs(4),
             settle_wait: Duration::from_secs(2),
             done_gap: Duration::from_secs(15),
@@ -114,6 +123,10 @@ pub struct SyncStatus {
     pub has_snapshot: bool,
     /// What must be done in Settings before the source can be read, as a sentence.
     pub setup: Option<String>,
+    /// How many changes wait in the queue to be sent.
+    pub pending: usize,
+    /// Why the latest of them that was tried could not be sent, as a sentence.
+    pub pending_error: Option<String>,
 }
 
 /// What the filter endpoint said about one query.
@@ -125,7 +138,8 @@ pub struct FilterResult {
     pub error: Option<String>,
 }
 
-/// What the page shows: the snapshot, and what the user has just done to it.
+/// What the page shows: the snapshot with the queue laid over it, and what
+/// the user has just done to it.
 #[derive(Clone, Serialize)]
 pub struct TaskData {
     #[serde(flatten)]
@@ -133,6 +147,8 @@ pub struct TaskData {
     /// Tasks the user ticked off that the source has not confirmed as done yet.
     /// They are still in the snapshot; the page leaves them out.
     pub closing: Vec<ClosingTask>,
+    /// The tasks (and temporary tasks) with a change waiting to be sent.
+    pub pending: Vec<PendingMark>,
 }
 
 /// Everything the page needs when it starts.
@@ -181,6 +197,12 @@ pub struct SyncEngine {
     sync_gate: tokio::sync::Mutex<()>,
     /// One switch, connect or disconnect at a time.
     accounts: tokio::sync::Mutex<()>,
+    /// One flush of the queue at a time.
+    flush_gate: tokio::sync::Mutex<()>,
+    /// One write of the queue file at a time. Holds the sources whose queue
+    /// file could be neither read nor kept aside when it was loaded: it is
+    /// not written over until it can be kept aside.
+    queue_file: Mutex<HashSet<SourceKind>>,
 }
 
 /// What a step taken together with a sync response changed.
@@ -220,6 +242,20 @@ struct Inner {
     /// The sources with a secret saved, kept here so that the pages' state
     /// never has to ask Credential Manager.
     connected: HashSet<SourceKind>,
+    /// The active source's changes waiting to be sent, in the order they were made.
+    queue: Vec<Queued>,
+    /// A failure that may pass stopped the last flush: nothing more is sent
+    /// from the queue until a sync goes through.
+    queue_blocked: bool,
+    /// The place in the order of the next change the user makes
+    /// (`Queued::seq`). Only goes up, whatever the clock does.
+    next_seq: u64,
+    /// Changes on their way to the source that show in the snapshot before
+    /// it has answered, in the order they were made.
+    previews: Vec<Preview>,
+    /// The tasks adds made, or found made, since the source was put in use:
+    /// none of them is the task a later add whose answer was lost made.
+    added: HashSet<String>,
 }
 
 impl Inner {
@@ -242,7 +278,33 @@ impl Inner {
             closing: Closings::default(),
             done: Done::default(),
             connected: HashSet::new(),
+            queue: Vec::new(),
+            queue_blocked: false,
+            next_seq: 1,
+            previews: Vec::new(),
+            added: HashSet::new(),
         }
+    }
+
+    /// Takes `count` places in the order changes are made, one after the
+    /// other, and returns the first.
+    fn reserve(&mut self, count: usize) -> u64 {
+        let first = self.next_seq.max(1);
+        self.next_seq = first.saturating_add(count.max(1) as u64);
+        first
+    }
+
+    /// The changes made from now on come after these.
+    fn order_after(&mut self, items: &[Queued]) {
+        let last = items.iter().map(|item| item.seq).max().unwrap_or(0);
+        self.next_seq = self.next_seq.max(last.saturating_add(1));
+    }
+
+    /// Other tasks are put in place: what was on its way, and what adds
+    /// made, belong to the ones that leave.
+    fn forget_flights(&mut self) {
+        self.previews.clear();
+        self.added.clear();
     }
 
     fn session(&self) -> Option<Session> {
@@ -254,9 +316,9 @@ impl Inner {
         self.source == session.kind && self.generation == session.generation && self.token.as_deref() == Some(session.token.as_str())
     }
 
-    /// Puts another source's tasks in place of the ones on show. Ticked
-    /// tasks, the done list and the filter belong to the one that leaves.
-    fn install(&mut self, kind: SourceKind, token: Option<String>, snapshot: Snapshot) {
+    /// Puts another source's tasks and queue in place of the ones on show.
+    /// Ticked tasks, the done list and the filter belong to the one that leaves.
+    fn install(&mut self, kind: SourceKind, token: Option<String>, snapshot: Snapshot, queue: Vec<Queued>) {
         self.source = kind;
         self.generation += 1;
         self.auth = if token.is_some() { Auth::Ok } else { Auth::Missing };
@@ -273,6 +335,11 @@ impl Inner {
         self.cache_saved_ms = now_ms();
         self.closing.clear();
         self.done = Done::for_source(kind);
+        self.forget_flights();
+        // What waits for it is checked against its tasks once a sync has read them.
+        self.queue_blocked = !queue.is_empty();
+        self.order_after(&queue);
+        self.queue = queue;
     }
 }
 
@@ -320,6 +387,13 @@ impl SyncEngine {
         inner.source = active;
         inner.done = Done::for_source(active);
         inner.connected = connected;
+        // What was waiting when the app last ended shows at once; the first sync sends it.
+        let (waiting, stuck) = queue::load_for(&cache_dir, active);
+        inner.order_after(&waiting);
+        inner.queue = waiting;
+        // Checked against the tasks as they are now, which the first sync reads.
+        inner.queue_blocked = !inner.queue.is_empty();
+        let stuck: HashSet<SourceKind> = stuck.then_some(active).into_iter().collect();
         SyncEngine {
             inner: Mutex::new(inner),
             wake: Notify::new(),
@@ -330,6 +404,8 @@ impl SyncEngine {
             timings,
             sync_gate: tokio::sync::Mutex::new(()),
             accounts: tokio::sync::Mutex::new(()),
+            flush_gate: tokio::sync::Mutex::new(()),
+            queue_file: Mutex::new(stuck),
         }
     }
 
@@ -384,11 +460,14 @@ impl SyncEngine {
     }
 
     /// What has become of a task's occurrence at `due` (as `model::moment_of`
-    /// reads it), by the tasks as they are known now.
+    /// reads it), by the tasks as they show now: a completion waiting in the
+    /// queue counts as one ticked a moment ago.
     pub fn occurrence(&self, id: &str, due: &str) -> Occurrence {
         let inner = self.lock();
-        let same = inner.snapshot.tasks.get(id).and_then(|task| task.due.as_ref()).is_some_and(|known| model::moment_of(known) == due);
-        match (same, inner.closing.contains(id)) {
+        let shown = queue::shown_one(inner.snapshot.tasks.get(id), &inner.queue, id);
+        let same = shown.as_ref().and_then(|task| task.due.as_ref()).is_some_and(|known| model::moment_of(known) == due);
+        let queued_close = inner.queue.iter().any(|item| item.kind() == queue::PendingKind::Close && item.task_id() == id);
+        match (same, inner.closing.contains(id) || queued_close) {
             (false, _) => Occurrence::Gone,
             (true, true) => Occurrence::Closing,
             (true, false) => Occurrence::Open,
@@ -491,6 +570,11 @@ impl SyncEngine {
             inner.cache_saved_ms = now;
             // Tasks ticked off under the previous account are not this account's to complete.
             inner.closing.clear();
+            inner.forget_flights();
+            // The queue stays: a token turned down (and given again) holds it
+            // back, and what waits is checked against this account's tasks
+            // before it is sent, once a sync has read them.
+            inner.queue_blocked = true;
             inner.done = Done::for_source(kind);
             (inner.snapshot.clone(), task_data(&inner))
         };
@@ -523,6 +607,9 @@ impl SyncEngine {
         let token = self.secrets.load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
         let snapshot = if token.is_some() { store::load(&self.cache_path(kind)) } else { Snapshot::default() };
 
+        // The changes waiting for the source in use would wait unseen after
+        // the switch: they are sent first, or the switch waits.
+        self.empty_queue(app, leaving).await?;
         // They would be lost with the switch: rather not switch yet.
         let unsent = self.send_waiting_closes().await;
         if unsent > 0 {
@@ -530,6 +617,11 @@ impl SyncEngine {
         }
         // A request of the source that leaves may be answered just then; let it be folded in first.
         let gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await.ok();
+        // What waited for the other source when it was last in use comes with it.
+        let (waiting, stuck) = queue::load_for(&self.cache_dir, kind);
+        if stuck {
+            self.queue_file.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(kind);
+        }
         let (left, mut kept, data) = {
             let mut inner = self.lock();
             let left = inner.source;
@@ -540,7 +632,7 @@ impl SyncEngine {
             } else {
                 inner.connected.remove(&kind);
             }
-            inner.install(kind, token, snapshot);
+            inner.install(kind, token, snapshot, waiting);
             (left, kept, task_data(&inner))
         };
         if let Some(kept) = &mut kept {
@@ -583,7 +675,10 @@ impl SyncEngine {
             let ended = source.forget_account(secret.as_deref()).await?;
             self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
             self.lock().connected.remove(&kind);
-            return Ok((joined(ended, self.forget_cache(kind)), false));
+            // What waited for it in its own file goes with the account.
+            let waiting = queue::load(&self.queue_path(kind)).0.len();
+            let dropped = self.forget_queue(kind, waiting);
+            return Ok((joined(joined(dropped, ended), self.forget_cache(kind)), false));
         }
 
         let unsent = self.send_waiting_closes().await;
@@ -592,7 +687,7 @@ impl SyncEngine {
         let ended = source.forget_account(secret.as_deref()).await?;
         self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
 
-        let data = {
+        let (data, waiting) = {
             let mut inner = self.lock();
             // From here on an answer still on its way is for an account that
             // is no longer connected, and is dropped when it arrives.
@@ -608,15 +703,20 @@ impl SyncEngine {
             inner.filter_forced = false;
             inner.failures = 0;
             inner.closing.clear();
+            inner.forget_flights();
             inner.done = Done::for_source(kind);
             inner.connected.remove(&kind);
-            task_data(&inner)
+            // The changes waiting for it go with the account.
+            let waiting = std::mem::take(&mut inner.queue).len();
+            inner.queue_blocked = false;
+            (task_data(&inner), waiting)
         };
         // An answer that was already being folded in may still be writing the
         // cache; let it finish, so that the file is not written after it is deleted.
         let _ = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await;
         let unsent = (unsent > 0).then(|| not_sent_before_disconnect(unsent, kind));
-        let note = joined(joined(unsent, ended), self.forget_cache(kind));
+        let dropped = self.forget_queue(kind, waiting);
+        let note = joined(joined(joined(unsent, dropped), ended), self.forget_cache(kind));
 
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         emit(app, DATA_EVENT, data);
@@ -652,6 +752,8 @@ impl SyncEngine {
         let moved = notion.mapping().is_some_and(|old| old.data_source_id != mapping.data_source_id);
         let active = self.active_kind() == SourceKind::Notion;
         if moved && active {
+            // What waits is about the pages of the database in use: sent first, or the change waits.
+            self.empty_queue(app, SourceKind::Notion).await?;
             let unsent = self.send_waiting_closes().await;
             if unsent > 0 {
                 return Err(not_sent_yet(unsent, SourceKind::Notion));
@@ -664,7 +766,9 @@ impl SyncEngine {
                 let data = {
                     let mut inner = self.lock();
                     let token = inner.token.take();
-                    inner.install(SourceKind::Notion, token, Snapshot::default());
+                    // The queue is empty by now (`empty_queue`).
+                    let queue = std::mem::take(&mut inner.queue);
+                    inner.install(SourceKind::Notion, token, Snapshot::default(), queue);
                     task_data(&inner)
                 };
                 emit(app, FILTER_EVENT, Option::<FilterResult>::None);
@@ -723,9 +827,24 @@ impl SyncEngine {
         self.emit_status(app);
 
         let source = self.sources.get(session.kind);
+        let began = Instant::now();
         let run_filter = match source.sync(&session.token, &cursor).await {
-            Ok(delta) => self.absorb(app, &session, delta, |_| Touched::default()),
-            Err(error) => return self.finish_err(app, &session, &cursor, error),
+            Ok(delta) => {
+                let (changed, full) = (delta.tasks.len(), delta.full_sync);
+                diagnostics::info(
+                    "sync",
+                    &format!("{} cycle ok ({}) in {} ms: {changed} task(s) changed", session.kind.name(), if full { "full" } else { "incremental" }, began.elapsed().as_millis()),
+                );
+                self.absorb(app, &session, delta, |inner| {
+                    // The source answers: what waits may be sent again.
+                    inner.queue_blocked = false;
+                    Touched::default()
+                })
+            }
+            Err(error) => {
+                diagnostics::warn("sync", &format!("{} cycle failed after {} ms: {} error", session.kind.name(), began.elapsed().as_millis(), queue::error_kind(&error)));
+                return self.finish_err(app, &session, &cursor, error);
+            }
         };
         // The filter has its own endpoint and needs no place in the queue.
         drop(gate);
@@ -736,6 +855,8 @@ impl SyncEngine {
                 if run_filter {
                     self.fetch_filter(app).await;
                 }
+                // Against the tasks just read, the changes waiting go out.
+                self.flush_queue(app, false).await;
                 self.emit_status(app);
                 POLL_INTERVAL
             }
@@ -872,7 +993,13 @@ impl SyncEngine {
                 }
                 ApiError::Network(_) => {
                     inner.phase = Phase::Offline;
-                    backoff
+                    // Changes are waiting: the connection is tried again sooner,
+                    // so that they go soon after it is back.
+                    if inner.queue.is_empty() {
+                        backoff
+                    } else {
+                        backoff.min(QUEUE_RETRY)
+                    }
                 }
                 ApiError::RateLimited(wait) => {
                     inner.phase = Phase::Error;
@@ -955,6 +1082,30 @@ impl SyncEngine {
         self.cache_dir.join(kind.cache_file())
     }
 
+    fn queue_path(&self, kind: SourceKind) -> PathBuf {
+        self.cache_dir.join(kind.queue_file())
+    }
+
+    /// Deletes a source's queue file, and those kept aside as unreadable, for
+    /// a disconnect: `waiting` changes were in it. A note for the user when
+    /// there were any.
+    fn forget_queue(&self, kind: SourceKind, waiting: usize) -> Option<String> {
+        let mut stuck = self.queue_file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        stuck.remove(&kind);
+        let path = self.queue_path(kind);
+        let mut files = queue::aside_paths(&path);
+        files.push(path);
+        for each in files {
+            if let Err(error) = queue::forget(&each) {
+                crate::diagnostics::error("queue", &format!("a queue file of {} could not be deleted ({:?})", kind.name(), error.kind()));
+            }
+        }
+        (waiting > 0).then(|| {
+            crate::diagnostics::warn("queue", &format!("dropped {waiting} waiting change(s) for {} at disconnect", kind.name()));
+            queue::dropped_at_disconnect(waiting, kind)
+        })
+    }
+
     fn save_cache(&self, kind: SourceKind, snapshot: &Snapshot) {
         let path = self.cache_path(kind);
         if let Err(error) = store::save(&path, snapshot) {
@@ -1013,8 +1164,20 @@ pub fn start(app: &AppHandle) {
     });
 }
 
+/// The tasks for the page: the snapshot as it is while nothing waits, else
+/// with the queue laid over it.
 fn task_data(inner: &Inner) -> TaskData {
-    TaskData { snapshot: inner.snapshot.view(), closing: inner.closing.view() }
+    if inner.queue.is_empty() {
+        return TaskData { snapshot: inner.snapshot.view(), closing: inner.closing.view(), pending: Vec::new() };
+    }
+    let shown = queue::overlay(&inner.snapshot.tasks, &inner.snapshot.projects, &inner.queue);
+    let mut closing = inner.closing.view();
+    for id in shown.closing {
+        if !closing.iter().any(|each| each.id == id) {
+            closing.push(ClosingTask { id, undoable: false });
+        }
+    }
+    TaskData { snapshot: inner.snapshot.view_over(&shown.tasks), closing, pending: shown.marks }
 }
 
 fn status_of(inner: &Inner) -> SyncStatus {
@@ -1025,6 +1188,8 @@ fn status_of(inner: &Inner) -> SyncStatus {
         synced_at: inner.snapshot.synced_at,
         has_snapshot: inner.snapshot.is_loaded(),
         setup: inner.setup.clone(),
+        pending: inner.queue.len(),
+        pending_error: inner.queue.iter().rev().find_map(|item| item.last_error.clone()),
     }
 }
 

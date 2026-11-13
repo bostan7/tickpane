@@ -1,6 +1,8 @@
 // Todoist objects as the backend forwards them. Field names follow the Todoist
 // API (snake_case), unlike the rest of the app.
 
+import type { PendingMark } from "./backend";
+
 export interface Due {
   /** `YYYY-MM-DD`, or a date-time when the task has a time of day. */
   date: string;
@@ -93,6 +95,8 @@ export interface TaskData {
   filters: SavedFilter[];
   /** Still in `tasks`, but on their way out: the lists leave them out. */
   closing: ClosingTask[];
+  /** Changes made while the service could not be reached, already laid over `tasks`; absent from an older payload. */
+  pending?: PendingMark[];
 }
 
 export const EMPTY_DATA: TaskData = { tasks: [], projects: [], sections: [], labels: [], filters: [], closing: [] };

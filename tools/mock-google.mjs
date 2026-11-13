@@ -132,6 +132,14 @@
 //                             ratelimit403 (403 rateLimitExceeded). oauth only has http500,
 //                             drop, unauthorized (401 invalid_client), ratelimit; any other
 //                             mode there answers 400 invalid_request. clear=1 empties the queue
+//                             api=tasks&mode=lost: the next N task inserts (POST lists/{l}/tasks)
+//                             are carried out (the task exists, with its `updated`, and shows in
+//                             a list with updatedMin / showHidden / showCompleted) and the
+//                             connection then drops without an answer; other requests are not
+//                             touched and do not use it up. Only for api=tasks
+//   /control/offline?on=1|0   on=1 makes every non-control request (OAuth, Tasks, Calendar)
+//                             fail as if the network were down (the socket is destroyed, no
+//                             answer); on=0 ends it. state shows "offline"
 //   /control/slow?ms=N        delays every answer (not controls) by N milliseconds
 //   /control/clock?offset_ms=N  moves the mock clock (dates, `updated`, Date header) by N ms
 //   Tasks:
@@ -308,6 +316,7 @@ function init() {
     mode: "approve",
     ttl: 3599,
     failQueue: [],
+    offline: false,
     slowMs: 0,
     codes: new Map(),
     access: new Map(),
@@ -1150,8 +1159,9 @@ function bearer(req) {
 }
 
 // ---------------------------------------------------------------- failures
-function takeFail(api) {
-  const f = S.failQueue.find((x) => x.api === api && x.times > 0);
+function takeFail(api, isInsert = false) {
+  // "lost" waits for a task insert; the other requests pass it by.
+  const f = S.failQueue.find((x) => x.api === api && x.times > 0 && (x.mode !== "lost" || isInsert));
   if (f) f.times--;
   return f ?? null;
 }
@@ -1246,6 +1256,7 @@ async function route(req, res) {
   const rawBody = await readBody(req);
   const entry = logEntry(req, url, rawBody);
   let dropped = false;
+  if (S.offline) { dropped = true; res.on("close", () => { entry.status = "dropped"; }); return req.socket.destroy(); }
   const writeHead = res.writeHead.bind(res);
   res.writeHead = (s, ...rest) => { entry.status = s; return writeHead(s, ...rest); };
   res.on("close", () => { if (dropped) entry.status = "dropped"; });
@@ -1270,8 +1281,10 @@ async function route(req, res) {
     }
     const api = p.startsWith("/tasks/v1/") ? "tasks" : p.startsWith("/calendar/v3/") ? "calendar" : null;
     if (!api) throw notFound();
-    const f = takeFail(api);
-    if (f) {
+    const isInsert = api === "tasks" && req.method === "POST" && /^\/tasks\/v1\/lists\/[^/]+\/tasks$/.test(p);
+    const f = takeFail(api, isInsert);
+    const lostAnswer = f?.mode === "lost";
+    if (f && !lostAnswer) {
       if (f.mode === "drop") { dropped = true; return req.socket.destroy(); }
       const e = failError(api, f.mode);
       return send(res, e.status, e.body, e.headers);
@@ -1284,6 +1297,7 @@ async function route(req, res) {
     const [status, obj] = api === "tasks"
       ? tasksApi(req.method, segsOf("/tasks/v1/"), url.searchParams, body, grant)
       : calendarApi(req.method, segsOf("/calendar/v3/"), url.searchParams, grant);
+    if (lostAnswer) { dropped = true; return req.socket.destroy(); }
     send(res, status, obj);
   } catch (e) {
     if (e instanceof HttpError) return send(res, e.status, e.body, e.headers);
@@ -1364,11 +1378,13 @@ function controlRun(name, q) {
       if (q.get("clear") === "1") { S.failQueue = []; return ok(); }
       const api = q.get("api"), mode = q.get("mode");
       if (!["oauth", "tasks", "calendar"].includes(api)) throw new Error("api: oauth, tasks or calendar");
-      if (!["http500", "drop", "unauthorized", "scope", "disabled", "ratelimit", "ratelimit403"].includes(mode)) throw new Error("unknown mode");
+      if (!["http500", "drop", "unauthorized", "scope", "disabled", "ratelimit", "ratelimit403", "lost"].includes(mode)) throw new Error("unknown mode");
+      if (mode === "lost" && api !== "tasks") throw new Error("lost is only for api=tasks");
       const times = Number(q.get("times") ?? 1);
       S.failQueue.push({ api, mode, times });
       return ok({ api, mode, times });
     }
+    case "offline": S.offline = q.get("on") === "1"; return ok({ offline: S.offline });
     case "slow": S.slowMs = Math.max(0, Number(q.get("ms") ?? 0)); return ok({ ms: S.slowMs });
     case "clock": clockOffset = Number(q.get("offset_ms") ?? 0); return ok({ now: iso(now()) });
     case "edit": {
@@ -1506,7 +1522,7 @@ function controlRun(name, q) {
 }
 function state() {
   return {
-    now: iso(now()), today: todayStr(), dstChange: dstChangeDay(BUC), authorizeMode: S.mode, accessTtl: S.ttl, slowMs: S.slowMs, clockOffsetMs: clockOffset,
+    now: iso(now()), today: todayStr(), dstChange: dstChangeDay(BUC), authorizeMode: S.mode, accessTtl: S.ttl, offline: S.offline, slowMs: S.slowMs, clockOffsetMs: clockOffset,
     failures: S.failQueue.filter((f) => f.times > 0), syncVersion: S.ver, syncExpiredUpTo: S.expiredUpTo, demo: DEMO,
     client: { id: CLIENT_ID },
     tokens: { accessTokens: S.access.size, refreshTokens: S.refresh.size, codes: S.codes.size, revoked: [...new Set([...S.refresh.values()])].filter((g) => g.revoked).length },

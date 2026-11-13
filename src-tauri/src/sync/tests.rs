@@ -56,7 +56,6 @@ fn entry(kind: SourceKind) -> &'static str {
 fn quick() -> Timings {
     Timings {
         undo_window: Duration::from_millis(300),
-        retry_delay: Duration::from_millis(50),
         exit_timeout: Duration::from_secs(2),
         settle_wait: Duration::from_millis(500),
         done_gap: Duration::ZERO,
@@ -138,6 +137,19 @@ impl Rig {
 
     fn cache(&self, kind: SourceKind) -> PathBuf {
         self.dir.join(kind.cache_file())
+    }
+
+    fn queue(&self, kind: SourceKind) -> PathBuf {
+        self.dir.join(kind.queue_file())
+    }
+
+    /// A second engine on the same folder, secrets and services: what the
+    /// next start of the app finds.
+    fn restart(&self, active: SourceKind, timings: Timings) -> App<MockRuntime> {
+        let sources = Sources::of(self.todoist.clone(), self.notion.clone(), self.google.clone());
+        let app = mock_app();
+        app.manage(SyncEngine::with_parts(sources, self.secrets.clone(), true, self.dir.clone(), active, None, timings));
+        app
     }
 
     /// The names of the tasks on show: in the snapshot and not ticked.
@@ -241,7 +253,26 @@ fn connecting_shows_the_tasks_at_once_and_the_first_sync_reads_what_changed_sinc
 }
 
 #[test]
-fn a_tick_goes_out_after_the_undo_window_and_again_under_the_same_id_after_a_network_error() {
+fn an_unreachable_source_is_tried_at_least_every_half_minute_while_changes_wait() {
+    let rig = connected("retry", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // With nothing waiting, the waits grow as before.
+        for expected in [15, 30, 60, 120, 120] {
+            rig.todoist.fail(Op::Sync, ApiError::Network("no connection".into()));
+            assert_eq!(engine.cycle(app).await, std::time::Duration::from_secs(expected));
+        }
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.complete(app, "1".into()).unwrap();
+        until("the close to join the queue", || engine.bundle().status.pending == 1).await;
+        // A change waits: the source is asked again within half a minute.
+        rig.todoist.fail(Op::Sync, ApiError::Network("no connection".into()));
+        assert_eq!(engine.cycle(app).await, std::time::Duration::from_secs(30));
+    });
+}
+
+#[test]
+fn a_tick_goes_out_after_the_undo_window_and_after_a_network_error_waits_in_the_queue_for_the_next_sync() {
     let rig = connected("tick", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
     let (engine, app) = (rig.engine(), rig.handle());
     rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
@@ -252,13 +283,32 @@ fn a_tick_goes_out_after_the_undo_window_and_again_under_the_same_id_after_a_net
         assert_eq!(rig.shown(), ["Buy milk"]);
         assert!(rig.todoist.sent_changes().is_empty());
 
-        until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
+        // In the queue, and then in its file a moment later.
+        until("the close to join the queue", || engine.bundle().status.pending == 1 && rig.queue(SourceKind::Todoist).exists()).await;
+        // Still out of sight, past its Undo, written down, and not tried again before a sync.
+        assert_eq!(engine.bundle().data.closing, [ClosingTask { id: "1".into(), undoable: false }]);
+        assert_eq!(engine.bundle().data.pending[0].kind, queue::PendingKind::Close);
+        assert_eq!(rig.shown(), ["Buy milk"]);
+        assert!(rig.queue(SourceKind::Todoist).exists());
+        assert_eq!(engine.bundle().status.pending_error.as_deref(), Some("Could not reach Todoist: no connection."));
+        assert_eq!(engine.pending_items()[0].label, "Complete “Call dentist”");
+        assert_eq!(engine.pending_items()[0].attempts, 1);
+        pause(200).await;
+        assert_eq!(rig.todoist.sent_changes().len(), 1);
+        assert!(rig.events(NOTICE_EVENT).is_empty());
+        assert_eq!(rig.events(STATUS_EVENT).last().unwrap()["pending"], 1);
+
+        // The next sync sends it, under the same id.
+        engine.cycle(app).await;
         let sent = rig.todoist.sent_changes();
         assert_eq!(sent.len(), 2, "one attempt that failed and one that went through");
-        assert_eq!(sent[0], sent[1], "the retry is the same change, under the same id");
+        assert_eq!(sent[0], sent[1], "sent again as the same change, under the same id");
         assert_eq!(closes(&sent[0]), ["1"]);
+        assert!(engine.bundle().data.closing.is_empty());
+        assert_eq!((engine.bundle().status.pending, engine.bundle().status.pending_error), (0, None));
         assert_eq!(rig.shown(), ["Buy milk"]);
         assert!(rig.todoist.open_task("1").is_none());
+        assert!(!rig.queue(SourceKind::Todoist).exists());
         // Remembered for "done today".
         let remembered: Vec<String> = engine.lock().snapshot.closed_here.iter().map(|each| each.task.content.clone()).collect();
         assert_eq!(remembered, ["Call dentist"]);
@@ -299,7 +349,7 @@ fn a_close_the_source_refuses_brings_the_task_back_with_a_notice() {
 }
 
 #[test]
-fn an_edit_that_is_refused_or_cannot_be_sent_is_put_back() {
+fn an_edit_that_is_refused_is_put_back_and_one_that_cannot_be_sent_waits_in_the_queue() {
     let rig = connected("edit", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
@@ -307,16 +357,29 @@ fn an_edit_that_is_refused_or_cannot_be_sent_is_put_back() {
         let refused = engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist" }))).await.unwrap_err();
         assert_eq!(refused, "Todoist did not accept the change. Item not found.");
         assert_eq!(rig.shown(), ["Buy milk", "Call dentist"]);
+        assert_eq!(engine.bundle().status.pending, 0);
 
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
-        let failed = engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap_err();
-        assert_eq!(failed, "Not saved. Todoist could not be reached.");
-        assert_eq!(rig.shown(), ["Buy milk", "Call dentist"]);
-
-        // And one that goes through stays, as the source now has it.
-        engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk", "priority": 4 }))).await.unwrap();
+        engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
+        // It shows, marked as waiting; the snapshot keeps what Todoist said.
         assert_eq!(rig.shown(), ["Buy oat milk", "Call dentist"]);
+        assert_eq!(engine.lock().snapshot.tasks["2"].content, "Buy milk");
+        let data = engine.bundle().data;
+        assert_eq!(data.pending.len(), 1);
+        assert_eq!((data.pending[0].id.as_str(), data.pending[0].kind), ("2", queue::PendingKind::Edit));
+        assert_eq!(rig.events(DATA_EVENT).last().unwrap()["pending"][0]["kind"], "edit");
+        assert_eq!(engine.pending_items()[0].label, "Rename “Buy milk”");
+
+        // The next sync sends it.
+        engine.cycle(app).await;
+        assert_eq!(rig.todoist.open_task("2").unwrap().content, "Buy oat milk");
+        assert!(engine.bundle().data.pending.is_empty());
+        assert_eq!(rig.shown(), ["Buy oat milk", "Call dentist"]);
+
+        // And one that goes through at once stays, as the source now has it.
+        engine.update(app, edit(json!({ "id": "2", "priority": 4 }))).await.unwrap();
         assert_eq!(rig.todoist.open_task("2").unwrap().priority, 4);
+        assert_eq!(engine.bundle().status.pending, 0);
 
         let gone = engine.update(app, edit(json!({ "id": "9", "content": "x" }))).await.unwrap_err();
         assert_eq!(gone, "That task is no longer in Todoist.");
@@ -353,7 +416,7 @@ fn a_source_that_reads_no_add_text_gets_the_date_and_project_as_given() {
         let due: DueInput = serde_json::from_value(json!({ "date": "2026-11-12T09:00:00" })).unwrap();
         let added = engine.add(app, " Buy milk ".into(), Some(due.clone()), Some("work".into())).await.unwrap().unwrap();
         assert_eq!(added.content, "Buy milk");
-        let asked = rig.notion.calls().into_iter().find_map(|call| match call { Call::Add(task) => Some(task), _ => None }).unwrap();
+        let asked = rig.notion.calls().into_iter().find_map(|call| match call { Call::Add(task, _) => Some(task), _ => None }).unwrap();
         assert_eq!(asked, NewTask { text: "Buy milk".into(), due: Some(due), project_id: Some("work".into()) });
         // It shows at once.
         assert_eq!(rig.shown(), ["Buy milk", "Existing page"]);
@@ -362,7 +425,7 @@ fn a_source_that_reads_no_add_text_gets_the_date_and_project_as_given() {
         let odd: DueInput = serde_json::from_value(json!({ "date": "tomorrow" })).unwrap();
         assert_eq!(engine.add(app, "Call mum".into(), Some(odd), None).await.unwrap_err(), "That date could not be read.");
         assert_eq!(engine.add(app, "   ".into(), None, None).await.unwrap_err(), "Type a task first.");
-        let adds = rig.notion.calls().into_iter().filter(|call| matches!(call, Call::Add(_))).count();
+        let adds = rig.notion.calls().into_iter().filter(|call| matches!(call, Call::Add(..))).count();
         assert_eq!(adds, 1);
     });
 }
@@ -374,7 +437,7 @@ fn todoist_gets_the_add_text_as_typed_and_the_core_does_not_read_the_date() {
     run(async {
         // What an older page sends: no date, no project.
         engine.add(app, "Call dentist tomorrow 9am #Personal".into(), None, None).await.unwrap();
-        let asked = rig.todoist.calls().into_iter().find_map(|call| match call { Call::Add(task) => Some(task), _ => None }).unwrap();
+        let asked = rig.todoist.calls().into_iter().find_map(|call| match call { Call::Add(task, _) => Some(task), _ => None }).unwrap();
         assert_eq!(asked, NewTask { text: "Call dentist tomorrow 9am #Personal".into(), due: None, project_id: None });
     });
 }
@@ -590,8 +653,8 @@ fn texts_name_the_source_in_use() {
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         rig.notion.fail(Op::Apply, ApiError::Network("no connection".into()));
-        let failed = engine.update(app, edit(json!({ "id": "n1", "content": "Renamed" }))).await.unwrap_err();
-        assert_eq!(failed, "Not saved. Notion could not be reached.");
+        engine.update(app, edit(json!({ "id": "n1", "content": "Renamed" }))).await.unwrap();
+        assert_eq!(engine.bundle().status.pending_error.as_deref(), Some("Could not reach Notion: no connection."));
         assert_eq!(engine.update(app, edit(json!({ "id": "x", "content": "y" }))).await.unwrap_err(), "That task is no longer in Notion.");
         assert_eq!(
             engine.connect_source(app, SourceKind::Notion, "wrong".into()).await.unwrap_err(),
@@ -603,7 +666,8 @@ fn texts_name_the_source_in_use() {
         assert_eq!(engine.bundle().status.error.as_deref(), Some("Could not reach Notion: no connection."));
         assert_eq!(engine.bundle().status.phase, Phase::Offline);
 
-        engine.disconnect_source(app, SourceKind::Notion).await.unwrap();
+        let (note, _) = engine.disconnect_source(app, SourceKind::Notion).await.unwrap();
+        assert_eq!(note.as_deref(), Some("1 change waiting for Notion was dropped."));
         assert_eq!(engine.complete(app, "n1".into()).unwrap_err(), "Connect your Notion account first.");
     });
 }
@@ -1166,4 +1230,673 @@ fn a_google_sign_in_is_put_in_use_with_its_tasks_or_with_what_stands_in_the_way(
     assert!(!engine.bundle().status.has_snapshot);
     assert_eq!(run(engine.cycle(app)), WAIT_FOR_SETUP);
     assert_eq!(engine.bundle().status.setup.as_deref(), Some(problem.as_str()));
+}
+
+// ------------------------------------------------------- changes made offline
+
+use super::queue::{PendingKind, Queued};
+
+/// What each change of a request does, and to which task.
+fn kinds_of(changes: &[Change]) -> Vec<(&'static str, String)> {
+    changes.iter().map(|change| (queue::word_of(&change.kind), queue::task_of(&change.kind).to_string())).collect()
+}
+
+fn due_at(date: &str) -> DueInput {
+    serde_json::from_value(json!({ "date": date })).unwrap()
+}
+
+#[test]
+fn changes_made_offline_show_at_once_and_go_out_in_order_after_the_next_sync() {
+    let rig = connected("queue-order", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk"), ("3", "Renew passport")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+    run(async {
+        engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
+        engine.complete(app, "1".into()).unwrap();
+        until("the tick to join the queue", || engine.bundle().status.pending == 2).await;
+        let unchanged = engine.update_many(app, vec![edit(json!({ "id": "3", "due": { "date": "2026-11-12" } }))]).await.unwrap();
+        assert!(unchanged.is_empty());
+        engine.update(app, edit(json!({ "id": "2", "projectId": "work" }))).await.unwrap();
+
+        // One request failed; what came after waits behind it, untried.
+        assert_eq!(rig.todoist.sent_changes().len(), 1);
+        let data = engine.bundle().data;
+        assert_eq!(data.closing, [ClosingTask { id: "1".into(), undoable: false }]);
+        assert_eq!(rig.shown(), ["Buy oat milk", "Renew passport"]);
+        let shown = |id: &str| data.snapshot.tasks.iter().find(|task| task.id == id).cloned().unwrap();
+        assert_eq!(shown("2").project_id.as_deref(), Some("work"));
+        assert_eq!(shown("3").due.unwrap().date, "2026-11-12");
+        let marks: Vec<(String, PendingKind)> = data.pending.iter().map(|mark| (mark.id.clone(), mark.kind)).collect();
+        assert_eq!(
+            marks,
+            [("2".into(), PendingKind::Edit), ("1".into(), PendingKind::Close), ("3".into(), PendingKind::Edit), ("2".into(), PendingKind::Move)]
+        );
+        let labels: Vec<String> = engine.pending_items().into_iter().map(|item| item.label).collect();
+        assert_eq!(labels, ["Rename “Buy milk”", "Complete “Call dentist”", "Reschedule “Renew passport”", "Move “Buy oat milk”"]);
+        // The snapshot is still what Todoist said.
+        assert_eq!(engine.lock().snapshot.tasks["2"].content, "Buy milk");
+
+        // Todoist answers again: one request, in the order they were made.
+        engine.cycle(app).await;
+        let last = rig.todoist.sent_changes().pop().unwrap();
+        assert_eq!(
+            kinds_of(&last),
+            [("update", "2".to_string()), ("close", "1".to_string()), ("update", "3".to_string()), ("move", "2".to_string())]
+        );
+        let status = engine.bundle().status;
+        assert_eq!((status.pending, status.pending_error), (0, None));
+        assert!(engine.bundle().data.pending.is_empty() && engine.bundle().data.closing.is_empty());
+        assert!(rig.todoist.open_task("1").is_none());
+        let two = rig.todoist.open_task("2").unwrap();
+        assert_eq!((two.content.as_str(), two.project_id.as_deref()), ("Buy oat milk", Some("work")));
+        assert_eq!(rig.todoist.open_task("3").unwrap().due.unwrap().date, "2026-11-12");
+        assert_eq!(rig.shown(), ["Buy oat milk", "Renew passport"]);
+        assert!(!rig.queue(SourceKind::Todoist).exists());
+        assert!(rig.events(NOTICE_EVENT).is_empty());
+    });
+}
+
+#[test]
+fn a_task_renamed_offline_and_then_back_is_sent_both_renames() {
+    let rig = connected("queue-rename-back", SourceKind::Todoist, &[("1", "Call dentist")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+    run(async {
+        engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist" }))).await.unwrap();
+        // Worked out against the task as it shows: the name it had is a change again.
+        engine.update(app, edit(json!({ "id": "1", "content": "Call dentist" }))).await.unwrap();
+        assert_eq!(rig.shown(), ["Call dentist"]);
+        assert_eq!(engine.bundle().status.pending, 2);
+
+        engine.cycle(app).await;
+        let last = rig.todoist.sent_changes().pop().unwrap();
+        let names: Vec<Option<&str>> = last
+            .iter()
+            .map(|change| match &change.kind {
+                ChangeKind::Update { content, .. } => content.as_deref(),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, [Some("Call the dentist"), Some("Call dentist")]);
+        assert_eq!(rig.todoist.open_task("1").unwrap().content, "Call dentist");
+        assert_eq!(engine.bundle().status.pending, 0);
+    });
+}
+
+#[test]
+fn an_add_that_cannot_be_sent_shows_a_temporary_task_and_goes_out_later_under_the_same_key() {
+    let rig = connected("queue-add", SourceKind::Todoist, &[("1", "Call dentist")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // Todoist makes the task, but its answer is lost on the way back.
+        rig.todoist.lose(Op::Add);
+        let temporary = engine.add(app, "Call mum".into(), None, None).await.unwrap().unwrap();
+        assert!(temporary.id.starts_with("pending:"), "{}", temporary.id);
+        assert_eq!(temporary.content, "Call mum");
+        assert_eq!(rig.shown(), ["Call dentist", "Call mum"]);
+        let item = engine.pending_items().remove(0);
+        assert_eq!((item.kind, item.label.as_str(), item.uncertain, item.attempts), (PendingKind::Add, "Add “Call mum”", true, 1));
+        assert_eq!(item.task_id.as_deref(), Some(temporary.id.as_str()));
+        assert_eq!(engine.bundle().data.pending[0].id, temporary.id);
+
+        // It cannot be ticked or changed before it is added.
+        let waiting = "That task is still waiting to be added to Todoist.";
+        assert_eq!(engine.complete(app, temporary.id.clone()).unwrap_err(), waiting);
+        assert_eq!(engine.update(app, edit(json!({ "id": temporary.id, "content": "x" }))).await.unwrap_err(), waiting);
+        let unchanged = engine.update_many(app, vec![edit(json!({ "id": temporary.id, "due": { "date": "2026-11-12" } }))]).await.unwrap();
+        assert_eq!(unchanged, [Unchanged { id: temporary.id.clone(), name: "Call mum".into(), reason: waiting.into() }]);
+
+        // The next attempt fails too: it stays, tried twice now.
+        rig.todoist.fail(Op::Add, ApiError::Server("it answered 502".into()));
+        engine.cycle(app).await;
+        assert_eq!(engine.pending_items()[0].attempts, 2);
+        // And the one after goes through: Todoist knows the key and hands back the task it made the first time.
+        engine.cycle(app).await;
+        let keys = rig.todoist.add_keys();
+        assert_eq!(keys.len(), 3);
+        assert!(keys.iter().all(|key| *key == keys[0]), "{keys:?}");
+        assert_eq!(format!("pending:{}", keys[0]), temporary.id);
+        assert_eq!(rig.todoist.open_names(), ["Call dentist", "Call mum"]);
+        assert_eq!(rig.shown(), ["Call dentist", "Call mum"]);
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert!(!engine.bundle().data.snapshot.tasks.iter().any(|task| task.id.starts_with("pending:")));
+    });
+}
+
+#[test]
+fn an_add_whose_answer_was_lost_is_found_at_a_source_without_keys_and_not_made_twice() {
+    let rig = connected("queue-adopt", SourceKind::Notion, &[("n1", "Notion page")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        rig.notion.lose(Op::Add);
+        let asked_at = now_ms();
+        let temporary = engine.add(app, "Call mum".into(), Some(due_at("2026-11-12")), Some("work".into())).await.unwrap().unwrap();
+        assert_eq!((temporary.project_id.as_deref(), temporary.due.as_ref().map(|due| due.date.as_str())), (Some("work"), Some("2026-11-12")));
+        engine.cycle(app).await;
+
+        // Notion was asked whether the first attempt made it, from a little before that attempt, and it had.
+        let looked: Vec<(NewTask, u64)> = rig
+            .notion
+            .calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::FindAdded(task, since) => Some((task, since)),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(looked.len(), 1);
+        assert_eq!(looked[0].0.text, "Call mum");
+        assert!(looked[0].1 <= asked_at.saturating_sub(100_000), "{} {asked_at}", looked[0].1);
+        assert_eq!(rig.notion.add_keys().len(), 1);
+        assert_eq!(rig.notion.open_names(), ["Call mum", "Notion page"]);
+        assert_eq!(rig.shown(), ["Call mum", "Notion page"]);
+        assert_eq!(engine.bundle().status.pending, 0);
+    });
+}
+
+#[test]
+fn a_waiting_change_can_be_discarded_and_nothing_of_it_is_sent() {
+    let rig = connected("queue-discard", SourceKind::Todoist, &[("1", "Call dentist")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        rig.todoist.fail(Op::Add, ApiError::Network("no connection".into()));
+        engine.add(app, "Call mum".into(), None, None).await.unwrap().unwrap();
+        engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist" }))).await.unwrap();
+        let items = engine.pending_items();
+        assert_eq!(items.len(), 2);
+        // The request may have arrived: the page asks before it is discarded.
+        assert!(items[0].uncertain && !items[1].uncertain);
+
+        pause(100).await;
+        rig.forget_events();
+        engine.discard_pending(app, &items[0].id).unwrap();
+        assert_eq!(rig.shown(), ["Call the dentist"]);
+        assert!(!rig.events(DATA_EVENT).is_empty());
+        assert_eq!(rig.events(STATUS_EVENT).last().unwrap()["pending"], 1);
+        assert_eq!(engine.discard_pending(app, &items[0].id).unwrap_err(), "That change is no longer waiting to be sent.");
+        engine.discard_pending(app, &items[1].id).unwrap();
+        assert_eq!(rig.shown(), ["Call dentist"]);
+        assert!(!rig.queue(SourceKind::Todoist).exists());
+
+        engine.cycle(app).await;
+        assert!(rig.todoist.sent_changes().is_empty());
+        assert_eq!(rig.todoist.add_keys().len(), 1);
+        assert_eq!(rig.todoist.open_names(), ["Call dentist"]);
+    });
+}
+
+#[test]
+fn a_waiting_change_that_is_refused_or_was_overtaken_elsewhere_is_dropped_with_a_notice() {
+    let rig = connected("queue-refused", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk"), ("3", "Renew passport")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+    run(async {
+        engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist" }))).await.unwrap();
+        engine.update(app, edit(json!({ "id": "2", "due": { "date": "2026-11-13" } }))).await.unwrap();
+        engine.update(app, edit(json!({ "id": "3", "content": "Renew the passport", "priority": 4 }))).await.unwrap();
+        // Meanwhile Todoist turns down changes to the first, and the second is rescheduled on the phone.
+        rig.todoist.refuse("1", "Item not found");
+        let mut moved = fake::task("2", "Buy milk");
+        moved.due = Some(due_at("2026-11-20").preview());
+        rig.todoist.put(moved);
+
+        engine.cycle(app).await;
+        let notices = rig.events(NOTICE_EVENT);
+        assert!(
+            notices.contains(&json!({ "tasks": ["Buy milk"], "reason": "It was changed elsewhere while Tickpane could not reach Todoist; the new date was not applied." })),
+            "{notices:?}"
+        );
+        assert!(notices.contains(&json!({ "tasks": ["Call dentist"], "reason": "Item not found." })), "{notices:?}");
+        // The second was not sent over the phone's date; the others went in one request.
+        let last = rig.todoist.sent_changes().pop().unwrap();
+        assert_eq!(kinds_of(&last), [("update", "1".to_string()), ("update", "3".to_string())]);
+        assert_eq!(rig.todoist.open_task("2").unwrap().due.unwrap().date, "2026-11-20");
+        assert_eq!(rig.shown(), ["Buy milk", "Call dentist", "Renew the passport"]);
+        assert_eq!(engine.bundle().status.pending, 0);
+
+        // Refused as a whole: it leaves the queue too, with the reason.
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.update(app, edit(json!({ "id": "3", "content": "Renew it" }))).await.unwrap();
+        rig.todoist.fail(Op::Apply, ApiError::Rejected { status: 400, message: "Invalid request".into() });
+        pause(100).await;
+        rig.forget_events();
+        engine.cycle(app).await;
+        assert_eq!(rig.events(NOTICE_EVENT), [json!({ "tasks": ["Renew the passport"], "reason": "Invalid request." })]);
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert_eq!(rig.shown(), ["Buy milk", "Call dentist", "Renew the passport"]);
+    });
+}
+
+#[test]
+fn a_failure_that_may_pass_keeps_the_item_counts_the_attempt_and_holds_the_queue_until_a_sync() {
+    let rig = connected("queue-again", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+    run(async {
+        engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist" }))).await.unwrap();
+        // Todoist answers the sync, but not the change.
+        rig.todoist.fail(Op::Apply, ApiError::Server("it answered 503".into()));
+        engine.cycle(app).await;
+        let item = engine.pending_items().remove(0);
+        assert_eq!((item.attempts, item.last_error.as_deref()), (2, Some("Todoist had a problem: it answered 503.")));
+        assert_eq!(engine.bundle().status.pending_error.as_deref(), Some("Todoist had a problem: it answered 503."));
+        assert_eq!(rig.shown(), ["Buy milk", "Call the dentist"]);
+        let file = store_queue(&rig);
+        assert_eq!((file[0].attempts, file[0].last_error.as_deref()), (2, Some("Todoist had a problem: it answered 503.")));
+
+        // Until a sync goes through, a new change waits behind it and nothing is tried.
+        let tried = rig.todoist.sent_changes().len();
+        engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
+        pause(100).await;
+        assert_eq!(rig.todoist.sent_changes().len(), tried);
+        assert_eq!(engine.bundle().status.pending, 2);
+        rig.todoist.fail(Op::Sync, ApiError::Network("no connection".into()));
+        engine.cycle(app).await;
+        assert_eq!(rig.todoist.sent_changes().len(), tried);
+        assert_eq!(engine.bundle().status.phase, Phase::Offline);
+
+        // The token is turned down as they are sent: they stay, and the reconnect screen shows.
+        rig.todoist.fail(Op::Apply, ApiError::Unauthorized);
+        engine.cycle(app).await;
+        assert_eq!(engine.bundle().status.auth, Auth::Invalid);
+        assert_eq!(engine.bundle().status.pending, 2);
+        // Connected again: they go out, checked against what the account holds.
+        engine.connect_source(app, SourceKind::Todoist, TODOIST_SECRET.into()).await.unwrap();
+        assert_eq!(engine.bundle().status.pending, 2);
+        engine.cycle(app).await;
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert_eq!(rig.todoist.open_names(), ["Buy oat milk", "Call the dentist"]);
+    });
+}
+
+/// The queue file as the next start would read it.
+fn store_queue(rig: &Rig) -> Vec<Queued> {
+    queue::load(&rig.queue(SourceKind::Todoist)).0
+}
+
+#[test]
+fn a_switch_waits_until_the_queue_is_sent_and_the_other_source_s_waiting_changes_show_when_it_is_put_in_use() {
+    let rig = rig("queue-switch", SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::Notion]);
+    rig.todoist.put(fake::task("t1", "Todoist task"));
+    rig.notion.put(fake::task("n1", "Notion page"));
+    // Notion's own waiting change, from an earlier run, in its own file.
+    let rename = Change::update("n1", Some("Renamed in the widget"), None, None, None).unwrap();
+    queue::save(&rig.queue(SourceKind::Notion), &[Queued::change(rename, Some(fake::task("n1", "Notion page")), None, 1)]).unwrap();
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.cycle(app).await;
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.update(app, edit(json!({ "id": "t1", "content": "Renamed" }))).await.unwrap();
+
+        // Still out of reach when the switch is asked for: refused, and nothing changes.
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        let refused = engine.set_source(app, SourceKind::Notion).await.unwrap_err();
+        assert_eq!(refused, "1 change could not be sent to Todoist yet. Try again when Todoist can be reached, or discard them in the pending list.");
+        assert_eq!(engine.active_kind(), SourceKind::Todoist);
+        assert_eq!(rig.shown(), ["Renamed"]);
+        assert_eq!(engine.bundle().status.pending, 1);
+        assert!(requests(&rig.notion).is_empty());
+
+        // Reachable again: the queue goes first, then the switch.
+        assert!(engine.set_source(app, SourceKind::Notion).await.unwrap());
+        assert_eq!(rig.todoist.open_task("t1").unwrap().content, "Renamed");
+        assert!(!rig.queue(SourceKind::Todoist).exists());
+        // Notion's waiting change is in use now, and goes out after its first sync.
+        assert_eq!(engine.bundle().status.pending, 1);
+        assert_eq!(engine.pending_items()[0].label, "Rename “Notion page”");
+        engine.cycle(app).await;
+        assert_eq!(rig.notion.open_task("n1").unwrap().content, "Renamed in the widget");
+        assert_eq!(rig.shown(), ["Renamed in the widget"]);
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert!(!rig.queue(SourceKind::Notion).exists());
+    });
+}
+
+#[test]
+fn disconnecting_drops_the_waiting_changes_and_their_file_and_says_how_many() {
+    let rig = connected("queue-disconnect", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+    run(async {
+        engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist" }))).await.unwrap();
+        engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
+        assert!(rig.queue(SourceKind::Todoist).exists());
+        let (note, active) = engine.disconnect_source(app, SourceKind::Todoist).await.unwrap();
+        assert!(active);
+        assert_eq!(note.as_deref(), Some("2 changes waiting for Todoist were dropped."));
+        assert!(!rig.queue(SourceKind::Todoist).exists());
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert!(engine.pending_items().is_empty());
+        assert_eq!(rig.todoist.open_names(), ["Buy milk", "Call dentist"]);
+
+        // A source not in use: its file goes with it too.
+        queue::save(&rig.queue(SourceKind::Notion), &[Queued::change(Change::close("n1"), None, None, 1)]).unwrap();
+        // And one kept aside as unreadable, which may name its tasks.
+        let aside = queue::aside_path(&rig.queue(SourceKind::Notion));
+        fs::write(&aside, "{ half a file").unwrap();
+        rig.secrets.put(entry(SourceKind::Notion), NOTION_SECRET);
+        let (note, active) = engine.disconnect_source(app, SourceKind::Notion).await.unwrap();
+        assert_eq!((note.as_deref(), active), (Some("1 change waiting for Notion was dropped."), false));
+        assert!(!rig.queue(SourceKind::Notion).exists());
+        assert!(!aside.exists());
+    });
+}
+
+#[test]
+fn at_exit_the_ticked_tasks_join_the_queue_file_before_anything_is_sent_and_the_next_start_sends_what_did_not_go() {
+    let rig = connected_with("queue-exit", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk"), ("3", "Renew passport")], patient());
+    let (engine, app) = (rig.engine(), rig.handle());
+    // A change already waiting, and two tasks ticked a moment ago, still in their Undo window.
+    rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+    run(engine.update(app, edit(json!({ "id": "3", "content": "Renew the passport" })))).unwrap();
+    engine.complete(app, "1".into()).unwrap();
+    engine.complete(app, "2".into()).unwrap();
+    // What the file holds as the request goes out.
+    let seen: Arc<Mutex<Vec<String>>> = Arc::default();
+    let (path, record) = (rig.queue(SourceKind::Todoist), seen.clone());
+    rig.todoist.on_send(move || {
+        let items = queue::load(&path).0;
+        *record.lock().unwrap() = items.iter().map(|item| format!("{} {}", item.word(), item.task_id())).collect();
+    });
+
+    // Todoist cannot be reached as the app ends.
+    rig.todoist.fail(Op::Send, ApiError::Network("no connection".into()));
+    engine.finish_closes();
+    engine.flush();
+    assert_eq!(*seen.lock().unwrap(), ["update 3", "close 1", "close 2"]);
+    // Only the closes were sent, and they wait in the file with the rest.
+    let sends: Vec<Vec<Change>> = rig.todoist.calls().into_iter().filter_map(|call| match call { Call::Send { changes } => Some(changes), _ => None }).collect();
+    assert_eq!(sends.len(), 1);
+    assert_eq!(closes(&sends[0]), ["1", "2"]);
+    assert_eq!(store_queue(&rig).len(), 3);
+
+    // The next start shows them at once, from the cache and the file, and its first sync sends them.
+    let next = rig.restart(SourceKind::Todoist, quick());
+    let (engine, app) = (next.state::<SyncEngine>(), next.handle());
+    let data = engine.bundle().data;
+    assert_eq!(data.closing, [ClosingTask { id: "1".into(), undoable: false }, ClosingTask { id: "2".into(), undoable: false }]);
+    assert!(data.snapshot.tasks.iter().any(|task| task.content == "Renew the passport"));
+    assert_eq!(engine.bundle().status.pending, 3);
+    // Before the first sync has read the tasks as they are now, a new change waits behind them.
+    let sent = rig.todoist.sent_changes().len();
+    run(async {
+        engine.update(app, edit(json!({ "id": "3", "priority": 4 }))).await.unwrap();
+        pause(100).await;
+    });
+    assert_eq!(rig.todoist.sent_changes().len(), sent);
+    assert_eq!(engine.bundle().status.pending, 4);
+    run(engine.cycle(app));
+    assert_eq!(engine.bundle().status.pending, 0);
+    assert_eq!(kinds_of(&rig.todoist.sent_changes().pop().unwrap()).len(), 4);
+    assert_eq!(rig.todoist.open_names(), ["Renew the passport"]);
+    assert_eq!(rig.todoist.open_task("3").unwrap().priority, 4);
+    assert!(!rig.queue(SourceKind::Todoist).exists());
+
+    // When Todoist answers at exit, what went through leaves the file.
+    engine.complete(app, "3".into()).unwrap();
+    engine.finish_closes();
+    assert!(rig.todoist.open_task("3").is_none());
+    assert!(!rig.queue(SourceKind::Todoist).exists());
+    let remembered: Vec<String> = engine.lock().snapshot.closed_here.iter().map(|each| each.task.content.clone()).collect();
+    assert_eq!(remembered.iter().filter(|name| *name == "Renew the passport").count(), 1, "{remembered:?}");
+}
+
+#[test]
+fn while_nothing_waits_every_write_goes_out_at_once_as_it_always_has() {
+    use crate::todoist::Command;
+    let rig = connected("queue-empty", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        let before = requests(&rig.todoist).len();
+        engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist", "priority": 4 }))).await.unwrap();
+        engine.complete(app, "2".into()).unwrap();
+        until("the tick to be settled", || engine.bundle().data.closing.is_empty()).await;
+        engine.add(app, "Call mum tomorrow".into(), None, None).await.unwrap();
+
+        // One request each, in the very shapes Todoist has always been sent.
+        let calls = requests(&rig.todoist)[before..].to_vec();
+        assert_eq!(calls.len(), 3, "{calls:?}");
+        let Call::Apply { changes, .. } = &calls[0] else { panic!("{calls:?}") };
+        assert_eq!(
+            serde_json::to_string(&Command::from(&changes[0])).unwrap(),
+            format!(r#"{{"type":"item_update","uuid":"{}","args":{{"content":"Call the dentist","id":"1","priority":4}}}}"#, changes[0].id)
+        );
+        let Call::Apply { changes, .. } = &calls[1] else { panic!("{calls:?}") };
+        assert_eq!(serde_json::to_string(&Command::from(&changes[0])).unwrap(), format!(r#"{{"type":"item_close","uuid":"{}","args":{{"id":"2"}}}}"#, changes[0].id));
+        assert!(matches!(&calls[2], Call::Add(task, _) if task.text == "Call mum tomorrow"), "{calls:?}");
+        // Nothing waited and nothing was written down.
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert!(engine.bundle().data.pending.is_empty());
+        assert!(!rig.queue(SourceKind::Todoist).exists());
+        assert!(rig.events(STATUS_EVENT).iter().all(|status| status["pending"] == 0));
+    });
+}
+
+#[test]
+fn a_restore_that_cannot_be_sent_waits_in_the_queue_and_shows_the_task_meanwhile() {
+    let rig = connected("queue-restore", SourceKind::Todoist, &[("a", "Done here"), ("b", "Still open")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.complete(app, "a".into()).unwrap();
+        until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
+        until("the completion to be listed", || engine.done_today().items.len() == 1).await;
+        let key = engine.done_today().items[0].key.clone();
+
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.restore(app, key).await.unwrap();
+        assert_eq!(rig.shown(), ["Done here", "Still open"]);
+        assert!(engine.done_today().items.is_empty());
+        assert_eq!(engine.pending_items()[0].label, "Restore “Done here”");
+        assert_eq!(engine.bundle().data.pending[0].kind, PendingKind::Restore);
+        assert!(!engine.lock().snapshot.tasks.contains_key("a"));
+
+        engine.cycle(app).await;
+        assert!(rig.todoist.open_task("a").is_some());
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert_eq!(rig.shown(), ["Done here", "Still open"]);
+    });
+}
+
+/// An edit made from the page on its own task, as a click would start one.
+fn spawn_update(app: &AppHandle<MockRuntime>, value: Value) -> tauri::async_runtime::JoinHandle<Result<(), String>> {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { app.state::<SyncEngine>().update(&app, edit(value)).await })
+}
+
+#[test]
+fn two_changes_on_their_way_when_the_connection_drops_wait_in_the_order_they_were_made_and_neither_is_lost() {
+    let rig = connected("queue-in-flight", SourceKind::Todoist, &[("1", "Call dentist")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // The rename is held on its way, and the connection drops under it.
+        let go_on = rig.todoist.hold(Op::Apply);
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        let first = spawn_update(app, json!({ "id": "1", "content": "Call the dentist" }));
+        until("the rename to be on its way", || rig.todoist.holding() == 1).await;
+        // Meanwhile the priority is changed too, on the task as it shows, renamed.
+        let second = spawn_update(app, json!({ "id": "1", "priority": 4 }));
+        until("the priority to show", || engine.lock().snapshot.tasks["1"].priority == 4).await;
+        go_on.notify_one();
+        first.await.unwrap().unwrap();
+        second.await.unwrap().unwrap();
+
+        // Both wait, in the order they were made: the second was not sent past the first.
+        assert_eq!(rig.todoist.sent_changes().len(), 1);
+        let items = engine.pending_items();
+        let listed: Vec<(&str, u32)> = items.iter().map(|item| (item.label.as_str(), item.attempts)).collect();
+        assert_eq!(listed, [("Rename “Call dentist”", 1), ("Change “Call the dentist”", 0)]);
+        let seqs: Vec<u64> = store_queue(&rig).iter().map(|item| item.seq).collect();
+        assert!(seqs[0] < seqs[1], "{seqs:?}");
+        // The snapshot is what Todoist holds; what shows has both.
+        let known = engine.lock().snapshot.tasks["1"].clone();
+        assert_eq!((known.content.as_str(), known.priority), ("Call dentist", 1));
+        let shown = engine.bundle().data.snapshot.tasks.into_iter().find(|task| task.id == "1").unwrap();
+        assert_eq!((shown.content.as_str(), shown.priority), ("Call the dentist", 4));
+
+        // Todoist answers again: both go out, in that order, and neither is lost.
+        rig.todoist.forget_failures();
+        engine.cycle(app).await;
+        let last = rig.todoist.sent_changes().pop().unwrap();
+        assert_eq!(kinds_of(&last), [("update", "1".to_string()), ("update", "1".to_string())]);
+        let task = rig.todoist.open_task("1").unwrap();
+        assert_eq!((task.content.as_str(), task.priority), ("Call the dentist", 4));
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert!(rig.events(NOTICE_EVENT).is_empty(), "{:?}", rig.events(NOTICE_EVENT));
+    });
+}
+
+#[test]
+fn a_tick_keeps_its_place_in_the_order_from_when_the_task_was_ticked() {
+    let rig = connected("queue-tick-order", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.complete(app, "1".into()).unwrap();
+        // Within the Undo window, a rename that cannot be sent.
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
+        until("the tick to join the queue", || engine.bundle().status.pending == 2).await;
+        let kinds: Vec<PendingKind> = engine.pending_items().iter().map(|item| item.kind).collect();
+        assert_eq!(kinds, [PendingKind::Close, PendingKind::Edit]);
+        engine.cycle(app).await;
+        let last = rig.todoist.sent_changes().pop().unwrap();
+        assert_eq!(kinds_of(&last), [("close", "1".to_string()), ("update", "2".to_string())]);
+        assert_eq!(rig.todoist.open_names(), ["Buy oat milk"]);
+    });
+}
+
+#[test]
+fn an_add_whose_attempt_failed_does_not_take_a_task_of_its_name_completed_since_for_its_own() {
+    let rig = connected("queue-add-same-name", SourceKind::GoogleTasks, &[("g1", "Buy milk"), ("g2", "Water the plants")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // Offline, another "Buy milk": its attempt does not get through, though it might have.
+        rig.google.fail(Op::Add, ApiError::Network("no connection".into()));
+        let temporary = engine.add(app, "Buy milk".into(), None, None).await.unwrap().unwrap();
+        assert!(engine.pending_items()[0].uncertain);
+        // The one from before is completed on the phone meanwhile.
+        rig.google.complete_elsewhere("g1", now_ms());
+        engine.cycle(app).await;
+
+        // Google Tasks was asked, and the one from before was not taken for the new one: that is added.
+        assert!(rig.google.calls().iter().any(|call| matches!(call, Call::FindAdded(..))));
+        assert_eq!(rig.google.open_names(), ["Buy milk", "Water the plants"]);
+        assert!(rig.google.open_task("g1").is_none());
+        let key = temporary.id.trim_start_matches("pending:");
+        assert_eq!(rig.google.add_keys(), [key, key]);
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert_eq!(rig.shown(), ["Buy milk", "Water the plants"]);
+    });
+}
+
+#[test]
+fn two_adds_of_one_name_whose_answers_were_lost_stay_two() {
+    let rig = connected("queue-two-adds", SourceKind::Notion, &[("n1", "Notion page")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // The first is made, but its answer is lost; the second waits behind it.
+        rig.notion.lose(Op::Add);
+        engine.add(app, "Buy milk".into(), None, None).await.unwrap().unwrap();
+        engine.add(app, "Buy milk".into(), None, None).await.unwrap().unwrap();
+        assert_eq!(engine.bundle().status.pending, 2);
+
+        // Back: the first is found made; the second's first attempt does not get through.
+        rig.notion.fail(Op::Add, ApiError::Network("no connection".into()));
+        engine.cycle(app).await;
+        assert_eq!(engine.bundle().status.pending, 1);
+        assert!(engine.pending_items()[0].uncertain);
+        assert_eq!(rig.notion.open_names(), ["Buy milk", "Notion page"]);
+        // The next time, the task the first made is not taken for the second: it is added.
+        engine.cycle(app).await;
+        assert_eq!(rig.notion.open_names(), ["Buy milk", "Buy milk", "Notion page"]);
+        assert_eq!(rig.shown(), ["Buy milk", "Buy milk", "Notion page"]);
+        assert_eq!(engine.bundle().status.pending, 0);
+    });
+}
+
+#[test]
+fn a_waiting_restore_that_is_discarded_puts_the_completion_back_in_done_today_to_be_restored_again() {
+    let rig = connected("queue-restore-discard", SourceKind::Todoist, &[("a", "Done here"), ("b", "Still open")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.complete(app, "a".into()).unwrap();
+        until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
+        until("the completion to be listed", || engine.done_today().items.len() == 1).await;
+        let key = engine.done_today().items[0].key.clone();
+
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.restore(app, key.clone()).await.unwrap();
+        assert!(engine.done_today().items.is_empty());
+        let item = engine.pending_items().remove(0);
+        assert_eq!(item.kind, PendingKind::Restore);
+        // While it waits, the completion cannot be restored a second time.
+        assert_eq!(engine.restore(app, key.clone()).await.unwrap_err(), "That task is no longer among the ones completed lately.");
+
+        rig.forget_events();
+        engine.discard_pending(app, &item.id).unwrap();
+        // Listed again, restorable, and the page is told.
+        let listed = engine.done_today().items;
+        assert_eq!(listed.iter().map(|each| each.key.as_str()).collect::<Vec<_>>(), [key.as_str()]);
+        assert!(listed[0].no_restore.is_none());
+        assert_eq!(rig.events(DONE_EVENT).last().unwrap()["items"][0]["key"], key.as_str());
+        assert_eq!(rig.shown(), ["Still open"]);
+
+        // And restored again, now that Todoist answers.
+        engine.restore(app, key).await.unwrap();
+        assert!(rig.todoist.open_task("a").is_some());
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert_eq!(rig.shown(), ["Done here", "Still open"]);
+        assert!(engine.done_today().items.is_empty());
+    });
+}
+
+#[test]
+fn a_queue_file_another_program_holds_at_start_is_not_written_over_until_it_can_be_kept_aside() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let rig = connected("queue-held", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
+    // What waited when the app last ended, in a file another program holds as the app starts.
+    let path = rig.queue(SourceKind::Todoist);
+    let rename = Change::update("1", Some("Renamed before"), None, None, None).unwrap();
+    queue::save(&path, &[Queued::change(rename, Some(fake::task("1", "Call dentist")), None, 1).ordered(1)]).unwrap();
+    let before = fs::read(&path).unwrap();
+    let held = fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+    let next = rig.restart(SourceKind::Todoist, quick());
+    let (engine, app) = (next.state::<SyncEngine>(), next.handle());
+    run(async {
+        engine.cycle(app).await;
+        assert_eq!(engine.bundle().status.pending, 0);
+        // A change that cannot be sent waits, but the file there is not written over.
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
+        assert_eq!(engine.bundle().status.pending, 1);
+    });
+    drop(held);
+    assert_eq!(fs::read(&path).unwrap(), before);
+    // Let go: the next write keeps it aside, whole, and then writes the queue.
+    run(engine.update(app, edit(json!({ "id": "2", "priority": 4 })))).unwrap();
+    assert_eq!(fs::read(queue::aside_path(&path)).unwrap(), before);
+    assert_eq!(queue::load(&path).0.len(), 2);
+}
+
+#[test]
+fn a_reminder_goes_by_the_task_as_it_shows_and_counts_a_waiting_completion_as_ticked() {
+    let rig = connected("queue-reminder", SourceKind::Todoist, &[]);
+    for (id, name, at) in [("1", "Call dentist", "2026-11-12T09:00:00"), ("2", "Buy milk", "2026-11-12T10:00:00")] {
+        let mut dated = fake::task(id, name);
+        dated.due = Some(due_at(at).preview());
+        rig.todoist.put(dated);
+    }
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.cycle(app).await;
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.update(app, edit(json!({ "id": "2", "due": { "date": "2026-11-12T11:00:00" } }))).await.unwrap();
+        // Moved while offline: the new time is the one that holds.
+        assert_eq!(engine.occurrence("2", "2026-11-12T11:00:00"), Occurrence::Open);
+        assert_eq!(engine.occurrence("2", "2026-11-12T10:00:00"), Occurrence::Gone);
+        // Ticked while offline, behind it in the queue: counted as ticked.
+        engine.complete(app, "1".into()).unwrap();
+        until("the tick to join the queue", || engine.bundle().status.pending == 2).await;
+        assert_eq!(engine.occurrence("1", "2026-11-12T09:00:00"), Occurrence::Closing);
+    });
 }

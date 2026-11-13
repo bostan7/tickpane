@@ -18,6 +18,8 @@
 mod shell;
 
 pub use shell::{open_folder, pick_file};
+// For backups (backup.rs): the same dialogs with other titles and filters.
+pub use shell::{pick_backup_file, save_backup_file};
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
@@ -842,7 +844,7 @@ fn built_in(name: &str) -> Option<Skin> {
 
 /// The skin files in the folder, as (stem, path), sorted by file name: at
 /// most `MAX_FILES`, only files ending in `EXTENSION`, and no links.
-fn installed_files(dir: &Path) -> Vec<(String, PathBuf)> {
+pub fn installed_files(dir: &Path) -> Vec<(String, PathBuf)> {
     let mut files = all_installed_files(dir);
     files.truncate(MAX_FILES);
     files
@@ -925,7 +927,13 @@ pub fn install(dir: &Path, source: &Path) -> Result<Installed, SkinError> {
         return Err(SkinError::one("Choose the skin file again."));
     }
     let bytes = read_file(source)?;
-    let skin = parse(&bytes)?;
+    install_bytes(dir, &bytes)
+}
+
+/// The same as `install`, for a skin file whose contents are in hand already
+/// (a backup carries them): checked, and then saved under its slug.
+pub fn install_bytes(dir: &Path, bytes: &[u8]) -> Result<Installed, SkinError> {
+    let skin = parse(bytes)?;
     let slug = slug(&skin.name);
     let target = dir.join(format!("{slug}{EXTENSION}"));
     let updated = target.exists();
@@ -948,7 +956,7 @@ pub fn install(dir: &Path, source: &Path) -> Result<Installed, SkinError> {
     let write = || -> io::Result<()> {
         fs::create_dir_all(dir)?;
         let temporary = dir.join(format!("{slug}{EXTENSION}.tmp"));
-        fs::write(&temporary, &bytes)?;
+        fs::write(&temporary, bytes)?;
         fs::rename(&temporary, &target).inspect_err(|_| {
             let _ = fs::remove_file(&temporary);
         })

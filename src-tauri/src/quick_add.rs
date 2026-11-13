@@ -150,8 +150,9 @@ fn come_on_screen(hwnd: HWND) {
     if unsafe { IsWindowVisible(hwnd) } != 0 {
         return;
     }
-    place(hwnd, win::hwnd(PREVIOUS.load(Relaxed)));
+    let target = place(hwnd, win::hwnd(PREVIOUS.load(Relaxed)));
     show(hwnd);
+    settle(hwnd, target);
 }
 
 /// Hides the popup. If it had the keyboard, the window that had it before gets it back.
@@ -167,8 +168,9 @@ pub fn reveal(app: &AppHandle) {
     if hwnd.is_null() || SHOWN.swap(true, Relaxed) {
         return;
     }
-    place(hwnd, unsafe { GetForegroundWindow() });
+    let target = place(hwnd, unsafe { GetForegroundWindow() });
     show(hwnd);
+    settle(hwnd, target);
     emit(app, SHOWN_EVENT, Shown { focused: false });
 }
 
@@ -257,9 +259,24 @@ fn bring_forward(hwnd: HWND) -> bool {
     }
 }
 
-fn place(hwnd: HWND, foreground: HWND) {
-    if let Some(monitor) = working_monitor(foreground) {
-        geometry::move_to(hwnd as isize, popup_rect(&monitor, f64::from(HEIGHT.load(Relaxed))));
+/// Puts the hidden popup where it opens on the monitor the user works on, at
+/// that monitor's scale, and says where that is.
+fn place(hwnd: HWND, foreground: HWND) -> Option<Rect> {
+    let monitor = working_monitor(foreground)?;
+    let target = popup_rect(&monitor, f64::from(HEIGHT.load(Relaxed)));
+    geometry::move_to(hwnd as isize, target);
+    Some(target)
+}
+
+/// Once on screen, the popup is put back where `place` put it if it is not
+/// there. A window that was moved onto a monitor with another scale while it
+/// was hidden can be told of the new scale only when it is shown, and the
+/// window layer then rescales it from the size it had on the monitor before.
+fn settle(hwnd: HWND, target: Option<Rect>) {
+    if let Some(target) = target {
+        if win::window_rect(hwnd) != Some(target) {
+            geometry::move_to(hwnd as isize, target);
+        }
     }
 }
 
@@ -377,6 +394,35 @@ mod tests {
         let rect = popup_rect(&monitor(work, 1.0), 86.0);
         assert_eq!((rect.left, rect.right), (-1240, -680));
         assert!(rect.top > 0 && rect.bottom < 1040);
+    }
+
+    fn inside(rect: Rect, area: Rect) -> bool {
+        rect.left >= area.left && rect.top >= area.top && rect.right <= area.right && rect.bottom <= area.bottom
+    }
+
+    #[test]
+    fn is_the_same_size_to_the_eye_on_monitors_with_other_scales_and_places() {
+        // Work areas with a taskbar of 48 logical pixels: one above the primary
+        // monitor and reaching left of it, one left of it, one above and left.
+        let cases = [
+            (Rect { left: -640, top: -1620, right: 3200, bottom: -48 }, 1.0),
+            (Rect { left: -3840, top: 0, right: 0, bottom: 2064 }, 2.0),
+            (Rect { left: -2560, top: -1440, right: 0, bottom: -72 }, 1.5),
+            (Rect { left: 0, top: 0, right: 2560, bottom: 1368 }, 1.5),
+        ];
+        for (work, scale) in cases {
+            let rect = popup_rect(&monitor(work, scale), 86.0);
+            assert!(inside(rect, work), "{work:?} at {scale}: {rect:?}");
+            assert_eq!(rect.width(), (WIDTH * scale).round() as i32, "{work:?} at {scale}");
+            assert_eq!(rect.height(), (86.0 * scale).round() as i32, "{work:?} at {scale}");
+            // Centred across, and the same share of the free height above it.
+            assert!(((rect.left - work.left) - (work.right - rect.right)).abs() <= 1, "{rect:?}");
+            let above = f64::from(rect.top - work.top) / f64::from(work.height() - rect.height());
+            assert!((above - TOP_FRACTION).abs() < 0.01, "{above}");
+        }
+        // Worked out by hand, for the monitor above at 100% and the one at the left at 200%.
+        assert_eq!(popup_rect(&monitor(cases[0].0, 1.0), 86.0), Rect { left: 1000, top: -1263, right: 1560, bottom: -1177 });
+        assert_eq!(popup_rect(&monitor(cases[1].0, 2.0), 86.0), Rect { left: -2480, top: 454, right: -1360, bottom: 626 });
     }
 
     #[test]

@@ -2,13 +2,26 @@
 //! and editing them. Each change shows at once and is then sent to the
 //! source, whose answer replaces the guess. The source stays the only source
 //! of truth.
+//!
+//! While nothing waits in the queue (`queue`), a change goes out at once, as
+//! it always has; one that cannot reach the source for a reason that may
+//! pass joins the queue instead of being taken back. While something waits,
+//! a change joins the queue behind it, to keep the order: so does one made
+//! while nothing waited, when something waits by the time it would go out.
+//!
+//! A change on its way shows in the snapshot (a `Preview`) until the source
+//! answers. A change made meanwhile is worked out over it; should the first
+//! not get through, what it showed is taken back field by field, leaving
+//! what the later one shows, which then builds on the value from before.
 
 use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Deserializer, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
+use uuid::Uuid;
 
+use super::queue::{self, Queued};
 use super::{emit, now_ms, sentence, task_data, Auth, FilterResult, Inner, Session, SyncEngine, Touched, DATA_EVENT};
 use crate::source::model::{ApiError, DueInput, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
 use crate::source::{Change, Descriptions, NewTask, SourceKind};
@@ -16,13 +29,105 @@ use crate::store::Snapshot;
 
 /// A timer may fire a hair early; a close this near its time is sent anyway.
 const TIMER_SLACK: Duration = Duration::from_millis(100);
-const NOTICE_EVENT: &str = "task-notice";
+pub(super) const NOTICE_EVENT: &str = "task-notice";
 /// How many changes go into one request when several tasks are changed at
 /// once. Todoist takes up to 100 commands, and a change can need two.
-const BATCH: usize = 50;
+pub(super) const BATCH: usize = 50;
 /// Why a change was not made: the widget was put to another source or
 /// account between the change and its sending.
 const MOVED_ON: &str = "The widget was switched to another source or account before this could be sent.";
+
+/// What became of changes sent at once (`run_direct`).
+pub(super) enum Outcome {
+    /// The source answered; it refused these.
+    Answered(Refusals),
+    /// They wait in the queue, which `wait` put them in: `tried` when they
+    /// were sent and did not get through, else they were not sent at all,
+    /// because changes made before them were waiting by then.
+    Waiting { tried: bool },
+}
+
+/// A change on its way to the source that shows in the snapshot before the
+/// source has answered. The changes made after it were worked out over it.
+pub(super) struct Preview {
+    /// Its place in the order changes are made (`Queued::seq`).
+    seq: u64,
+    /// Each task it changed, as it was and as it shows.
+    changed: Vec<(Task, Task)>,
+    /// A completed task it put back among the open ones (a restore).
+    inserted: Option<Task>,
+}
+
+impl Preview {
+    fn touches(&self, id: &str) -> bool {
+        self.inserted.as_ref().is_some_and(|task| task.id == id) || self.changed.iter().any(|(before, _)| before.id == id)
+    }
+}
+
+/// Puts back in `task` each field that `before` → `after` changed and that
+/// still shows `after`'s value. Returns whether any was put back.
+fn revert(task: &mut Task, before: &Task, after: &Task) -> bool {
+    let mut any = false;
+    macro_rules! fields {
+        ($($field:ident),*) => {$(
+            if before.$field != after.$field && task.$field == after.$field {
+                task.$field = before.$field.clone();
+                any = true;
+            }
+        )*};
+    }
+    fields!(content, description, project_id, section_id, parent_id, child_order, day_order, priority, due, labels, checked, is_deleted);
+    any
+}
+
+impl Inner {
+    /// What a change on its way shows, kept until the source answers.
+    pub(super) fn previewed(&mut self, seq: u64, changed: Vec<(Task, Task)>, inserted: Option<Task>) {
+        if !changed.is_empty() || inserted.is_some() {
+            self.previews.push(Preview { seq, changed, inserted });
+        }
+    }
+
+    /// The source has the change: what it shows is the source's now.
+    pub(super) fn landed(&mut self, seq: u64) {
+        self.previews.retain(|each| each.seq != seq);
+    }
+
+    /// Takes back what a change showed, field by field. A field that a change
+    /// made after it, still on its way, has changed again stays as that one
+    /// shows it, and that change now builds on the value from before, which
+    /// is what the source still has. Tasks in `except` are left as they are:
+    /// the source's answer described them. Returns whether anything changed.
+    pub(super) fn take_back(&mut self, seq: u64, except: &HashSet<String>) -> bool {
+        let Some(index) = self.previews.iter().position(|each| each.seq == seq) else {
+            return false;
+        };
+        let gone = self.previews.remove(index);
+        let mut any = false;
+        if let Some(task) = &gone.inserted {
+            // A later change was made on top of it: the queue shows them both.
+            let built_on = self.previews.iter().any(|each| each.seq > seq && each.touches(&task.id));
+            if !except.contains(&task.id) && self.snapshot.tasks.get(&task.id).is_some_and(|now| now == task || built_on) {
+                self.snapshot.tasks.remove(&task.id);
+                any = true;
+            }
+        }
+        for (before, after) in &gone.changed {
+            if !except.contains(&before.id) {
+                if let Some(now) = self.snapshot.tasks.get_mut(&before.id) {
+                    any |= revert(now, before, after);
+                }
+            }
+            for later in self.previews.iter_mut().filter(|each| each.seq > seq) {
+                for (was, shows) in later.changed.iter_mut().filter(|(was, _)| was.id == before.id) {
+                    revert(was, before, after);
+                    revert(shows, before, after);
+                }
+            }
+        }
+        any
+    }
+}
 
 /// A change to one task, as the page sends it. Fields that are left out stay as they are.
 #[derive(Debug, Deserialize)]
@@ -60,9 +165,14 @@ struct Planned {
     id: String,
     /// The task's name, for the message if the change does not go through.
     name: String,
+    /// The task as it showed when the change was made.
+    task: Task,
     changes: Vec<Change>,
-    /// Each task the change touched, as it was and as it shows now.
-    changed: Vec<(Task, Task)>,
+    /// The place of its first change in the order changes are made; the
+    /// others follow. Its preview, if it shows one, goes by this too.
+    seq: u64,
+    /// When it was made, in Unix milliseconds.
+    made_at: u64,
 }
 
 impl Planned {
@@ -85,12 +195,13 @@ pub struct ClosingTask {
     pub undoable: bool,
 }
 
-/// Tells the page that tasks it had hidden as done are back, and why.
+/// Tells the page that tasks it had hidden as done are back, or that a
+/// change waiting to be sent was not made, and why.
 #[derive(Clone, Serialize)]
-struct Notice {
+pub(super) struct Notice {
     /// The names of the tasks, as the source holds them.
-    tasks: Vec<String>,
-    reason: String,
+    pub(super) tasks: Vec<String>,
+    pub(super) reason: String,
 }
 
 /// One ticked task on its way to being completed.
@@ -100,6 +211,8 @@ struct Closing {
     /// attempt can complete a repeating task twice.
     change: Change,
     stage: Stage,
+    /// Its place in the order changes are made: taken when it was ticked.
+    seq: u64,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -119,11 +232,11 @@ pub(super) struct Closings(Vec<Closing>);
 
 impl Closings {
     /// Returns false if the task was already ticked.
-    fn add(&mut self, task_id: &str, send_at: Instant) -> bool {
+    fn add(&mut self, task_id: &str, send_at: Instant, seq: u64) -> bool {
         if self.0.iter().any(|closing| closing.task_id == task_id) {
             return false;
         }
-        self.0.push(Closing { task_id: task_id.to_string(), change: Change::close(task_id), stage: Stage::Waiting(send_at) });
+        self.0.push(Closing { task_id: task_id.to_string(), change: Change::close(task_id), stage: Stage::Waiting(send_at), seq });
         true
     }
 
@@ -139,13 +252,14 @@ impl Closings {
         before - self.0.len()
     }
 
-    /// Marks the tasks whose wait is over as being sent, and returns them with their changes.
-    fn start_due(&mut self, now: Instant) -> Vec<(String, Change)> {
+    /// Marks the tasks whose wait is over as being sent, and returns them
+    /// with their changes and their places in the order.
+    fn start_due(&mut self, now: Instant) -> Vec<(String, Change, u64)> {
         let mut due = Vec::new();
         for closing in &mut self.0 {
             if matches!(closing.stage, Stage::Waiting(at) if at <= now) {
                 closing.stage = Stage::Sending;
-                due.push((closing.task_id.clone(), closing.change.clone()));
+                due.push((closing.task_id.clone(), closing.change.clone(), closing.seq));
             }
         }
         due
@@ -162,6 +276,22 @@ impl Closings {
         if let Some(closing) = self.0.iter_mut().find(|closing| closing.change.id() == change_id) {
             closing.stage = Stage::Confirmed;
         }
+    }
+
+    /// The same for a repeating task whose completion was sent from the queue.
+    pub(super) fn hold_confirmed(&mut self, task_id: &str, change: Change) {
+        if !self.contains(task_id) {
+            self.0.push(Closing { task_id: task_id.to_string(), change, stage: Stage::Confirmed, seq: 0 });
+        }
+    }
+
+    /// Takes out every ticked task the source has not confirmed, with its
+    /// change and its place in the order, oldest first: those still in their
+    /// Undo window and those on their way.
+    pub(super) fn take_unconfirmed(&mut self) -> Vec<(String, Change, u64)> {
+        let (open, kept): (Vec<Closing>, Vec<Closing>) = std::mem::take(&mut self.0).into_iter().partition(|closing| closing.stage != Stage::Confirmed);
+        self.0 = kept;
+        open.into_iter().map(|closing| (closing.task_id, closing.change, closing.seq)).collect()
     }
 
     /// A sync has come in: the tasks that were only waiting for one can show
@@ -201,6 +331,8 @@ struct Sent {
     /// The task as it was when it was sent: what "done today" lists, and the
     /// date a repeating task goes back to if the completion is taken back.
     before: Option<Task>,
+    /// Its place in the order changes are made: taken when it was ticked.
+    seq: u64,
 }
 
 impl SyncEngine {
@@ -210,8 +342,13 @@ impl SyncEngine {
         let undo_window = self.timings.undo_window;
         let data = {
             let mut inner = self.lock();
-            connected(&inner)?;
-            if !inner.closing.add(&task_id, Instant::now() + undo_window) {
+            let session = connected(&inner)?;
+            if queue::is_temp(&task_id) {
+                return Err(queue::still_waiting(session.kind));
+            }
+            // Its place in the order is when it was ticked, not when it is sent.
+            let seq = inner.reserve(1);
+            if !inner.closing.add(&task_id, Instant::now() + undo_window, seq) {
                 return Ok(());
             }
             task_data(&inner)
@@ -243,7 +380,8 @@ impl SyncEngine {
         emit(app, DATA_EVENT, data);
     }
 
-    /// Tells the source about the ticked tasks whose Undo window has passed.
+    /// Tells the source about the ticked tasks whose Undo window has passed,
+    /// or, while changes wait in the queue, puts them behind those.
     async fn send_closes<R: Runtime>(&self, app: &AppHandle<R>) {
         let (session, sent, data) = {
             let mut inner = self.lock();
@@ -254,14 +392,28 @@ impl SyncEngine {
             if due.is_empty() {
                 return;
             }
+            if !inner.queue.is_empty() {
+                let now = now_ms();
+                let mut items = Vec::new();
+                for (task_id, change, seq) in due {
+                    inner.closing.finish(change.id());
+                    let base = queue::shown_task(&inner, &task_id);
+                    items.push(Queued::change(change, base, None, now).ordered(seq));
+                }
+                SyncEngine::enqueue(&mut inner, items, None);
+                let data = task_data(&inner);
+                drop(inner);
+                self.queued(app, data);
+                return;
+            }
             let sent: Vec<Sent> = due
                 .into_iter()
-                .map(|(task_id, change)| {
+                .map(|(task_id, change, seq)| {
                     let before = find_task(&inner, &task_id).cloned();
                     let name = before.as_ref().map(|task| task.content.clone()).unwrap_or_default();
                     let mut tree = inner.snapshot.descendants(&task_id);
                     tree.push(task_id.clone());
-                    Sent { task_id, change, name, tree, before }
+                    Sent { task_id, change, name, tree, before, seq }
                 })
                 .collect();
             (session, sent, task_data(&inner))
@@ -273,19 +425,43 @@ impl SyncEngine {
         let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
             settle_closes(inner, &sent, refused, mentioned)
         };
-        let mut outcome = self.run(app, &session, &changes, settle).await;
-        if matches!(outcome, Err(ApiError::Network(_))) && self.holds(&session) {
-            // The same change ids go out again, so an attempt that did arrive is not repeated.
-            tokio::time::sleep(self.timings.retry_delay).await;
-            outcome = self.run(app, &session, &changes, settle).await;
-        }
+        // They wait in the queue, out of sight as ticked tasks, under the
+        // same change ids, and go out after the next sync.
+        let wait = |inner: &mut Inner, error: Option<&ApiError>| {
+            let now = now_ms();
+            let words = error.map(|error| sentence(&error.describe(session.kind)));
+            let mut items = Vec::new();
+            for each in &sent {
+                // Not waiting any more: the queue has it already (the app is ending).
+                if inner.closing.finish(each.change.id()).is_none() {
+                    continue;
+                }
+                let mut item = Queued::change(each.change.clone(), each.before.clone(), None, now).ordered(each.seq);
+                if let Some(words) = &words {
+                    item.failed(words.clone(), now);
+                }
+                items.push(item);
+            }
+            if error.is_some() {
+                inner.queue_blocked = true;
+            }
+            SyncEngine::enqueue(inner, items, error);
+        };
+        let answer = match self.run_direct(app, &session, &changes, settle, wait).await {
+            Ok(Outcome::Waiting { tried }) => {
+                self.after_waiting(app, tried);
+                return;
+            }
+            Ok(Outcome::Answered(refused)) => Ok(refused),
+            Err(error) => Err(error),
+        };
         // Another source or account by now: switching and disconnecting have
         // already sent or dropped what was ticked.
         if !self.holds(&session) {
             return;
         }
 
-        let (back, reason): (Vec<&Sent>, String) = match outcome {
+        let (back, reason): (Vec<&Sent>, String) = match answer {
             Ok(refused) => {
                 let inner = self.lock();
                 // A refused task that is gone anyway was finished or deleted elsewhere: nothing to say.
@@ -316,19 +492,35 @@ impl SyncEngine {
     }
 
     /// Changes a task: shows the change at once, sends it, and takes it back if
-    /// it does not go through. The error is a message for the user.
+    /// it is refused. One that cannot reach the source for now waits in the
+    /// queue, and shows meanwhile. The error is a message for the user.
     pub async fn update<R: Runtime>(&self, app: &AppHandle<R>, edit: TaskEdit) -> Result<(), String> {
-        let (session, changes, changed, data) = {
+        let (session, task, changes, seq, made_at, data) = {
             let mut inner = self.lock();
             let session = connected(&inner)?;
+            if queue::is_temp(&edit.id) {
+                return Err(queue::still_waiting(session.kind));
+            }
             let gone = || format!("That task is no longer in {}.", session.kind.name());
-            let task = find_task(&inner, &edit.id).cloned().ok_or_else(gone)?;
+            // Against the task as it shows: a change waiting to be sent counts,
+            // and so does one on its way (it shows in the snapshot).
+            let task = queue::shown_task(&inner, &edit.id).ok_or_else(gone)?;
             let changes = changes_for(&task, &edit)?;
             if changes.is_empty() {
                 return Ok(());
             }
+            // Its place in the order, taken now: the moment the user made it.
+            let (seq, made_at) = (inner.reserve(changes.len()), now_ms());
+            if !inner.queue.is_empty() {
+                SyncEngine::enqueue(&mut inner, queued_changes(&task, &changes, made_at, seq), None);
+                let data = task_data(&inner);
+                drop(inner);
+                self.queued(app, data);
+                return Ok(());
+            }
             let changed = preview_edit(&mut inner.snapshot, &edit);
-            (session, changes, changed, task_data(&inner))
+            inner.previewed(seq, changed, None);
+            (session, task, changes, seq, made_at, task_data(&inner))
         };
         emit(app, DATA_EVENT, data);
 
@@ -336,24 +528,43 @@ impl SyncEngine {
             let mut touched = Touched::default();
             if !refused.is_empty() {
                 // The source's answer already holds the truth for the tasks it mentions.
-                put_back(&mut inner.snapshot, &changed, mentioned);
-            } else if !mentioned.contains(&edit.id) {
-                // The guess stays on show until a sync brings the real thing.
-                touched.stale = true;
+                inner.take_back(seq, mentioned);
+            } else {
+                inner.landed(seq);
+                if !mentioned.contains(&edit.id) {
+                    // The guess stays on show until a sync brings the real thing.
+                    touched.stale = true;
+                }
             }
             touched
         };
-        match self.run(app, &session, &changes, settle).await {
-            Ok(refused) => match changes.iter().find(|change| refused.contains_key(change.id())) {
+        // Should it not get through for now, or should changes made before it
+        // wait to be sent by then, it joins the queue, which shows it.
+        let wait = |inner: &mut Inner, error: Option<&ApiError>| {
+            // The snapshot goes back to what the source said.
+            inner.take_back(seq, &HashSet::new());
+            let mut items = queued_changes(&task, &changes, made_at, seq);
+            if let Some(error) = error {
+                failed(&mut items, error, session.kind);
+                inner.queue_blocked = true;
+            }
+            SyncEngine::enqueue(inner, items, error);
+        };
+        match self.run_direct(app, &session, &changes, settle, wait).await {
+            Ok(Outcome::Answered(refused)) => match changes.iter().find(|change| refused.contains_key(change.id())) {
                 None => Ok(()),
                 Some(change) => Err(refused_words(&refused, change.id(), session.kind)),
             },
+            Ok(Outcome::Waiting { tried }) => {
+                self.after_waiting(app, tried);
+                Ok(())
+            }
             Err(error) => {
                 let data = {
                     let mut inner = self.lock();
                     // What is on show is another account's by now.
                     let held = inner.holds(&session);
-                    (held && put_back(&mut inner.snapshot, &changed, &HashSet::new())).then(|| task_data(&inner))
+                    (held && inner.take_back(seq, &HashSet::new())).then(|| task_data(&inner))
                 };
                 if let Some(data) = data {
                     emit(app, DATA_EVENT, data);
@@ -365,20 +576,30 @@ impl SyncEngine {
 
     /// Changes several tasks in one go, such as moving every overdue task to
     /// today. Each change shows at once and they are sent together. Those that
-    /// do not go through are put back and returned with the reason, so the
-    /// page can name them. The error is for when nothing could be tried.
+    /// are refused are put back and returned with the reason, so the page can
+    /// name them; those that cannot reach the source for now wait in the
+    /// queue. The error is for when nothing could be tried.
     pub async fn update_many<R: Runtime>(&self, app: &AppHandle<R>, edits: Vec<TaskEdit>) -> Result<Vec<Unchanged>, String> {
         let mut unchanged: Vec<Unchanged> = Vec::new();
         let (session, planned, data) = {
             let mut inner = self.lock();
             let session = connected(&inner)?;
+            let waiting = !inner.queue.is_empty();
             let mut planned: Vec<Planned> = Vec::new();
             for edit in &edits {
-                match plan(&mut inner, edit) {
+                match plan(&mut inner, edit, !waiting) {
                     Ok(Some(change)) => planned.push(change),
                     Ok(None) => {}
                     Err(stopped) => unchanged.push(stopped),
                 }
+            }
+            if waiting && !planned.is_empty() {
+                let items = planned.iter().flat_map(|each| queued_changes(&each.task, &each.changes, each.made_at, each.seq)).collect();
+                SyncEngine::enqueue(&mut inner, items, None);
+                let data = task_data(&inner);
+                drop(inner);
+                self.queued(app, data);
+                return Ok(unchanged);
             }
             (session, planned, task_data(&inner))
         };
@@ -387,24 +608,46 @@ impl SyncEngine {
         }
         emit(app, DATA_EVENT, data);
 
-        let mut batches = planned.chunks(BATCH);
-        while let Some(batch) = batches.next() {
+        for (number, batch) in planned.chunks(BATCH).enumerate() {
+            // This request and those after it.
+            let rest = &planned[number * BATCH..];
             let changes: Vec<Change> = batch.iter().flat_map(|each| each.changes.iter().cloned()).collect();
             let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
                 settle_edits(inner, batch, refused, mentioned)
             };
-            match self.run(app, &session, &changes, settle).await {
-                Ok(refused) => unchanged.extend(batch.iter().filter_map(|each| each.refusal(&refused))),
+            // This request and the rest wait in the queue, in order, rather
+            // than be tried over a connection that has just failed.
+            let wait = |inner: &mut Inner, error: Option<&ApiError>| {
+                let mut items = Vec::new();
+                for (index, each) in rest.iter().enumerate() {
+                    inner.take_back(each.seq, &HashSet::new());
+                    let mut queued = queued_changes(&each.task, &each.changes, each.made_at, each.seq);
+                    // Only this request was tried; the rest was not sent at all.
+                    if let Some(error) = error.filter(|_| index < batch.len()) {
+                        failed(&mut queued, error, session.kind);
+                    }
+                    items.extend(queued);
+                }
+                if error.is_some() {
+                    inner.queue_blocked = true;
+                }
+                SyncEngine::enqueue(inner, items, error);
+            };
+            match self.run_direct(app, &session, &changes, settle, wait).await {
+                Ok(Outcome::Answered(refused)) => unchanged.extend(batch.iter().filter_map(|each| each.refusal(&refused))),
+                Ok(Outcome::Waiting { tried }) => {
+                    self.after_waiting(app, tried);
+                    break;
+                }
                 Err(error) => {
                     // Nothing in this request is known to have taken effect,
                     // and the rest is not tried over a connection that has just failed.
-                    let rest: Vec<&Planned> = batch.iter().chain(batches.by_ref().flatten()).collect();
                     let data = {
                         let mut inner = self.lock();
                         let mut any = false;
                         if inner.holds(&session) {
-                            for each in &rest {
-                                any |= put_back(&mut inner.snapshot, &each.changed, &HashSet::new());
+                            for each in rest {
+                                any |= inner.take_back(each.seq, &HashSet::new());
                             }
                         }
                         any.then(|| task_data(&inner))
@@ -414,6 +657,7 @@ impl SyncEngine {
                     }
                     let reason = self.why_for(&session, &error);
                     unchanged.extend(rest.iter().map(|each| each.unchanged(reason.clone())));
+                    break;
                 }
             }
         }
@@ -423,7 +667,9 @@ impl SyncEngine {
     /// Adds a task. A source that reads the text (Todoist's Quick Add) takes
     /// the date, project, priority and labels out of it and leaves `due` and
     /// `project_id` aside; another takes those as given. Returns the task as
-    /// the source made it, when it says. The error is a message for the user.
+    /// the source made it, when it says, or, when the add waits in the queue,
+    /// the temporary task that shows meanwhile (its id starts with
+    /// `queue::TEMP_PREFIX`). The error is a message for the user.
     pub async fn add<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -441,12 +687,34 @@ impl SyncEngine {
             return Err("That date could not be read.".to_string());
         }
         let task = NewTask { text: text.to_string(), due, project_id };
+        // Made once, and sent with every attempt to add this task.
+        let key = Uuid::new_v4().to_string();
+        let (seq, known) = {
+            let mut inner = self.lock();
+            // Its place in the order, taken now: the moment the user made it.
+            let seq = inner.reserve(1);
+            if !inner.queue.is_empty() {
+                SyncEngine::enqueue(&mut inner, vec![Queued::add(&key, task, now_ms()).ordered(seq)], None);
+                let data = task_data(&inner);
+                drop(inner);
+                let temporary = temporary_in(&data, &key);
+                self.queued(app, data);
+                return Ok(temporary);
+            }
+            // Its first attempt: the tasks it cannot be, should the answer be lost.
+            (seq, queue::known_now(&inner, &task.text))
+        };
 
-        match source.add(&session.token, task).await {
+        let first_try = now_ms();
+        match source.add(&session.token, task.clone(), &key).await {
             Ok(added) => {
                 let data = {
                     let mut inner = self.lock();
                     let same_account = inner.holds(&session);
+                    if let Some(task) = added.as_ref().filter(|_| same_account) {
+                        // No add after it may take this task for its own.
+                        queue::record_added(&mut inner, &task.id);
+                    }
                     match &added {
                         Some(task) if same_account && inner.snapshot.is_loaded() && !task.checked && !task.is_deleted => {
                             inner.snapshot.tasks.insert(task.id.clone(), task.clone());
@@ -462,6 +730,29 @@ impl SyncEngine {
                 // the text created, saves the cache and runs the filter again.
                 self.refresh();
                 Ok(added)
+            }
+            Err(error) if queue::passes(&error) && self.holds(&session) => {
+                let data = {
+                    let mut inner = self.lock();
+                    // Nor any task an add made while this one was on its way.
+                    let mut known = known;
+                    for id in &inner.added {
+                        if !known.contains(id) {
+                            known.push(id.clone());
+                        }
+                    }
+                    known.sort();
+                    let mut item = Queued::add(&key, task, first_try).ordered(seq).knowing(known);
+                    item.failed(sentence(&error.describe(session.kind)), first_try);
+                    // The request may have arrived without its answer coming back.
+                    item.uncertain = true;
+                    inner.queue_blocked = true;
+                    SyncEngine::enqueue(&mut inner, vec![item], Some(&error));
+                    task_data(&inner)
+                };
+                let temporary = temporary_in(&data, &key);
+                self.queued_after_failure(app, data);
+                Ok(temporary)
             }
             Err(error) => {
                 match &error {
@@ -482,8 +773,9 @@ impl SyncEngine {
             let inner = self.lock();
             let session = connected(&inner)?;
             let gone = || format!("That task is no longer in {}.", session.kind.name());
-            let task = find_task(&inner, id).ok_or_else(gone)?;
-            (session, task.description.clone())
+            // As it shows: notes changed while the source could not be reached count.
+            let task = queue::shown_task(&inner, id).ok_or_else(gone)?;
+            (session, task.description)
         };
         let source = self.sources.get(session.kind);
         if source.capabilities().descriptions == Descriptions::Inline {
@@ -499,16 +791,19 @@ impl SyncEngine {
         })
     }
 
-    /// Before the app closes: tells the source about every ticked task it has
-    /// not confirmed, without the Undo wait. Blocks for a few seconds at most.
+    /// Before the app closes: every ticked task the source has not confirmed
+    /// joins the queue, whose file is written first, and then the queued
+    /// closes are sent at once, without the Undo wait. What goes through
+    /// leaves the file; the rest is sent after the first sync of the next
+    /// start. Blocks for a few seconds at most.
     ///
     /// This is also what stands between a task ticked a moment ago and
     /// Windows shutting down: Windows waits for the app's answer to its
     /// end-of-session message for about five seconds, and the exit timeout
     /// keeps this inside that.
     pub fn finish_closes(&self) {
-        // What could not be sent is lost with the app; it was said in the log.
-        let _unsent = tauri::async_runtime::block_on(self.send_waiting_closes());
+        self.closings_to_queue();
+        tauri::async_runtime::block_on(self.send_queued_closes());
     }
 
     /// Tells the source at once about every ticked task it has not confirmed,
@@ -575,14 +870,63 @@ impl SyncEngine {
         changes: &[Change],
         settle: impl FnOnce(&mut Inner, &Refusals, &HashSet<String>) -> Touched,
     ) -> Result<Refusals, ApiError> {
+        match self.exchange(app, session, changes, settle, None::<fn(&mut Inner, Option<&ApiError>)>).await? {
+            Outcome::Answered(refused) => Ok(refused),
+            // Nothing joins the queue without a `wait`.
+            Outcome::Waiting { .. } => Ok(Refusals::new()),
+        }
+    }
+
+    /// `run` for changes the user has just made, while nothing waited in the
+    /// queue. Should something wait by the time they would go out (a change
+    /// made before them that did not get through), they are not sent but go
+    /// behind it; should they not get through for a reason that may pass,
+    /// they wait too. Either way `wait` puts them in the queue, before any
+    /// change made after them can be sent.
+    pub(super) async fn run_direct<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        session: &Session,
+        changes: &[Change],
+        settle: impl FnOnce(&mut Inner, &Refusals, &HashSet<String>) -> Touched,
+        wait: impl FnOnce(&mut Inner, Option<&ApiError>),
+    ) -> Result<Outcome, ApiError> {
+        self.exchange(app, session, changes, settle, Some(wait)).await
+    }
+
+    /// After changes sent at once joined the queue (`Outcome::Waiting`).
+    pub(super) fn after_waiting<R: Runtime>(&self, app: &AppHandle<R>, tried: bool) {
+        let data = task_data(&self.lock());
+        if tried {
+            self.queued_after_failure(app, data);
+        } else {
+            self.queued(app, data);
+        }
+    }
+
+    async fn exchange<R: Runtime, W: FnOnce(&mut Inner, Option<&ApiError>)>(
+        &self,
+        app: &AppHandle<R>,
+        session: &Session,
+        changes: &[Change],
+        settle: impl FnOnce(&mut Inner, &Refusals, &HashSet<String>) -> Touched,
+        wait: Option<W>,
+    ) -> Result<Outcome, ApiError> {
+        let mut wait = wait;
         let gate = self.sync_gate.lock().await;
         // Read only now: a sync that was ahead in the queue has moved the sync token on.
         let cursor = {
-            let inner = self.lock();
+            let mut inner = self.lock();
             if !inner.holds(session) {
                 return Err(ApiError::Network(MOVED_ON.to_string()));
             }
             connected(&inner).map_err(|_| ApiError::Unauthorized)?;
+            if !inner.queue.is_empty() {
+                if let Some(wait) = wait.take() {
+                    wait(&mut inner, None);
+                    return Ok(Outcome::Waiting { tried: false });
+                }
+            }
             inner.snapshot.next_sync_token().to_string()
         };
 
@@ -590,6 +934,19 @@ impl SyncEngine {
         let (delta, refused) = match source.apply(&session.token, &cursor, changes).await {
             Ok(answer) => answer,
             Err(error) => {
+                // It may get through later: it joins the queue while the gate
+                // is still held, so that no change made after it goes first.
+                if queue::passes(&error) {
+                    if let Some(wait) = wait.take() {
+                        let mut inner = self.lock();
+                        if inner.holds(session) {
+                            wait(&mut inner, Some(&error));
+                            drop(inner);
+                            drop(gate);
+                            return Ok(Outcome::Waiting { tried: true });
+                        }
+                    }
+                }
                 drop(gate);
                 match &error {
                     ApiError::Unauthorized => self.token_rejected(app, session),
@@ -619,7 +976,7 @@ impl SyncEngine {
         if stale {
             self.refresh();
         }
-        Ok(refused)
+        Ok(Outcome::Answered(refused))
     }
 
     /// Whether the tasks on show are still the ones `session` asked for.
@@ -688,10 +1045,16 @@ fn settle_closes(inner: &mut Inner, sent: &[Sent], refused: &Refusals, mentioned
     touched
 }
 
-/// Works out one of several changes and shows it at once. `Ok(None)` when the
-/// task is already as asked; `Err` says why the change cannot be made at all.
-fn plan(inner: &mut Inner, edit: &TaskEdit) -> Result<Option<Planned>, Unchanged> {
-    let Some(task) = find_task(inner, &edit.id).cloned() else {
+/// Works out one of several changes against the task as it shows and, with
+/// `preview`, shows it at once in the snapshot (a change that joins the queue
+/// shows from there). `Ok(None)` when the task is already as asked; `Err`
+/// says why the change cannot be made at all.
+fn plan(inner: &mut Inner, edit: &TaskEdit, preview: bool) -> Result<Option<Planned>, Unchanged> {
+    if queue::is_temp(&edit.id) {
+        let name = queue::overlay(&inner.snapshot.tasks, &inner.snapshot.projects, &inner.queue).tasks.remove(&edit.id).map(|task| task.content).unwrap_or_default();
+        return Err(Unchanged { id: edit.id.clone(), name, reason: queue::still_waiting(inner.source) });
+    }
+    let Some(task) = queue::shown_task(inner, &edit.id) else {
         let reason = format!("It is no longer in {}.", inner.source.name());
         return Err(Unchanged { id: edit.id.clone(), name: String::new(), reason });
     };
@@ -700,8 +1063,43 @@ fn plan(inner: &mut Inner, edit: &TaskEdit) -> Result<Option<Planned>, Unchanged
         Ok(changes) => changes,
         Err(reason) => return Err(Unchanged { id: task.id, name: task.content, reason }),
     };
-    let changed = preview_edit(&mut inner.snapshot, edit);
-    Ok(Some(Planned { id: task.id, name: task.content, changes, changed }))
+    // Its place in the order, taken now: the moment the user made it.
+    let (seq, made_at) = (inner.reserve(changes.len()), now_ms());
+    if preview {
+        let changed = preview_edit(&mut inner.snapshot, edit);
+        inner.previewed(seq, changed, None);
+    }
+    Ok(Some(Planned { id: task.id.clone(), name: task.content.clone(), task, changes, seq, made_at }))
+}
+
+/// The changes of one edit as queue items, from `seq` on in the order, each
+/// with the task as it showed when it was made: the edit's earlier changes
+/// laid over the task.
+fn queued_changes(task: &Task, changes: &[Change], made_at: u64, seq: u64) -> Vec<Queued> {
+    let mut shown = task.clone();
+    changes
+        .iter()
+        .zip(seq..)
+        .map(|(change, seq)| {
+            let base = shown.clone();
+            queue::apply_fields(&mut shown, &change.kind);
+            Queued::change(change.clone(), Some(base), None, made_at).ordered(seq)
+        })
+        .collect()
+}
+
+/// Each item's first attempt failed, for `error`.
+fn failed(items: &mut [Queued], error: &ApiError, kind: SourceKind) {
+    let (now, words) = (now_ms(), sentence(&error.describe(kind)));
+    for item in items {
+        item.failed(words.clone(), now);
+    }
+}
+
+/// The temporary task an add waiting in the queue shows as.
+fn temporary_in(data: &super::TaskData, key: &str) -> Option<Task> {
+    let id = queue::temp_id(key);
+    data.snapshot.tasks.iter().find(|task| task.id == id).cloned()
 }
 
 /// With the source's answer to several changes in: the refused ones are put back,
@@ -711,10 +1109,13 @@ fn settle_edits(inner: &mut Inner, batch: &[Planned], refused: &Refusals, mentio
     for each in batch {
         if each.changes.iter().any(|change| refused.contains_key(change.id())) {
             // The source's answer already holds the truth for the tasks it mentions.
-            put_back(&mut inner.snapshot, &each.changed, mentioned);
-        } else if !mentioned.contains(&each.id) {
-            // The guess stays on show until a sync brings the real thing.
-            touched.stale = true;
+            inner.take_back(each.seq, mentioned);
+        } else {
+            inner.landed(each.seq);
+            if !mentioned.contains(&each.id) {
+                // The guess stays on show until a sync brings the real thing.
+                touched.stale = true;
+            }
         }
     }
     touched
@@ -793,19 +1194,6 @@ fn preview_edit(snapshot: &mut Snapshot, edit: &TaskEdit) -> Vec<(Task, Task)> {
     changed
 }
 
-/// Undoes `preview_edit` for the tasks that still look the way it left them,
-/// skipping those in `except`. Returns whether anything was put back.
-fn put_back(snapshot: &mut Snapshot, changed: &[(Task, Task)], except: &HashSet<String>) -> bool {
-    let mut any = false;
-    for (before, after) in changed {
-        if !except.contains(&before.id) && snapshot.tasks.get(&before.id) == Some(after) {
-            snapshot.tasks.insert(before.id.clone(), before.clone());
-            any = true;
-        }
-    }
-    any
-}
-
 /// Changes need a token that the source still accepts. Returns whom to send them for.
 pub(super) fn connected(inner: &Inner) -> Result<Session, String> {
     match &inner.token {
@@ -815,7 +1203,7 @@ pub(super) fn connected(inner: &Inner) -> Result<Session, String> {
 }
 
 /// A task in the snapshot or, failing that, in the filter result on show.
-fn find_task<'a>(inner: &'a Inner, id: &str) -> Option<&'a Task> {
+pub(super) fn find_task<'a>(inner: &'a Inner, id: &str) -> Option<&'a Task> {
     inner.snapshot.tasks.get(id).or_else(|| {
         let tasks = inner.filter.as_ref()?.tasks.as_ref()?;
         tasks.iter().find(|task| task.id == id)
@@ -898,7 +1286,13 @@ mod tests {
         let mut tree = snapshot.descendants(task_id);
         tree.push(task_id.to_string());
         let before = snapshot.tasks.get(task_id).cloned();
-        Sent { task_id: task_id.to_string(), change: change.clone(), name: task_id.to_string(), tree, before }
+        Sent { task_id: task_id.to_string(), change: change.clone(), name: task_id.to_string(), tree, before, seq: 0 }
+    }
+
+    /// An edit shown in `inner`'s snapshot as it goes out, under `seq`.
+    fn shown_on_its_way(inner: &mut Inner, seq: u64, value: Value) {
+        let changed = preview_edit(&mut inner.snapshot, &edit(value));
+        inner.previewed(seq, changed, None);
     }
 
     #[test]
@@ -965,39 +1359,88 @@ mod tests {
     #[test]
     fn an_edit_shows_at_once_and_can_be_put_back() {
         let original = task(json!({ "id": "1", "content": "Call dentist", "priority": 1, "project_id": "home" }));
-        let mut snapshot = snapshot_of(vec![original.clone()]);
-        let change = edit(json!({ "id": "1", "content": "Call the dentist", "priority": 4, "due": { "date": "2026-11-12T09:00:00" } }));
+        let mut inner = Inner::new(Some("token".into()), snapshot_of(vec![original.clone()]), None);
+        let change = json!({ "id": "1", "content": "Call the dentist", "priority": 4, "due": { "date": "2026-11-12T09:00:00" } });
 
-        let changed = preview_edit(&mut snapshot, &change);
-        let shown = &snapshot.tasks["1"];
+        shown_on_its_way(&mut inner, 1, change.clone());
+        let shown = &inner.snapshot.tasks["1"];
         assert_eq!(shown.content, "Call the dentist");
         assert_eq!(shown.priority, 4);
         assert_eq!(shown.due.as_ref().unwrap().date, "2026-11-12T09:00:00");
 
         // A task the answer describes is left as the answer has it.
-        assert!(!put_back(&mut snapshot, &changed, &HashSet::from(["1".to_string()])));
-        assert!(put_back(&mut snapshot, &changed, &HashSet::new()));
-        assert_eq!(snapshot.tasks["1"], original);
-        // Putting back twice, or over something newer, does nothing.
-        assert!(!put_back(&mut snapshot, &changed, &HashSet::new()));
+        assert!(!inner.take_back(1, &HashSet::from(["1".to_string()])));
+        assert_eq!(inner.snapshot.tasks["1"].content, "Call the dentist");
+        inner.snapshot.tasks.insert("1".into(), original.clone());
+
+        shown_on_its_way(&mut inner, 2, change.clone());
+        assert!(inner.take_back(2, &HashSet::new()));
+        assert_eq!(inner.snapshot.tasks["1"], original);
+        // Putting back twice does nothing.
+        assert!(!inner.take_back(2, &HashSet::new()));
+        // Nor does putting back a change the source has.
+        shown_on_its_way(&mut inner, 3, change.clone());
+        inner.landed(3);
+        assert!(!inner.take_back(3, &HashSet::new()));
+        assert_eq!(inner.snapshot.tasks["1"].content, "Call the dentist");
+
+        // Over something newer, only what still shows the change is put back.
+        inner.snapshot.tasks.insert("1".into(), original.clone());
+        shown_on_its_way(&mut inner, 4, change);
+        inner.snapshot.tasks.get_mut("1").unwrap().content = "Renamed elsewhere".into();
+        assert!(inner.take_back(4, &HashSet::new()));
+        let back = &inner.snapshot.tasks["1"];
+        assert_eq!((back.content.as_str(), back.priority, back.due.is_none()), ("Renamed elsewhere", 1, true));
+    }
+
+    #[test]
+    fn a_change_taken_back_leaves_what_a_later_one_on_its_way_shows_and_that_one_builds_on_the_value_from_before() {
+        let original = task(json!({ "id": "1", "content": "Call dentist", "priority": 1, "project_id": "home" }));
+        let mut inner = Inner::new(Some("token".into()), snapshot_of(vec![original.clone()]), None);
+        // Renamed, and while that is on its way, given a priority.
+        shown_on_its_way(&mut inner, 1, json!({ "id": "1", "content": "Call the dentist" }));
+        shown_on_its_way(&mut inner, 2, json!({ "id": "1", "priority": 4 }));
+        assert_eq!((inner.snapshot.tasks["1"].content.as_str(), inner.snapshot.tasks["1"].priority), ("Call the dentist", 4));
+
+        // The rename does not get through: the name goes back, the priority stays on show.
+        assert!(inner.take_back(1, &HashSet::new()));
+        assert_eq!((inner.snapshot.tasks["1"].content.as_str(), inner.snapshot.tasks["1"].priority), ("Call dentist", 4));
+        // Nor does the priority: the snapshot is what the source has, with neither.
+        assert!(inner.take_back(2, &HashSet::new()));
+        assert_eq!(inner.snapshot.tasks["1"], original);
+
+        // The same field twice: taking back the first leaves the second's value.
+        shown_on_its_way(&mut inner, 3, json!({ "id": "1", "content": "Call the dentist" }));
+        shown_on_its_way(&mut inner, 4, json!({ "id": "1", "content": "Call the dentist today" }));
+        assert!(!inner.take_back(3, &HashSet::new()));
+        assert_eq!(inner.snapshot.tasks["1"].content, "Call the dentist today");
+        assert!(inner.take_back(4, &HashSet::new()));
+        assert_eq!(inner.snapshot.tasks["1"], original);
     }
 
     #[test]
     fn a_moved_task_goes_last_in_the_new_project_and_takes_its_subtasks() {
-        let mut snapshot = snapshot_of(vec![
-            task(json!({ "id": "1", "content": "parent", "project_id": "home", "section_id": "s1", "child_order": 1 })),
-            task(json!({ "id": "2", "content": "child", "project_id": "home", "section_id": "s1", "parent_id": "1" })),
-            task(json!({ "id": "3", "content": "already there", "project_id": "work", "child_order": 7 })),
-        ]);
-        let changed = preview_edit(&mut snapshot, &edit(json!({ "id": "1", "projectId": "work" })));
+        let mut inner = Inner::new(
+            Some("token".into()),
+            snapshot_of(vec![
+                task(json!({ "id": "1", "content": "parent", "project_id": "home", "section_id": "s1", "child_order": 1 })),
+                task(json!({ "id": "2", "content": "child", "project_id": "home", "section_id": "s1", "parent_id": "1" })),
+                task(json!({ "id": "3", "content": "already there", "project_id": "work", "child_order": 7 })),
+            ]),
+            None,
+        );
+        let changed = preview_edit(&mut inner.snapshot, &edit(json!({ "id": "1", "projectId": "work" })));
         assert_eq!(changed.len(), 2);
-        let parent = &snapshot.tasks["1"];
+        inner.previewed(1, changed, None);
+        let parent = &inner.snapshot.tasks["1"];
         assert_eq!((parent.project_id.as_deref(), parent.section_id.as_deref(), parent.child_order), (Some("work"), None, 8));
-        let child = &snapshot.tasks["2"];
+        let child = &inner.snapshot.tasks["2"];
         assert_eq!((child.project_id.as_deref(), child.parent_id.as_deref()), (Some("work"), Some("1")));
 
-        assert!(put_back(&mut snapshot, &changed, &HashSet::new()));
-        assert_eq!(snapshot.tasks["2"].project_id.as_deref(), Some("home"));
+        assert!(inner.take_back(1, &HashSet::new()));
+        assert_eq!(inner.snapshot.tasks["2"].project_id.as_deref(), Some("home"));
+        let parent = &inner.snapshot.tasks["1"];
+        assert_eq!((parent.project_id.as_deref(), parent.section_id.as_deref(), parent.child_order), (Some("home"), Some("s1"), 1));
     }
 
     #[test]
@@ -1026,7 +1469,7 @@ mod tests {
             edit(json!({ "id": "2", "due": { "date": "2026-11-10T09:00:00" } })),
             edit(json!({ "id": "3", "due": { "date": "2026-11-10", "string": "every day", "is_recurring": true } })),
         ];
-        let planned: Vec<Planned> = edits.iter().map(|edit| plan(&mut inner, edit).unwrap().unwrap()).collect();
+        let planned: Vec<Planned> = edits.iter().map(|edit| plan(&mut inner, edit, true).unwrap().unwrap()).collect();
         // All three show as moved before Todoist has answered.
         assert!(inner.snapshot.tasks.values().all(|task| task.due.as_ref().unwrap().date.starts_with("2026-11-10")));
         // One command each, and the repeating task is sent with its rule, so it goes on repeating.
@@ -1056,12 +1499,12 @@ mod tests {
             None,
         );
         // Already as asked: nothing to send, and nothing to report.
-        assert!(plan(&mut inner, &edit(json!({ "id": "4", "content": "Due today already" }))).unwrap().is_none());
+        assert!(plan(&mut inner, &edit(json!({ "id": "4", "content": "Due today already" })), true).unwrap().is_none());
 
-        let gone = plan(&mut inner, &edit(json!({ "id": "9", "due": { "date": "2026-11-10" } }))).err().unwrap();
+        let gone = plan(&mut inner, &edit(json!({ "id": "9", "due": { "date": "2026-11-10" } })), true).err().unwrap();
         assert_eq!(gone, Unchanged { id: "9".into(), name: String::new(), reason: "It is no longer in Todoist.".into() });
 
-        let unreadable = plan(&mut inner, &edit(json!({ "id": "4", "due": { "date": "soon" } }))).err().unwrap();
+        let unreadable = plan(&mut inner, &edit(json!({ "id": "4", "due": { "date": "soon" } })), true).err().unwrap();
         assert_eq!(unreadable.name, "Due today already");
         assert_eq!(unreadable.reason, "That date could not be read.");
         // Neither left a mark on the snapshot.
@@ -1094,9 +1537,9 @@ mod tests {
     fn ticked_tasks_wait_and_undo_only_reaches_the_ones_not_yet_sent() {
         let start = Instant::now();
         let mut closings = Closings::default();
-        assert!(closings.add("1", start + Duration::from_secs(5)));
-        assert!(!closings.add("1", start + Duration::from_secs(9)));
-        assert!(closings.add("2", start + Duration::from_secs(7)));
+        assert!(closings.add("1", start + Duration::from_secs(5), 1));
+        assert!(!closings.add("1", start + Duration::from_secs(9), 2));
+        assert!(closings.add("2", start + Duration::from_secs(7), 3));
         assert_eq!(closings.view(), [ClosingTask { id: "1".into(), undoable: true }, ClosingTask { id: "2".into(), undoable: true }]);
 
         assert!(closings.start_due(start + Duration::from_secs(4)).is_empty());
@@ -1118,8 +1561,8 @@ mod tests {
     fn a_task_waiting_for_its_next_date_stays_hidden_until_a_sync_comes_in() {
         let now = Instant::now();
         let mut closings = Closings::default();
-        closings.add("1", now);
-        closings.add("2", now + Duration::from_secs(5));
+        closings.add("1", now, 1);
+        closings.add("2", now + Duration::from_secs(5), 2);
         let due = closings.start_due(now);
         assert!(!closings.release_confirmed());
 
@@ -1147,10 +1590,10 @@ mod tests {
             error: None,
         });
         let now = Instant::now();
-        inner.closing.add("1", now);
-        inner.closing.add("3", now);
+        inner.closing.add("1", now, 1);
+        inner.closing.add("3", now, 2);
         let due = inner.closing.start_due(now);
-        let sent: Vec<Sent> = due.iter().map(|(id, command)| sent_for(id, command, &inner.snapshot)).collect();
+        let sent: Vec<Sent> = due.iter().map(|(id, command, _)| sent_for(id, command, &inner.snapshot)).collect();
 
         // Todoist's answer left the tasks out, and refused the second command.
         let refused = Refusals::from([(sent[1].change.id().to_string(), "Item not found".to_string())]);
@@ -1174,7 +1617,7 @@ mod tests {
             "due": { "date": "2026-11-09", "string": "every day", "is_recurring": true }
         }));
         let mut inner = Inner::new(Some("token".into()), snapshot_of(vec![repeating]), None);
-        inner.closing.add("1", Instant::now());
+        inner.closing.add("1", Instant::now(), 1);
         let due = inner.closing.start_due(Instant::now());
         let sent = vec![sent_for("1", &due[0].1, &inner.snapshot)];
         // The answer already moved the task on before the closes are settled.
@@ -1193,7 +1636,7 @@ mod tests {
         }));
         let mut inner = Inner::new(Some("token".into()), snapshot_of(vec![repeating]), None);
         let now = Instant::now();
-        inner.closing.add("1", now);
+        inner.closing.add("1", now, 1);
         let due = inner.closing.start_due(now);
         let sent = vec![sent_for("1", &due[0].1, &inner.snapshot)];
 
@@ -1206,7 +1649,7 @@ mod tests {
         assert!(inner.closing.release_confirmed());
 
         // When the answer does describe the task, there is nothing to wait for.
-        inner.closing.add("1", now);
+        inner.closing.add("1", now, 2);
         let due = inner.closing.start_due(now);
         let sent = vec![sent_for("1", &due[0].1, &inner.snapshot)];
         let touched = settle_closes(&mut inner, &sent, &Refusals::new(), &HashSet::from(["1".to_string()]));

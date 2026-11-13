@@ -115,17 +115,7 @@ impl Snapshot {
 
     /// Ids of the subtasks under a task, at any depth.
     pub fn descendants(&self, id: &str) -> Vec<String> {
-        let mut found: Vec<String> = Vec::new();
-        let mut parents = vec![id.to_string()];
-        while let Some(parent) = parents.pop() {
-            for task in self.tasks.values() {
-                if task.parent_id.as_deref() == Some(parent.as_str()) && !found.contains(&task.id) {
-                    found.push(task.id.clone());
-                    parents.push(task.id.clone());
-                }
-            }
-        }
-        found
+        descendants_in(&self.tasks, id)
     }
 
     /// Remembers a task completed from this widget, as it was before, and
@@ -153,8 +143,14 @@ impl Snapshot {
     }
 
     pub fn view(&self) -> DataView {
+        self.view_over(&self.tasks)
+    }
+
+    /// The same, with `tasks` in place of the snapshot's own: the snapshot
+    /// with the changes still waiting to be sent laid over it (`sync::queue`).
+    pub fn view_over(&self, tasks: &HashMap<String, Task>) -> DataView {
         let mut view = DataView {
-            tasks: self.tasks.values().cloned().collect(),
+            tasks: tasks.values().cloned().collect(),
             projects: self.projects_in_order(),
             sections: self.sections.values().cloned().collect(),
             labels: self.labels.values().cloned().collect(),
@@ -167,6 +163,21 @@ impl Snapshot {
         view.filters.sort_by(|a, b| (a.item_order, &a.id).cmp(&(b.item_order, &b.id)));
         view
     }
+}
+
+/// Ids of the subtasks under a task among `tasks`, at any depth.
+pub fn descendants_in(tasks: &HashMap<String, Task>, id: &str) -> Vec<String> {
+    let mut found: Vec<String> = Vec::new();
+    let mut parents = vec![id.to_string()];
+    while let Some(parent) = parents.pop() {
+        for task in tasks.values() {
+            if task.parent_id.as_deref() == Some(parent.as_str()) && !found.contains(&task.id) {
+                found.push(task.id.clone());
+                parents.push(task.id.clone());
+            }
+        }
+    }
+    found
 }
 
 /// Inserts, replaces or removes one object. Returns whether the map changed.

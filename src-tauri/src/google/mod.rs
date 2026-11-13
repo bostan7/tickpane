@@ -53,11 +53,7 @@ const MAX_CLIENT_TEXT: usize = 512;
 /// The Credential Manager entry of the OAuth client. A test run against
 /// stand-ins has its own and never touches the real one.
 pub fn client_entry(mock: bool) -> &'static str {
-    if mock {
-        "Tickpane (mock API): Google OAuth client"
-    } else {
-        "Tickpane: Google OAuth client"
-    }
+    crate::identity::credential(mock, "Google OAuth client")
 }
 
 /// The Credential Manager entry of the sign-in, which is Google Tasks' secret.

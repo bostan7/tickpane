@@ -66,6 +66,44 @@ settings" in the taskbar.
   Google Tasks card says "Sign in with Google in the Google section below." while
   you are not signed in. While a source is not connected you can connect it here.
 
+### Several monitors
+
+The widget remembers its place for each arrangement of monitors (which
+monitors, their sizes, positions and scaling). When you plug in or remove a
+monitor, or change its scaling, it goes to the place it had the last time you
+had that arrangement. If the monitor it was on is gone and it has no saved
+place for the new arrangement, it moves to the main monitor, keeping its
+corner. Quick add opens on the monitor you are working on, and the settings
+window opens beside the widget, on the widget's monitor.
+
+### Back up and restore
+
+Under "Back up and restore", **Export…** saves one file, `Tickpane
+backup <date>.tickpane-backup.json`, wherever you choose. It holds your
+settings (hotkeys, appearance, reminders, the view, the widget's place), the
+Notion mapping, your chosen calendars and the skins you installed. It never
+holds a sign-in, a token or the Google client ID and secret: connect those
+again on the new PC.
+
+**Import…** opens a file and first shows a preview of what would
+change, which skins would be installed (and which are not valid), and anything
+in the file that could not be read. Nothing changes until you press the button
+that applies it. A backup never changes the source you use, and it does not
+sign you in to anything. The Notion mapping is put to use only when Notion is
+connected.
+
+### Troubleshooting
+
+**Copy diagnostics** copies a plain-text report to the clipboard and says
+"Copied". It holds the Tickpane and Windows versions, the source in use and what
+it can do, whether the last syncs worked, how many changes wait to be sent (not
+which), the monitors' count and scaling, the settings without anything
+personal, and the last warnings and errors from the log. It never holds a
+token, a secret, a task name, a note, a Notion name or id, or your user folder.
+**Open log folder** opens the folder with the log in Explorer. Nothing is sent
+anywhere by Tickpane; you decide whether to paste the report somewhere. See
+[Troubleshooting](troubleshooting.md#sending-a-useful-report).
+
 ### Changing the hotkeys
 
 Under "Hotkeys" there is a field for each: **Quick add** and **Peek**.

@@ -27,15 +27,30 @@
 //   shot:<png path>     save a picture of the page
 //   size:<w>x<h>        lay the page out at another size ("size:" alone undoes it)
 // An element is looked up by aria-label, then by data-day (calendar days), then
-// by exact text. The port can be changed with CDP_PORT.
+// by exact text. The port is CDP_PORT if set, else the DevTools port in
+// .tickpane-test/rig.json (written by tools/rig.ps1 start) if that file exists,
+// else 9222.
 // The steps go to the widget's page; CDP_PAGE=quick-add sends them to the page
 // of the quick-add popup instead, and CDP_PAGE=settings to the settings
 // window's, which has to be open. CDP_FOCUS=off leaves out the pretence that
 // the page has the keyboard, for checking whether it really does.
 // Exits with 1 if a step fails or the page reported an error meanwhile.
 import { writeFile } from "node:fs/promises";
+import { readFileSync } from "node:fs";
+import { fileURLToPath } from "node:url";
 
-const port = Number(process.env.CDP_PORT ?? 9222);
+// The port: CDP_PORT, else the DevTools port that tools/rig.ps1 saved for this
+// checkout in .tickpane-test/rig.json, else 9222.
+function devtoolsPort() {
+  if (process.env.CDP_PORT) return Number(process.env.CDP_PORT);
+  try {
+    const file = fileURLToPath(new URL("../.tickpane-test/rig.json", import.meta.url));
+    const saved = Number(JSON.parse(readFileSync(file, "utf8").replace(/^\uFEFF/, "")).ports?.devtools);
+    if (saved > 0) return saved;
+  } catch {}
+  return 9222;
+}
+const port = devtoolsPort();
 const steps = process.argv.slice(2);
 if (steps.length === 0) {
   console.error("no steps given; see the top of this file");

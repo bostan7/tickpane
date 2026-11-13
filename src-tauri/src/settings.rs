@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Deserializer, Serialize};
 
-use crate::geometry::SavedGeometry;
+use crate::geometry::{self, Placement, SavedGeometry};
 use crate::hotkey;
 use crate::skins;
 use crate::source::notion::NotionMapping;
@@ -68,8 +68,16 @@ pub struct Settings {
     pub locked: bool,
     /// False when the user hid the widget from the tray.
     pub visible: bool,
-    /// Where the widget was last placed; `None` until the user moves it.
+    /// Where the widget was last placed; `None` until the user moves it. One
+    /// that cannot be read is none, and the widget goes to its first place.
+    #[serde(deserialize_with = "geometry_or_none")]
     pub geometry: Option<SavedGeometry>,
+    /// Where the widget was placed on each arrangement of monitors it was
+    /// moved on, most recent first, at most `geometry::MAX_PLACEMENTS`. When
+    /// the monitors change, the one for the new arrangement becomes
+    /// `geometry` (app.rs, `follow_layout`). A file from before it has none.
+    #[serde(deserialize_with = "placements_or_none")]
+    pub placements: Vec<Placement>,
     /// The view to come back to.
     #[serde(deserialize_with = "view_or_default")]
     pub view: View,
@@ -180,6 +188,38 @@ fn mapping_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<
     Ok(value.and_then(|value| serde_json::from_value(value).ok()))
 }
 
+/// A placement that cannot be read is none; the other settings stay.
+fn geometry_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Option<SavedGeometry>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()))
+}
+
+/// The longest layout key kept. Eight monitors make one of about 300 characters.
+const MAX_LAYOUT_KEY: usize = 1024;
+
+/// A list of placements that cannot be read is none. An entry that cannot be
+/// read, has no layout that could be a layout key, or is for the same layout
+/// as one before it is left out, and only the first `MAX_PLACEMENTS` are kept.
+fn placements_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<Placement>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let entries = value.as_ref().and_then(serde_json::Value::as_array).map(Vec::as_slice).unwrap_or_default();
+    let mut kept: Vec<Placement> = Vec::new();
+    for entry in entries {
+        let Ok(placement) = serde_json::from_value::<Placement>(entry.clone()) else {
+            continue;
+        };
+        let layout = &placement.layout;
+        let usable = !layout.trim().is_empty() && layout.len() <= MAX_LAYOUT_KEY && !layout.chars().any(char::is_control);
+        if usable && !kept.iter().any(|earlier| earlier.layout == *layout) {
+            kept.push(placement);
+        }
+        if kept.len() == geometry::MAX_PLACEMENTS {
+            break;
+        }
+    }
+    Ok(kept)
+}
+
 impl Default for Settings {
     fn default() -> Self {
         Settings {
@@ -187,6 +227,7 @@ impl Default for Settings {
             locked: false,
             visible: true,
             geometry: None,
+            placements: Vec::new(),
             view: View::default(),
             collapsed_groups: Vec::new(),
             hotkey: hotkey::DEFAULT.to_string(),
@@ -564,6 +605,76 @@ mod tests {
         let back = serde_json::to_value(&settings).unwrap();
         assert_eq!(back["notion"]["mapping"], mapping);
         assert_eq!(back["source"], "notion");
+    }
+
+    fn placement(layout: &str, width: f64) -> serde_json::Value {
+        serde_json::json!({
+            "layout": layout,
+            "geometry": { "monitor": "\\\\.\\DISPLAY1", "anchorRight": true, "anchorBottom": false, "dx": 24.0, "dy": 24.0, "width": width, "height": 520.0, "screen": "2560x1440@0,0" }
+        })
+    }
+
+    #[test]
+    fn placements_for_each_layout_are_kept_and_a_file_from_before_them_has_none() {
+        // What milestone 11 wrote: a place, and no placements.
+        let old: Settings = serde_json::from_str(
+            r#"{"locked":true,"geometry":{"monitor":"\\\\.\\DISPLAY1","anchorRight":true,"anchorBottom":false,"dx":24.0,"dy":24.0,"width":400.0,"height":520.0}}"#,
+        )
+        .unwrap();
+        assert!(old.placements.is_empty());
+        assert_eq!(old.geometry.as_ref().map(|geometry| (geometry.width, geometry.screen.clone())), Some((400.0, None)));
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(written.contains(r#""geometry":null,"placements":[]"#), "{written}");
+
+        let text = serde_json::json!({ "placements": [placement("docked", 360.0), placement("laptop", 300.0)] }).to_string();
+        let settings: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!(settings.placements.len(), 2);
+        assert_eq!(settings.placements[1].layout, "laptop");
+        assert_eq!(settings.placements[1].geometry.screen.as_deref(), Some("2560x1440@0,0"));
+        let back = serde_json::to_value(&settings).unwrap();
+        assert_eq!(back["placements"][0], placement("docked", 360.0));
+    }
+
+    #[test]
+    fn placements_that_cannot_be_read_are_left_out_without_losing_the_rest() {
+        let read = |placements: serde_json::Value| {
+            let text = serde_json::json!({ "locked": true, "placements": placements }).to_string();
+            serde_json::from_str::<Settings>(&text).unwrap()
+        };
+        for odd in [serde_json::json!("docked"), serde_json::json!(42), serde_json::json!({ "layout": "x" }), serde_json::Value::Null] {
+            let settings = read(odd.clone());
+            assert!(settings.placements.is_empty(), "{odd}");
+            assert!(settings.locked, "{odd}");
+        }
+        // Each entry on its own: the broken, the empty layout, a control
+        // character, an overlong key and a repeated layout go; the rest stay in order.
+        let entries = serde_json::json!([
+            placement("docked", 360.0),
+            { "layout": "broken", "geometry": { "width": "wide" } },
+            7,
+            placement("", 360.0),
+            placement("a\nb", 360.0),
+            placement(&"x".repeat(1_025), 360.0),
+            placement("docked", 500.0),
+            placement("laptop", 300.0),
+        ]);
+        let settings = read(entries);
+        let kept: Vec<(&str, f64)> = settings.placements.iter().map(|each| (each.layout.as_str(), each.geometry.width)).collect();
+        assert_eq!(kept, [("docked", 360.0), ("laptop", 300.0)]);
+        // At most eight, the most recent ones.
+        let many = serde_json::Value::Array((0..12).map(|index| placement(&format!("layout {index}"), 360.0)).collect());
+        let settings = read(many);
+        assert_eq!(settings.placements.len(), geometry::MAX_PLACEMENTS);
+        assert_eq!(settings.placements[7].layout, "layout 7");
+    }
+
+    #[test]
+    fn a_place_that_cannot_be_read_is_none_and_the_other_settings_stay() {
+        for odd in [r#""top right""#, "42", "[]", r#"{"monitor":"x"}"#, r#"{"monitor":1,"anchorRight":true}"#] {
+            let settings: Settings = serde_json::from_str(&format!(r#"{{"locked":true,"compact":true,"geometry":{odd}}}"#)).unwrap();
+            assert!(settings.geometry.is_none(), "{odd}");
+            assert!(settings.locked && settings.compact, "{odd}");
+        }
     }
 
     #[test]

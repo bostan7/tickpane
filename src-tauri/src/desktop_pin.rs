@@ -47,19 +47,21 @@ use windows_sys::Win32::System::RemoteDesktop::{WTSRegisterSessionNotification, 
 use windows_sys::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows_sys::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, FindWindowExW, GetForegroundWindow, GetShellWindow, GetTopWindow, GetWindow,
-    GetWindowLongPtrW, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
+    CreateWindowExW, DefWindowProcW, FindWindowExW, GetClassNameW, GetForegroundWindow, GetShellWindow, GetTopWindow,
+    GetWindow, GetWindowLongPtrW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, KillTimer, PostMessageW, RegisterClassW,
     RegisterWindowMessageW, SetForegroundWindow, SetTimer, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_MINIMIZEEND, EVENT_SYSTEM_MINIMIZESTART, GWL_EXSTYLE, GWL_STYLE,
     GW_HWNDNEXT, GW_HWNDPREV, GW_OWNER, HWND_BOTTOM, HWND_NOTOPMOST, HWND_TOP, SC_MAXIMIZE, SC_MINIMIZE,
     SIZE_MAXIMIZED, SIZE_MINIMIZED, SPI_SETWORKAREA, STYLESTRUCT, SWP_FRAMECHANGED, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SW_HIDE, SW_SHOWNA, SW_SHOWNOACTIVATE, WA_INACTIVE, WINDOWPOS,
-    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_EXITSIZEMOVE, WM_NCDESTROY,
-    WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_TIMER, WM_WINDOWPOSCHANGING,
+    WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS, WM_ACTIVATE, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ENTERSIZEMOVE,
+    WM_EXITSIZEMOVE, WM_NCDESTROY, WM_SETTINGCHANGE, WM_SIZE, WM_STYLECHANGING, WM_SYSCOMMAND, WM_TIMER,
+    WM_WINDOWPOSCHANGING,
     WM_WTSSESSION_CHANGE, WNDCLASSW, WS_DISABLED, WS_EX_APPWINDOW, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TOPMOST, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_VISIBLE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK,
 };
 
+use crate::geometry;
 use crate::win::{self, RawHwnd};
 
 const SUBCLASS_ID: usize = 0x7469_636B; // "tick"
@@ -79,6 +81,9 @@ const BURST_TICKS: u32 = 10;
 const DISPLAY_SETTLE_MS: u32 = 700;
 /// Upper bound when walking the z-order, in case windows vanish underneath us.
 const WALK_LIMIT: usize = 8192;
+/// At most this many other copies' widgets may lie between the widget and the
+/// desktop's icon host (`rests_on`).
+const NEIGHBOUR_LIMIT: usize = 16;
 
 const MODE_DESKTOP: u8 = 0;
 const MODE_FALLBACK: u8 = 1;
@@ -109,7 +114,7 @@ pub enum PinEvent {
     StatusChanged,
     /// The user finished dragging or resizing the widget.
     MovedByUser,
-    /// Monitors or the work area changed and things have settled.
+    /// Monitors, the work area or the widget's scale changed and things have settled.
     DisplayChanged,
     /// A peek began or ended; `is_peeking()` says which. Sent at the start
     /// before the widget comes to the front, so that it can be unfolded unseen.
@@ -148,6 +153,8 @@ static PEEK_HOST: AtomicIsize = AtomicIsize::new(0);
 /// ends the peek, even when Explorer does not take the keyboard with it, as
 /// when the desktop is shown by another program rather than by Win+D itself.
 static PEEK_RAISED: AtomicBool = AtomicBool::new(false);
+/// The user is dragging or resizing the widget.
+static IN_SIZE_MOVE: AtomicBool = AtomicBool::new(false);
 
 /// Where the keyboard goes when a peek ends.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -531,7 +538,7 @@ fn find_icon_host() -> HWND {
 /// Puts the widget directly above the host unless it is already there.
 fn follow_host(widget: HWND, host: HWND, raised: bool) {
     unsafe {
-        if GetWindow(widget, GW_HWNDNEXT) == host {
+        if rests_on(widget, host) {
             return;
         }
         insert_above(widget, host);
@@ -549,6 +556,49 @@ fn follow_host(widget: HWND, host: HWND, raised: bool) {
             set_z(widget, HWND_TOP);
         }
     }
+}
+
+/// The window below the widget is the host, or only other copies' widgets lie
+/// between them. Those keep to this same rule: the test copies of other
+/// checkouts, and the user's copy beside a test copy (identity.rs). One of
+/// them has to come second, and if each moved under the other in turn, both
+/// would move on every tick.
+fn rests_on(widget: HWND, host: HWND) -> bool {
+    let mut below = unsafe { GetWindow(widget, GW_HWNDNEXT) };
+    for _ in 0..NEIGHBOUR_LIMIT {
+        if below == host {
+            return true;
+        }
+        if below.is_null() || !is_other_widget(widget, below) {
+            return false;
+        }
+        below = unsafe { GetWindow(below, GW_HWNDNEXT) };
+    }
+    false
+}
+
+/// Another program's window of the widget's class with the widget's title:
+/// another copy's widget. A window of another program gives its title
+/// without being asked through its messages, so this cannot hang on it.
+fn is_other_widget(widget: HWND, other: HWND) -> bool {
+    let (mut ours, mut theirs) = (0u32, 0u32);
+    unsafe {
+        GetWindowThreadProcessId(widget, &mut ours);
+        GetWindowThreadProcessId(other, &mut theirs);
+    }
+    ours != 0 && theirs != 0 && ours != theirs && class_of(widget) == class_of(other) && title_of(widget) == title_of(other)
+}
+
+fn class_of(hwnd: HWND) -> Vec<u16> {
+    let mut name = [0u16; 128];
+    let length = unsafe { GetClassNameW(hwnd, name.as_mut_ptr(), name.len() as i32) };
+    name[..length.max(0) as usize].to_vec()
+}
+
+fn title_of(hwnd: HWND) -> Vec<u16> {
+    let mut title = [0u16; 64];
+    let length = unsafe { GetWindowTextW(hwnd, title.as_mut_ptr(), title.len() as i32) };
+    title[..length.max(0) as usize].to_vec()
 }
 
 unsafe fn insert_above(widget: HWND, host: HWND) {
@@ -778,8 +828,29 @@ unsafe extern "system" fn widget_proc(
                 PostMessageW(hwnd, RESTORE_MESSAGE.load(Relaxed), 0, 0);
             }
         }
-        WM_EXITSIZEMOVE => notify(PinEvent::MovedByUser),
+        WM_ENTERSIZEMOVE => IN_SIZE_MOVE.store(true, Relaxed),
+        WM_EXITSIZEMOVE => {
+            IN_SIZE_MOVE.store(false, Relaxed);
+            notify(PinEvent::MovedByUser);
+        }
+        WM_DPICHANGED => {
+            // The widget's scale has changed: the user gave its monitor another
+            // scale, or the widget came onto a monitor with another one. Once
+            // things have settled it is laid out again at its logical placement,
+            // as after a display change (`TIMER_DISPLAY`). Not while the user is
+            // dragging it there, which saves the new place when they let go, and
+            // not inside `geometry::move_to`, which gives it the right size for the
+            // new scale itself. The window layer rescales the window as before.
+            if !IN_SIZE_MOVE.load(Relaxed) && !geometry::moving() {
+                let sentinel = win::hwnd(SENTINEL.load(Relaxed));
+                if !sentinel.is_null() {
+                    SetTimer(sentinel, TIMER_DISPLAY, DISPLAY_SETTLE_MS, None);
+                }
+            }
+        }
         WM_NCDESTROY => {
+            // A drag that never saw WM_EXITSIZEMOVE must not hold back the DPI notice for good.
+            IN_SIZE_MOVE.store(false, Relaxed);
             RemoveWindowSubclass(hwnd, Some(widget_proc), SUBCLASS_ID);
         }
         other if other != 0 && other == RESTORE_MESSAGE.load(Relaxed) => {

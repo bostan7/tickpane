@@ -37,8 +37,11 @@ only, unless the user asked for the commit or push.
      (names only);
    - no leftover test folders (`.installer-test`,
      `%LOCALAPPDATA%\Tickpane Installer Test`,
-     `com.bostan7.tickpane.installer-test`) or test shortcuts;
-   - which tickpane processes run, and from where.
+     `com.bostan7.tickpane.installer-test`) or test shortcuts, and no
+     `Tickpane test <name> (mock API)` entries or Run value of this checkout
+     left (`tools\rig.ps1 stop -Clean` removes them);
+   - which tickpane processes run, and from where (test copies of other
+     checkouts may run: leave them alone).
 7. **README:** it carries the "not affiliated with Doist" line, the new
    features, the current version and install or update steps that match the
    installer.
@@ -55,17 +58,26 @@ only, unless the user asked for the commit or push.
 
 - Run `ecc:rust-review` on the Rust changes and `code-review` on the whole
   diff. Report the findings; fix only with the user's agreement.
-- Commit straight onto `main` with a message that names the milestone. Pass
-  the message through a file. The author is the GitHub no-reply address
-  (`git config user.email`). No build output may be tracked (`target/`,
-  `dist/`, `.installer-test/`).
+- Where the commit goes:
+  - a milestone that ran alone: straight onto `main`;
+  - a milestone of a parallel wave: onto its own branch in its worktree. It
+    is merged into `main` only when the user asks. The first of the wave to
+    finish merges first; the other then merges `main` into its branch,
+    reruns the three suites and the mock run, and rebuilds its setup file,
+    and the user tests that before it is merged in turn.
+- Commit with a message that names the milestone. Pass the message through a
+  file. The author is the GitHub no-reply address (`git config user.email`).
+  No build output may be tracked (`target/`, `dist/`, `.installer-test/`,
+  `.tickpane-test/`).
+- Never stash, reset or switch the branch of another session's checkout.
 - Re-check step A8 on the staged diff (`git diff --cached`).
 
 ## C. Before a push (only when the user said to push)
 
 - Run `security-review` on the commits that are waiting.
 - `git log origin/main..main` must show only the expected commits, with the
-  no-reply address as author on each.
+  no-reply address as author on each. A wave's branches are pushed only if
+  the user says so; what goes up normally is `main` after the merges.
 - No 40-character hex string on an added line; no tracked file names the
   user folder or an email provider; the tree is clean.
 - Push, then confirm that `main` and `origin/main` match. Record it in the

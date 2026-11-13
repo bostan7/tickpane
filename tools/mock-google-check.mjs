@@ -755,6 +755,50 @@ try {
     check("demo: the state says demo", (await ctl("state")).demo === true);
     BASE = saved;
   }
+  // --- offline, lost inserts and finding an added task again (milestone 12)
+  {
+    const tok = await fresh();
+    const dropsWith = async (fn) => { try { await fn(); return false; } catch { return true; } };
+    check("offline: state shows false at first", (await state()).offline === false);
+    await ctl("offline?on=1");
+    check("offline: state shows true", (await state()).offline === true);
+    check("offline: a Tasks read gets no answer", await dropsWith(() => api("GET", "/tasks/v1/users/@me/lists", { token: tok })));
+    check("offline: a task insert gets no answer", await dropsWith(() => api("POST", "/tasks/v1/lists/@default/tasks", { token: tok, body: { title: "Offline add" } })));
+    check("offline: a Calendar read gets no answer", await dropsWith(() => api("GET", "/calendar/v3/users/me/calendarList", { token: tok })));
+    check("offline: the OAuth token endpoint gets no answer", await dropsWith(() => form("/token", { grant_type: "refresh_token", refresh_token: "x", client_id: CLIENT, client_secret: SECRET })));
+    check("offline: controls keep working", Array.isArray((await state()).lists));
+    await ctl("offline?on=0");
+    check("offline off: requests answer again", (await api("GET", "/tasks/v1/users/@me/lists", { token: tok })).status === 200);
+    check("offline: the dropped insert made no task", !(await state()).tasks.some((t) => t.title === "Offline add"));
+    check("offline: the log shows the requests as dropped", (await ctl("log")).some((e) => e.status === "dropped" && e.method === "POST" && e.path.endsWith("/tasks")));
+    await ctl("offline?on=1");
+    await ctl("reset");
+    check("reset ends offline", (await state()).offline === false);
+
+    const tok2 = await fresh();
+    const since = new Date(Date.now() - 30000).toISOString();
+    const ins = await api("POST", "/tasks/v1/lists/@default/tasks", { token: tok2, body: { title: "Added by the app", due: "2030-01-05T00:00:00.000Z" } });
+    check("insert: answers 200 with an id and updated", ins.status === 200 && idRe.test(ins.json.id) && isoRe.test(ins.json.updated));
+    const inc = await api("GET", `/tasks/v1/lists/@default/tasks?updatedMin=${enc(since)}&showHidden=true&showCompleted=true&maxResults=100`, { token: tok2 });
+    check("find_added read: the inserted task shows with its updated time", inc.status === 200 && inc.json.items?.some((t) => t.id === ins.json.id && t.updated === ins.json.updated && t.title === "Added by the app"));
+
+    await ctl("fail?api=tasks&mode=lost&times=1");
+    check("fail lost shows in the state failures", (await state()).failures.some((f) => f.api === "tasks" && f.mode === "lost"));
+    check("lost: reads and other writes are not touched and do not use it up", (await api("GET", "/tasks/v1/users/@me/lists", { token: tok2 })).status === 200 && (await api("PATCH", `/tasks/v1/lists/@default/tasks/${ins.json.id}`, { token: tok2, body: { notes: "n" } })).status === 200 && (await state()).failures.length === 1);
+    const lostSince = new Date(Date.now() - 30000).toISOString();
+    const lostGot = await dropsWith(() => api("POST", "/tasks/v1/lists/@default/tasks", { token: tok2, body: { title: "Lost answer" } }));
+    check("lost: the insert gets no answer", lostGot);
+    const inc2 = await api("GET", `/tasks/v1/lists/@default/tasks?updatedMin=${enc(lostSince)}&showHidden=true&showCompleted=true&maxResults=100`, { token: tok2 });
+    const lostTask = inc2.json.items?.find((t) => t.title === "Lost answer");
+    check("lost: the task exists and shows in the updatedMin read with its updated time", !!lostTask && isoRe.test(lostTask.updated) && Date.parse(lostTask.updated) >= Date.parse(lostSince));
+    check("lost: one-shot, the next insert is answered", (await api("POST", "/tasks/v1/lists/@default/tasks", { token: tok2, body: { title: "After lost" } })).status === 200 && (await state()).failures.length === 0);
+    await ctl("fail?api=tasks&mode=lost&times=2");
+    const l1 = await dropsWith(() => api("POST", "/tasks/v1/lists/@default/tasks", { token: tok2, body: { title: "Lost 1" } }));
+    const l2 = await dropsWith(() => api("POST", "/tasks/v1/lists/@default/tasks", { token: tok2, body: { title: "Lost 2" } }));
+    check("lost times=2: two inserts lost, then answered", l1 && l2 && (await api("POST", "/tasks/v1/lists/@default/tasks", { token: tok2, body: { title: "Lost 3" } })).status === 200);
+    check("lost: the log marks the lost answers as dropped", (await ctl("log")).filter((e) => e.status === "dropped" && e.method === "POST").length === 3);
+    check("lost: refused for calendar and oauth", (await fetch(BASE + "/control/fail?api=calendar&mode=lost")).status === 400 && (await fetch(BASE + "/control/fail?api=oauth&mode=lost")).status === 400);
+  }
 } catch (e) {
   failed++;
   console.log(`FAIL  the check script crashed  -> ${e.stack ?? e}`);

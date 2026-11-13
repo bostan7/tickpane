@@ -1,9 +1,16 @@
 //! A source that lives in memory, for the core's tests: it keeps its open
-//! and completed tasks, writes down every request, and can be told to fail
-//! or to refuse a change.
+//! and completed tasks, writes down every request, and can be told to fail,
+//! to refuse a change, or to carry a request out and lose its answer.
+//!
+//! The one made by `new` keeps adds from being made twice by their key, as
+//! Todoist does with `X-Request-Id`, and so finds nothing to adopt; the one
+//! made by `plain` takes no key, as Notion and Google Tasks, and looks among
+//! its tasks, open and completed, for one with the name made since then.
 
-use std::collections::{BTreeMap, HashMap, VecDeque};
-use std::sync::{Mutex, MutexGuard};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::sync::{Arc, Mutex, MutexGuard};
+
+use tokio::sync::Notify;
 
 use super::model::{ApiError, CompletedTask, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
 use super::{Capabilities, Change, ChangeKind, Descriptions, Fut, NewTask, Source, SourceKind};
@@ -19,6 +26,7 @@ pub enum Op {
     Filter,
     Completed,
     Description,
+    FindAdded,
 }
 
 /// One request as the fake received it.
@@ -28,7 +36,10 @@ pub enum Call {
     Sync { cursor: String },
     Apply { cursor: String, changes: Vec<Change> },
     Send { changes: Vec<Change> },
-    Add(NewTask),
+    /// The task, and the key it was sent with.
+    Add(NewTask, String),
+    /// The task looked for, from when.
+    FindAdded(NewTask, u64),
     Filter(String),
     Completed,
     Description(String),
@@ -38,6 +49,8 @@ pub struct FakeSource {
     kind: SourceKind,
     secret: String,
     capabilities: Capabilities,
+    /// An add with a key already seen is not made again (Todoist's `X-Request-Id`).
+    honours_keys: bool,
     state: Mutex<State>,
 }
 
@@ -51,6 +64,20 @@ struct State {
     changed: BTreeMap<String, (u64, Task)>,
     calls: Vec<Call>,
     failures: VecDeque<(Op, ApiError)>,
+    /// The next request of each of these kinds is carried out, and then its
+    /// answer is lost on the way back (an error instead).
+    lost: VecDeque<Op>,
+    /// The task each add key made, for `honours_keys`.
+    keys: HashMap<String, Task>,
+    /// When each task was made (Unix ms), by `add` or `put`, for `find_added`.
+    added_at: HashMap<String, u64>,
+    /// The next request of each of these kinds waits, once it is received,
+    /// until the test lets it go on.
+    holds: Vec<(Op, Arc<Notify>)>,
+    /// Requests waiting at a hold just now.
+    holding: usize,
+    /// Called as `send` begins, before anything is carried out.
+    on_send: Option<Box<dyn Fn() + Send>>,
     /// Changes to these tasks are refused, with this reason.
     refused: HashMap<String, String>,
     /// Changes to these tasks are refused before they are sent, with this reason.
@@ -74,7 +101,7 @@ pub fn task(id: &str, content: &str) -> Task {
 impl FakeSource {
     /// A source of this kind that accepts `secret`, and can do everything Todoist can.
     pub fn new(kind: SourceKind, secret: &str) -> FakeSource {
-        FakeSource { kind, secret: secret.to_string(), capabilities: super::todoist::capabilities(), state: Mutex::default() }
+        FakeSource { kind, secret: secret.to_string(), capabilities: super::todoist::capabilities(), honours_keys: true, state: Mutex::default() }
     }
 
     /// The same, with what Notion can do: no reading of the add text, descriptions on demand.
@@ -87,7 +114,7 @@ impl FakeSource {
             descriptions: Descriptions::OnDemand,
             ..super::todoist::capabilities()
         };
-        FakeSource { capabilities, ..FakeSource::new(kind, secret) }
+        FakeSource { capabilities, honours_keys: false, ..FakeSource::new(kind, secret) }
     }
 
     fn held(&self) -> MutexGuard<'_, State> {
@@ -100,7 +127,41 @@ impl FakeSource {
         state.version += 1;
         let version = state.version;
         state.changed.insert(task.id.clone(), (version, task.clone()));
+        state.added_at.entry(task.id.clone()).or_insert_with(now_ms);
         state.open.insert(task.id.clone(), task);
+    }
+
+    /// The next request of this kind waits, once received, until the
+    /// `Notify` returned is told to go on (`notify_one`): a request on its
+    /// way while the test does something else.
+    pub fn hold(&self, op: Op) -> Arc<Notify> {
+        let go_on = Arc::new(Notify::new());
+        self.held().holds.push((op, go_on.clone()));
+        go_on
+    }
+
+    /// How many requests are waiting at a hold just now.
+    pub fn holding(&self) -> usize {
+        self.held().holding
+    }
+
+    /// The failures still due are not.
+    pub fn forget_failures(&self) {
+        self.held().failures.clear();
+    }
+
+    /// Waits here if a hold is due for this kind of request.
+    async fn wait_if_held(&self, op: Op) {
+        let go_on = {
+            let mut state = self.held();
+            let Some(index) = state.holds.iter().position(|(due, _)| *due == op) else {
+                return;
+            };
+            state.holding += 1;
+            state.holds.remove(index).1
+        };
+        go_on.notified().await;
+        self.held().holding -= 1;
     }
 
     /// A task completed elsewhere at `at` (Unix ms).
@@ -111,6 +172,36 @@ impl FakeSource {
     /// The next request of this kind fails with `error`.
     pub fn fail(&self, op: Op, error: ApiError) {
         self.held().failures.push_back((op, error));
+    }
+
+    /// The next request of this kind is carried out, and its answer lost: it
+    /// fails with a network error, as a timeout after the service acted would.
+    pub fn lose(&self, op: Op) {
+        self.held().lost.push_back(op);
+    }
+
+    /// From now on `probe` is called as each `send` begins: what was on disk
+    /// before the request went out.
+    pub fn on_send(&self, probe: impl Fn() + Send + 'static) {
+        self.held().on_send = Some(Box::new(probe));
+    }
+
+    /// The keys the adds were sent with, in order.
+    pub fn add_keys(&self) -> Vec<String> {
+        self.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Add(_, key) => Some(key),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// The tasks it holds open, by name, sorted: what the service shows.
+    pub fn open_names(&self) -> Vec<String> {
+        let mut names: Vec<String> = self.held().open.values().map(|task| task.content.clone()).collect();
+        names.sort();
+        names
     }
 
     /// Every change to this task is refused.
@@ -175,6 +266,17 @@ impl FakeSource {
             return Err(ApiError::Unauthorized);
         }
         Ok(state)
+    }
+
+    /// After a request was carried out: an error instead of the answer when it is to be lost.
+    fn answer<T>(state: &mut State, op: Op, answer: T) -> Result<T, ApiError> {
+        match state.lost.iter().position(|due| *due == op) {
+            Some(index) => {
+                state.lost.remove(index);
+                Err(ApiError::Network("the answer was lost".to_string()))
+            }
+            None => Ok(answer),
+        }
     }
 }
 
@@ -327,32 +429,63 @@ impl Source for FakeSource {
     fn apply<'a>(&'a self, secret: &'a str, cursor: &'a str, changes: &'a [Change]) -> Fut<'a, Result<(SyncDelta, Refusals), ApiError>> {
         Box::pin(async move {
             let call = Call::Apply { cursor: cursor.to_string(), changes: changes.to_vec() };
+            self.wait_if_held(Op::Apply).await;
             let mut state = self.begin(call, Op::Apply, secret)?;
             let refused = carry_out(&mut state, changes);
-            if state.writes_only {
-                return Ok((answers(&state, cursor, changes, &refused), refused));
-            }
-            Ok((delta(&state, cursor), refused))
+            let answer = if state.writes_only { answers(&state, cursor, changes, &refused) } else { delta(&state, cursor) };
+            Self::answer(&mut state, Op::Apply, (answer, refused))
         })
     }
 
     fn send<'a>(&'a self, secret: &'a str, changes: &'a [Change]) -> Fut<'a, Result<Refusals, ApiError>> {
         Box::pin(async move {
+            if let Some(probe) = &self.held().on_send {
+                probe();
+            }
             let mut state = self.begin(Call::Send { changes: changes.to_vec() }, Op::Send, secret)?;
-            Ok(carry_out(&mut state, changes))
+            let refused = carry_out(&mut state, changes);
+            Self::answer(&mut state, Op::Send, refused)
         })
     }
 
-    fn add<'a>(&'a self, secret: &'a str, new: NewTask) -> Fut<'a, Result<Option<Task>, ApiError>> {
+    fn add<'a>(&'a self, secret: &'a str, new: NewTask, key: &'a str) -> Fut<'a, Result<Option<Task>, ApiError>> {
         Box::pin(async move {
-            let mut state = self.begin(Call::Add(new.clone()), Op::Add, secret)?;
+            let mut state = self.begin(Call::Add(new.clone(), key.to_string()), Op::Add, secret)?;
+            if let Some(made) = state.keys.get(key).cloned().filter(|_| self.honours_keys) {
+                return Self::answer(&mut state, Op::Add, Some(made));
+            }
             state.added += 1;
             let mut added = task(&format!("added{}", state.added), &new.text);
             added.due = new.due.as_ref().map(|due| due.preview());
             added.project_id = new.project_id.clone().or(added.project_id);
             state.open.insert(added.id.clone(), added.clone());
+            state.keys.insert(key.to_string(), added.clone());
+            state.added_at.insert(added.id.clone(), now_ms());
             bump(&mut state, added.clone());
-            Ok(Some(added))
+            Self::answer(&mut state, Op::Add, Some(added))
+        })
+    }
+
+    /// A source that keeps adds from being made twice by their key has
+    /// nothing to look for; the other looks among its tasks made since
+    /// `since_ms`, open and completed (as Google Tasks lists completed ones
+    /// too), for the newest with the same name that is not known.
+    fn find_added<'a>(&'a self, secret: &'a str, task: &'a NewTask, since_ms: u64, known: &'a HashSet<String>) -> Fut<'a, Result<Option<Task>, ApiError>> {
+        Box::pin(async move {
+            let state = self.begin(Call::FindAdded(task.clone(), since_ms), Op::FindAdded, secret)?;
+            if self.honours_keys {
+                return Ok(None);
+            }
+            let completed = state.completed.iter().map(|each| &each.task);
+            let found = state
+                .open
+                .values()
+                .chain(completed)
+                .filter(|each| each.content == task.text.trim() && !known.contains(&each.id))
+                .filter_map(|each| state.added_at.get(&each.id).filter(|at| **at >= since_ms).map(|at| (*at, each)))
+                .max_by_key(|(at, each)| (*at, each.id.clone()))
+                .map(|(_, each)| each.clone());
+            Ok(found)
         })
     }
 

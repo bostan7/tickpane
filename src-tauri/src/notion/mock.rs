@@ -7,7 +7,13 @@
 //! ```
 //!
 //! It refuses any address but this PC's own: it never reaches Notion.
+//!
+//! `notion_mock_lost_add` does the same for an add whose answer is lost and
+//! the search for the page it made (`find_added`), and for Notion that cannot
+//! be reached at all. Both reset the mock and count its requests, so to run
+//! them together add `--test-threads=1`.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +21,8 @@ use serde_json::Value;
 
 use super::client::{Http, Pace};
 use super::dates::{self, Wall};
-use crate::source::model::{civil_from_days, days_from_civil, ApiError, DueInput, Task, FULL_SYNC_TOKEN};
+use super::pages::added_since;
+use crate::source::model::{civil_from_days, days_from_civil, format_instant, ApiError, DueInput, Task, FULL_SYNC_TOKEN};
 use crate::source::notion::{DoneMapping, NotionMapping, NotionSource, ProjectKind};
 use crate::source::{Change, NewTask, Source};
 
@@ -243,7 +250,7 @@ fn notion_mock_end_to_end() {
     assert_eq!(page_by_id(&mock.state(), "Tasks", &conference)["props"]["Done"], true);
 
     // Adding.
-    let added = run(source.add(TOKEN, NewTask { text: "Added from Tickpane".into(), due: Some(due(&day(&state, 3))), project_id: Some(project_id("Work")) })).unwrap().unwrap();
+    let added = run(source.add(TOKEN, NewTask { text: "Added from Tickpane".into(), due: Some(due(&day(&state, 3))), project_id: Some(project_id("Work")) }, "key")).unwrap().unwrap();
     assert_eq!((added.content.as_str(), added.checked, added.project_id.clone()), ("Added from Tickpane", false, Some(project_id("Work"))));
     let held = page(&mock.state(), "Tasks", "Added from Tickpane").clone();
     assert_eq!((held["props"]["Done"].as_bool(), held["props"]["Project"].as_str()), (Some(false), Some("Work")));
@@ -358,5 +365,113 @@ fn notion_mock_end_to_end() {
     // What it cannot hold is refused before anything is sent.
     let refused = run(source.send(TOKEN, &[Change::update(&venue.id, None, None, Some(4), None).unwrap()])).unwrap();
     assert_eq!(refused.values().next().map(String::as_str), Some("Priorities are not mapped to a property of this Notion database."));
+    mock.control("reset", &[]);
+}
+
+/// The ids of the pages of `db` named `title`, as the mock holds them.
+fn pages_named(state: &Value, db: &str, title: &str) -> Vec<String> {
+    database(state, db)["pages"].as_array().unwrap().iter().filter(|page| page["title"] == title).map(|page| page["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// The tasks known before an uncertain add is sent again, as the queue gives
+/// them: everything read, but nothing with the add's name, since the read may
+/// have brought the page the lost attempt made.
+fn known_but(tasks: &[Task], text: &str) -> HashSet<String> {
+    tasks.iter().filter(|task| task.content != text).map(|task| task.id.clone()).collect()
+}
+
+fn network<T: std::fmt::Debug>(what: &str, result: Result<T, ApiError>) {
+    assert!(matches!(result, Err(ApiError::Network(_))), "{what}: {result:?}");
+}
+
+#[test]
+#[ignore = "needs the Notion mock: node tools/mock-notion.mjs 8788, and TICKPANE_NOTION_API_BASE"]
+fn notion_mock_lost_add() {
+    let mock = Mock { base: base(), http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap() };
+    mock.control("reset", &[]);
+    let state = mock.state();
+    let tasks_ds = database(&state, "Tasks")["data_source_id"].as_str().unwrap().to_string();
+    let source = mock.source(None);
+    let tasks = run(source.schema(TOKEN, &tasks_ds)).unwrap().suggested;
+    source.set_mapping(Some(tasks.clone()));
+    let full = run(source.sync(TOKEN, FULL_SYNC_TOKEN)).unwrap();
+    let home = full.projects.iter().find(|project| project.name == "Home").unwrap().id.clone();
+    let text = "Pay the rent";
+    let wanted = NewTask { text: format!(" {text} "), due: Some(due(&day(&state, 1))), project_id: Some(home.clone()) };
+
+    // The same task added by this integration ten minutes before the lost attempt, and a minute and a half before.
+    mock.control("clock", &[("offset_ms", "-600000")]);
+    let long_ago = run(source.add(TOKEN, wanted.clone(), "key-1")).unwrap().unwrap().id;
+    mock.control("clock", &[("offset_ms", "-90000")]);
+    let just_before = run(source.add(TOKEN, wanted.clone(), "key-2")).unwrap().unwrap().id;
+    mock.control("clock", &[("offset_ms", "0")]);
+
+    // The add whose answer is lost: Notion makes the page, and the connection drops.
+    let first_try = now_ms();
+    mock.control("fail", &[("mode", "lost"), ("times", "1")]);
+    network("the lost add", run(source.add(TOKEN, wanted.clone(), "key-3")));
+    // Someone makes a page of the same name in Notion just after.
+    let by_someone = mock.control("add", &[("title", text)])["id"].as_str().unwrap().to_string();
+    let made = pages_named(&mock.state(), "Tasks", text);
+    assert_eq!(made.len(), 4, "the lost add was made once: {made:?}");
+    let lost = made.iter().find(|id| ![&long_ago, &just_before, &by_someone].contains(id)).unwrap().clone();
+    assert!(mock.log().iter().any(|entry| entry["status"] == "lost"));
+
+    // The read before the attempt again brings all four; none of them is known.
+    let read = run(source.sync(TOKEN, FULL_SYNC_TOKEN)).unwrap();
+    assert_eq!(read.tasks.iter().filter(|task| task.content == text).count(), 4);
+    let known = known_but(&read.tasks, text);
+
+    // Found: exactly the lost add's page, not the one made just before it, nor long before, nor someone else's.
+    let since = first_try - 120_000;
+    let before = mock.log().len();
+    let found = run(source.find_added(TOKEN, &wanted, since, &known)).unwrap().expect("the page the lost add made");
+    assert_eq!(found.id, lost);
+    assert_eq!((found.content.as_str(), found.project_id.as_deref(), found.checked), (text, Some(home.as_str()), false));
+    assert_eq!(found.due.as_ref().unwrap().date, day(&state, 1));
+    // Who the integration is, once, then one query of the newest pages of that name created from the minute of `since`.
+    let asked: Vec<Value> = mock.log()[before..].to_vec();
+    let paths: Vec<&str> = asked.iter().map(|entry| entry["path"].as_str().unwrap()).collect();
+    assert_eq!(paths, ["/v1/users/me".to_string(), format!("/v1/data_sources/{tasks_ds}/query")]);
+    let body = &asked[1]["body"];
+    assert_eq!(body["filter"]["and"][0]["title"]["equals"], text);
+    assert_eq!(body["filter"]["and"][1]["created_time"]["on_or_after"], format_instant(added_since(since)).as_str());
+    assert_eq!(body["sorts"][0], serde_json::json!({ "timestamp": "created_time", "direction": "descending" }));
+    assert!(asked.iter().all(|entry| entry["status"] == 200));
+
+    // Made before the first attempt and before the window: not taken, even when nothing else is left.
+    let mut taken = known.clone();
+    taken.extend([lost.clone(), just_before.clone()]);
+    let before = mock.log().len();
+    assert_eq!(run(source.find_added(TOKEN, &wanted, since, &taken)).unwrap(), None);
+    assert!(mock.log()[before..].iter().all(|entry| entry["path"] != "/v1/users/me"), "the integration is asked for once");
+    // Done by now: found all the same, since it was made.
+    mock.control("edit", &[("id", &lost), ("done", "1")]);
+    let done = run(source.find_added(TOKEN, &wanted, since, &known)).unwrap().unwrap();
+    assert_eq!((done.id.as_str(), done.checked), (lost.as_str(), true));
+    // Nothing of another name was made.
+    assert_eq!(run(source.find_added(TOKEN, &NewTask { text: "Pay the gas".into(), due: None, project_id: None }, since, &known)).unwrap(), None);
+
+    // Notion cannot be reached at all: every request fails as one that did not get through.
+    mock.control("offline", &[("on", "1")]);
+    network("check", run(source.check(TOKEN)));
+    network("sync", run(source.sync(TOKEN, &read.sync_token)));
+    network("full sync", run(source.sync(TOKEN, FULL_SYNC_TOKEN)));
+    network("apply", run(source.apply(TOKEN, &read.sync_token, &[Change::close(&lost)])));
+    network("send", run(source.send(TOKEN, &[Change::close(&lost)])));
+    network("add", run(source.add(TOKEN, wanted.clone(), "key-4")));
+    network("find_added", run(source.find_added(TOKEN, &wanted, since, &known)));
+    network("find_added, asking who the integration is", run(mock.source(Some(tasks.clone())).find_added(TOKEN, &wanted, since, &known)));
+    let now = now_ms();
+    network("completed_between", run(source.completed_between(TOKEN, now - 60_000, now)));
+    network("description", run(source.description(TOKEN, &lost)));
+    network("databases", run(source.databases(TOKEN)));
+    network("schema", run(source.schema(TOKEN, &tasks_ds)));
+    assert_eq!(mock.state()["offline"], true);
+    assert!(mock.log().iter().rev().take(5).all(|entry| entry["status"] == "offline"));
+    mock.control("offline", &[("on", "0")]);
+    assert!(run(source.check(TOKEN)).is_ok());
+    // Nothing was made while it could not be reached.
+    assert_eq!(pages_named(&mock.state(), "Tasks", text).len(), 4);
     mock.control("reset", &[]);
 }

@@ -12,11 +12,12 @@ use std::time::{Duration, Instant};
 use serde::Serialize;
 use tauri::{AppHandle, Manager, Runtime};
 
-use super::actions::why;
+use super::actions::{why, Outcome};
+use super::queue::{self, Queued};
 use super::{emit, now_ms, sentence, task_data, Auth, Inner, SyncEngine, Touched, DATA_EVENT};
 use crate::source::model::{ApiError, CompletedTask, DueInput, Refusals, Task};
 use crate::source::{Change, SourceKind};
-use crate::store::{ClosedHere, Snapshot};
+use crate::store::ClosedHere;
 
 pub(super) const DONE_EVENT: &str = "done-today";
 
@@ -61,6 +62,11 @@ impl Done {
     /// Whether the list is due to be read again by now.
     pub(super) fn is_stale(&self) -> bool {
         self.fetched.is_none_or(|at| at.elapsed() >= MAX_AGE)
+    }
+
+    /// The tasks in the source's list of completed ones, as last read.
+    pub(super) fn completed(&self) -> impl Iterator<Item = &Task> {
+        self.listed.iter().flat_map(|(list, _)| list.iter().map(|each| &each.task))
     }
 }
 
@@ -138,8 +144,11 @@ fn repeats_elsewhere(source: SourceKind) -> String {
 const REPEATS_AGAIN: &str = "It was completed again after this. Only its latest completion can be taken back here.";
 
 /// What the list holds now: the source's, with the completions from here that
-/// it does not have yet, or only the completions from here.
-fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>, now: u64) -> (DoneToday, Vec<Listed>) {
+/// it does not have yet, or only the completions from here. Those that a
+/// restore waiting in the queue takes back (`waiting`: the task's id and,
+/// when known, the completion's time) are left out while it waits, and are
+/// listed again should it be discarded or dropped.
+fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>, waiting: &[(String, Option<u64>)], now: u64) -> (DoneToday, Vec<Listed>) {
     let since = now.saturating_sub(LOOK_BACK_MS);
     let refused = matches!(done.problem, Some(Problem::Refused(_)));
     let mut found: Vec<(Task, u64, Option<&ClosedHere>)> = Vec::new();
@@ -187,7 +196,8 @@ fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>
         if !repeats && open_now.is_some() {
             continue;
         }
-        if done.restoring.contains(&key) || done.restored.iter().any(|(id, when)| *id == task.id && when.abs_diff(at) <= SAME_COMPLETION_MS) {
+        let same = |id: &String, when: Option<u64>| *id == task.id && when.is_none_or(|when| when.abs_diff(at) <= SAME_COMPLETION_MS);
+        if done.restoring.contains(&key) || done.restored.iter().any(|(id, when)| same(id, Some(*when))) || waiting.iter().any(|(id, when)| same(id, *when)) {
             continue;
         }
         let restore = match (repeats, here) {
@@ -222,31 +232,19 @@ fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>
 }
 
 fn view_of(inner: &Inner, now: u64) -> DoneToday {
-    listing(&inner.done, &inner.snapshot.closed_here, &inner.snapshot.tasks, now).0
+    listed_now(inner, now).0
 }
 
-/// What a restore showed before the source answered, to take back if it does not go through.
-enum Shown {
-    /// The task was not among the open ones and was put back in.
-    Inserted(Task),
-    /// The task's date was put back: as it was, and as it shows.
-    Changed(Task, Task),
+fn listed_now(inner: &Inner, now: u64) -> (DoneToday, Vec<Listed>) {
+    let waiting = queue::waiting_restores(&inner.queue);
+    listing(&inner.done, &inner.snapshot.closed_here, &inner.snapshot.tasks, &waiting, now)
 }
 
-/// Takes back what `restore` showed, unless the answer already describes the
-/// task or it has changed since. Returns whether anything changed.
-fn unshow(snapshot: &mut Snapshot, shown: &Option<Shown>, except: &HashSet<String>) -> bool {
-    match shown {
-        Some(Shown::Inserted(task)) if !except.contains(&task.id) && snapshot.tasks.get(&task.id) == Some(task) => {
-            snapshot.tasks.remove(&task.id);
-            true
-        }
-        Some(Shown::Changed(before, after)) if !except.contains(&before.id) && snapshot.tasks.get(&before.id) == Some(after) => {
-            snapshot.tasks.insert(before.id.clone(), before.clone());
-            true
-        }
-        _ => false,
-    }
+/// A completion taken back from here, once the source has it: it stays out
+/// of the list, even while the source's copy of the list still has it.
+pub(super) fn restored_here(inner: &mut Inner, id: &str, completed_at: u64) {
+    inner.done.restored.push((id.to_string(), completed_at));
+    inner.snapshot.closed_here.retain(|each| !(each.task.id == id && each.at.abs_diff(completed_at) <= SAME_COMPLETION_MS));
 }
 
 /// Why the source's list could not be used, as a sentence for the user.
@@ -358,40 +356,58 @@ impl SyncEngine {
     /// Takes a completion back: the task shows again at once, and the source
     /// is told. A task completed for good is brought back; a repeating one
     /// completed from here goes back to the date that was done. The error is
-    /// a message for the user, and then the task is put back as it was.
+    /// a message for the user, and then the task is put back as it was. One
+    /// that cannot reach the source for now waits in the queue (`queue`),
+    /// shown as restored meanwhile.
     pub async fn restore<R: Runtime>(&self, app: &AppHandle<R>, key: String) -> Result<(), String> {
         let now = now_ms();
-        let (session, change, shown, id, completed_at, data, view) = {
+        let (session, change, base, show, id, completed_at, seq, data, view) = {
             let mut inner = self.lock();
             let session = super::actions::connected(&inner)?;
-            let (_, listed) = listing(&inner.done, &inner.snapshot.closed_here, &inner.snapshot.tasks, now);
+            let (_, listed) = listed_now(&inner, now);
             let found = listed.into_iter().find(|each| each.entry.key == key).ok_or("That task is no longer among the ones completed lately.")?;
             let Some(restore) = found.restore else {
                 return Err(found.entry.no_restore.unwrap_or_else(|| repeats_elsewhere(session.kind)));
             };
-            let (change, shown) = match restore {
+            // Behind changes already waiting, it waits too; the queue shows it.
+            let waiting = !inner.queue.is_empty();
+            // Its place in the order, taken now: the moment the user made it.
+            let seq = inner.reserve(1);
+            let (change, base, show) = match restore {
                 Restore::Uncomplete(mut task) => {
                     task.checked = false;
                     task.is_deleted = false;
-                    let shown = (!inner.snapshot.tasks.contains_key(&task.id)).then(|| {
+                    if !waiting && !inner.snapshot.tasks.contains_key(&task.id) {
                         inner.snapshot.tasks.insert(task.id.clone(), task.clone());
-                        Shown::Inserted(task.clone())
-                    });
-                    (Change::uncomplete(&task.id), shown)
+                        inner.previewed(seq, Vec::new(), Some(task.clone()));
+                    }
+                    (Change::uncomplete(&task.id), None, Some(task))
                 }
                 Restore::BackTo(before) => {
                     let due = before.due.as_ref().map(DueInput::from_due).ok_or("The date that was done is not known.")?;
-                    let shown = inner.snapshot.tasks.get(&before.id).cloned().map(|current| {
+                    let base = queue::shown_task(&inner, &before.id);
+                    if let Some(current) = inner.snapshot.tasks.get(&before.id).cloned().filter(|_| !waiting) {
                         let mut back = current.clone();
                         back.due = before.due.clone();
                         inner.snapshot.tasks.insert(back.id.clone(), back.clone());
-                        Shown::Changed(current, back)
-                    });
-                    (Change::uncomplete_occurrence(&before.id, &due), shown)
+                        inner.previewed(seq, vec![(current, back)], None);
+                    }
+                    (Change::uncomplete_occurrence(&before.id, &due), base, None)
                 }
             };
+            let (id, completed_at) = (found.entry.id, found.entry.completed_at);
+            if waiting {
+                // Out of the list while it waits: the queue says which completion it takes back.
+                let item = Queued::change(change, base, show, now).ordered(seq).restoring(completed_at);
+                SyncEngine::enqueue(&mut inner, vec![item], None);
+                let (data, view) = (task_data(&inner), view_of(&inner, now));
+                drop(inner);
+                emit(app, DONE_EVENT, view);
+                self.queued(app, data);
+                return Ok(());
+            }
             inner.done.restoring.insert(key.clone());
-            (session, change, shown, found.entry.id, found.entry.completed_at, task_data(&inner), view_of(&inner, now))
+            (session, change, base, show, id, completed_at, seq, task_data(&inner), view_of(&inner, now))
         };
         emit(app, DATA_EVENT, data);
         emit(app, DONE_EVENT, view);
@@ -400,10 +416,10 @@ impl SyncEngine {
             let mut touched = Touched::default();
             inner.done.restoring.remove(&key);
             if refused.contains_key(change.id()) {
-                unshow(&mut inner.snapshot, &shown, mentioned);
+                inner.take_back(seq, mentioned);
             } else {
-                inner.done.restored.push((id.clone(), completed_at));
-                inner.snapshot.closed_here.retain(|each| !(each.task.id == id && each.at.abs_diff(completed_at) <= SAME_COMPLETION_MS));
+                inner.landed(seq);
+                restored_here(inner, &id, completed_at);
                 if !mentioned.contains(&id) {
                     // What it shows is a guess until a sync brings the real thing.
                     touched.stale = true;
@@ -411,18 +427,35 @@ impl SyncEngine {
             }
             touched
         };
-        let outcome = self.run(app, &session, std::slice::from_ref(&change), settle).await;
+        // Should it not get through for now, or should changes made before it
+        // wait to be sent by then, it joins the queue, which shows the restore.
+        let wait = |inner: &mut Inner, error: Option<&ApiError>| {
+            inner.done.restoring.remove(&key);
+            // The snapshot goes back to what the source said.
+            inner.take_back(seq, &HashSet::new());
+            let mut item = Queued::change(change.clone(), base.clone(), show.clone(), now).ordered(seq).restoring(completed_at);
+            if let Some(error) = error {
+                item.failed(sentence(&error.describe(session.kind)), now_ms());
+                inner.queue_blocked = true;
+            }
+            SyncEngine::enqueue(inner, vec![item], error);
+        };
+        let outcome = self.run_direct(app, &session, std::slice::from_ref(&change), settle, wait).await;
         let result = match outcome {
-            Ok(refused) => match refused.get(change.id()) {
+            Ok(Outcome::Answered(refused)) => match refused.get(change.id()) {
                 None => Ok(()),
                 Some(reason) => Err(format!("Not restored. {}", sentence(reason))),
             },
+            Ok(Outcome::Waiting { tried }) => {
+                self.after_waiting(app, tried);
+                Ok(())
+            }
             Err(error) => {
                 let data = {
                     let mut inner = self.lock();
                     if inner.holds(&session) {
                         inner.done.restoring.remove(&key);
-                        unshow(&mut inner.snapshot, &shown, &HashSet::new()).then(|| task_data(&inner))
+                        inner.take_back(seq, &HashSet::new()).then(|| task_data(&inner))
                     } else {
                         None
                     }
@@ -467,7 +500,7 @@ mod tests {
 
     fn listed(done: &Done, closed: &[ClosedHere], open: &[Task]) -> DoneToday {
         let open: HashMap<String, Task> = open.iter().map(|each| (each.id.clone(), each.clone())).collect();
-        listing(done, closed, &open, NOW).0
+        listing(done, closed, &open, &[], NOW).0
     }
 
     fn ids(view: &DoneToday) -> Vec<&str> {
@@ -534,7 +567,7 @@ mod tests {
         let done = Done { listed: Some((vec![completed("a", NOW - HOUR, json!({})), completed("b", NOW - HOUR, json!({}))], NOW)), ..Done::default() };
         let open_again = task(json!({ "id": "b", "content": "task b", "project_id": "home" }));
         let open: HashMap<String, Task> = HashMap::from([("b".to_string(), open_again)]);
-        let (view, listed) = listing(&done, &[], &open, NOW);
+        let (view, listed) = listing(&done, &[], &open, &[], NOW);
         assert_eq!(ids(&view), ["a"]);
         assert!(matches!(&listed[0].restore, Some(Restore::Uncomplete(task)) if task.id == "a"));
     }
@@ -553,7 +586,7 @@ mod tests {
             task(json!({ "id": "phone", "content": "task phone", "due": { "date": "2026-11-12", "string": "every day", "is_recurring": true } })),
         ];
         let open: HashMap<String, Task> = open.iter().map(|each| (each.id.clone(), each.clone())).collect();
-        let (view, listed) = listing(&done, &closed, &open, NOW);
+        let (view, listed) = listing(&done, &closed, &open, &[], NOW);
         let by_id = |id: &str| listed.iter().find(|each| each.entry.id == id).unwrap();
         assert!(matches!(&by_id("here").restore, Some(Restore::BackTo(task)) if task.due.as_ref().unwrap().date == "2026-11-11"));
         assert!(by_id("here").entry.repeats);
@@ -567,7 +600,7 @@ mod tests {
         let hourly = |date: &str| json!({ "due": { "date": date, "string": "every hour", "is_recurring": true } });
         let closed = [here("h", NOW - 2 * HOUR, hourly("2026-11-11T08:00:00")), here("h", NOW - HOUR, hourly("2026-11-11T09:00:00"))];
         let done = Done { problem: Some(Problem::Refused(refusal(SourceKind::Todoist, 403, "Forbidden"))), ..Done::default() };
-        let (view, listed) = listing(&done, &closed, &HashMap::new(), NOW);
+        let (view, listed) = listing(&done, &closed, &HashMap::new(), &[], NOW);
         assert_eq!(view.items.len(), 2);
         assert!(matches!(&listed[0].restore, Some(Restore::BackTo(task)) if task.due.as_ref().unwrap().date == "2026-11-11T09:00:00"));
         assert_eq!(listed[1].restore, None);
@@ -585,19 +618,54 @@ mod tests {
 
     #[test]
     fn what_a_restore_showed_is_taken_back_only_while_it_is_still_on_show() {
-        let mut snapshot = Snapshot::default();
+        let mut inner = Inner::new(Some("token".into()), crate::store::Snapshot::default(), None);
         let back = task(json!({ "id": "a", "content": "task a" }));
-        snapshot.tasks.insert("a".into(), back.clone());
-        let shown = Some(Shown::Inserted(back.clone()));
+        inner.snapshot.tasks.insert("a".into(), back.clone());
+        inner.previewed(1, Vec::new(), Some(back.clone()));
         // The answer described the task: it holds the truth.
-        assert!(!unshow(&mut snapshot, &shown, &HashSet::from(["a".to_string()])));
-        assert!(unshow(&mut snapshot, &shown, &HashSet::new()));
-        assert!(snapshot.tasks.is_empty());
+        assert!(!inner.take_back(1, &HashSet::from(["a".to_string()])));
+        assert!(inner.snapshot.tasks.contains_key("a"));
+        inner.previewed(2, Vec::new(), Some(back.clone()));
+        assert!(inner.take_back(2, &HashSet::new()));
+        assert!(inner.snapshot.tasks.is_empty());
+        // Taken back once only.
+        assert!(!inner.take_back(2, &HashSet::new()));
 
         let (before, after) = (task(json!({ "id": "r", "content": "r", "due": { "date": "2026-11-12", "string": "every day", "is_recurring": true } })), task(json!({ "id": "r", "content": "r", "due": { "date": "2026-11-11", "string": "every day", "is_recurring": true } })));
-        snapshot.tasks.insert("r".into(), after.clone());
-        assert!(unshow(&mut snapshot, &Some(Shown::Changed(before.clone(), after)), &HashSet::new()));
-        assert_eq!(snapshot.tasks["r"], before);
+        inner.snapshot.tasks.insert("r".into(), after.clone());
+        inner.previewed(3, vec![(before.clone(), after)], None);
+        assert!(inner.take_back(3, &HashSet::new()));
+        assert_eq!(inner.snapshot.tasks["r"], before);
+
+        // A task put back that a later change on its way has edited goes too:
+        // that change was made on top of the restore, which the queue shows.
+        inner.snapshot.tasks.insert("a".into(), back.clone());
+        inner.previewed(4, Vec::new(), Some(back.clone()));
+        let mut renamed = back.clone();
+        renamed.content = "task a, renamed".into();
+        inner.snapshot.tasks.insert("a".into(), renamed.clone());
+        inner.previewed(5, vec![(back, renamed)], None);
+        assert!(inner.take_back(4, &HashSet::new()));
+        assert!(!inner.snapshot.tasks.contains_key("a"));
+        assert!(!inner.take_back(5, &HashSet::new()));
+    }
+
+    #[test]
+    fn a_completion_a_waiting_restore_takes_back_is_left_out_until_that_restore_is_gone() {
+        let done = Done { listed: Some((vec![completed("a", NOW - HOUR, json!({})), completed("b", NOW - 2 * HOUR, json!({}))], NOW)), ..Done::default() };
+        let open = HashMap::new();
+        let waiting = [("a".to_string(), Some(NOW - HOUR + 2_000))];
+        assert_eq!(ids(&listing(&done, &[], &open, &waiting, NOW).0), ["b"]);
+        // Another completion of the same task, long before, is not the one it takes back.
+        let other = [("a".to_string(), Some(NOW - 30 * HOUR))];
+        assert_eq!(ids(&listing(&done, &[], &open, &other, NOW).0), ["a", "b"]);
+        // One from a file that did not keep the time takes back the task's completion.
+        let untimed = [("b".to_string(), None)];
+        assert_eq!(ids(&listing(&done, &[], &open, &untimed, NOW).0), ["a"]);
+        // Discarded or dropped: listed again, and it can be restored.
+        let (view, listed) = listing(&done, &[], &open, &[], NOW);
+        assert_eq!(ids(&view), ["a", "b"]);
+        assert!(listed.iter().all(|each| each.restore.is_some()));
     }
 
     #[test]

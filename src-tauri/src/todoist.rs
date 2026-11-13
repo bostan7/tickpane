@@ -29,6 +29,8 @@ const FILTER_PAGE_SIZE: &str = "200";
 /// Stop paging a filter after this many pages (2,000 tasks).
 const MAX_FILTER_PAGES: usize = 10;
 const COMPLETED_PAGE_SIZE: &str = "200";
+/// The header that makes Todoist carry out a POST only once (`Client::quick_add`).
+const REQUEST_ID: &str = "X-Request-Id";
 /// Stop paging the completed tasks after this many pages (1,000 tasks).
 const MAX_COMPLETED_PAGES: usize = 5;
 
@@ -242,13 +244,30 @@ impl Client {
     /// Adds a task from one line of text, read the way Todoist's own Quick Add
     /// reads it ("Call dentist tomorrow 9am #Personal p1 @phone"). `None` means
     /// the task was added but Todoist's description of it could not be read.
-    pub async fn quick_add(&self, token: &str, text: &str) -> Result<Option<Task>, ApiError> {
-        let body = json!({ "text": text });
-        let response = self.http.post(self.url("tasks/quick")?).bearer_auth(token).json(&body).send().await.map_err(network)?;
+    ///
+    /// `key` goes out as the `X-Request-Id` header, the same on every attempt
+    /// to add this task: Todoist API v1 takes such a header on POST requests
+    /// "to ensure modifications apply only once", so an attempt whose answer
+    /// was lost is not carried out a second time. It is the one header this
+    /// request has that earlier versions did not send.
+    pub async fn quick_add(&self, token: &str, text: &str, key: &str) -> Result<Option<Task>, ApiError> {
+        let request = self.quick_add_request(token, text, key)?;
+        let response = self.http.execute(request).await.map_err(network)?;
         // A 403 here can be a plan limit rather than a bad token.
         let response = check(response, false).await?;
         let added = response.text().await.unwrap_or_default();
         Ok(serde_json::from_str(&added).ok())
+    }
+
+    fn quick_add_request(&self, token: &str, text: &str, key: &str) -> Result<reqwest::Request, ApiError> {
+        let body = json!({ "text": text });
+        self.http
+            .post(self.url("tasks/quick")?)
+            .bearer_auth(token)
+            .header(REQUEST_ID, key)
+            .json(&body)
+            .build()
+            .map_err(network)
     }
 
     /// Open tasks matching a Todoist filter query, in the order Todoist returns them.
@@ -613,6 +632,23 @@ mod tests {
         assert_eq!(moment_of(&apart), "2026-11-11T08:30:00Z");
         let empty: Due = serde_json::from_value(json!({ "date": "2026-11-11", "datetime": "", "string": "" })).unwrap();
         assert_eq!(moment_of(&empty), "2026-11-11");
+    }
+
+    #[test]
+    fn a_quick_add_carries_its_key_as_x_request_id_and_the_body_it_always_had() {
+        let client = Client::with_base(Ok("http://127.0.0.1:9".into())).unwrap();
+        let key = "1c2b4a6e-0000-4a5b-9c8d-123456789abc";
+        let request = client.quick_add_request("a-token", "Call dentist tomorrow 9am #Personal", key).unwrap();
+        assert_eq!(request.method(), reqwest::Method::POST);
+        assert_eq!(request.url().as_str(), "http://127.0.0.1:9/api/v1/tasks/quick");
+        assert_eq!(request.headers().get("x-request-id").and_then(|value| value.to_str().ok()), Some(key));
+        assert_eq!(request.headers().get("content-type").and_then(|value| value.to_str().ok()), Some("application/json"));
+        let body = request.body().and_then(|body| body.as_bytes()).unwrap();
+        assert_eq!(std::str::from_utf8(body).unwrap(), r#"{"text":"Call dentist tomorrow 9am #Personal"}"#);
+        // Every other header is the one it always was.
+        let mut names: Vec<&str> = request.headers().keys().map(|name| name.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["authorization", "content-type", "x-request-id"]);
     }
 
     #[test]

@@ -20,6 +20,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::Notify;
 use uuid::Uuid;
 
+use crate::diagnostics;
+
 use super::http::{self, Body, GoogleFailure, Method, Request, Transport, CLIENT_REFUSED};
 use super::{sentence, GoogleAuth, GrantedScopes, OAuthClient, SignInEntry, CALENDAR_EVENTS_SCOPE, CALENDAR_LIST_SCOPE, TASKS_SCOPE};
 
@@ -220,6 +222,7 @@ impl SignIn {
         }
         let url = consent_url(&auth_url, &client.id, &redirect_uri, &scopes, &challenge(&verifier), &state);
         let (id, cancel) = auth.begin_sign_in();
+        diagnostics::info("google", &format!("sign-in started (tasks {}, calendar {})", yes_no(tasks), yes_no(calendar)));
         Ok(SignIn { auth, id, cancel, listener, url, state, verifier, redirect_uri, client, asked: GrantedScopes { tasks, calendar }, limit })
     }
 
@@ -237,9 +240,18 @@ impl SignIn {
     pub async fn finish(self) -> Outcome {
         let answer = tokio::select! {
             answer = receive(&self.listener, &self.state) => answer,
-            _ = tokio::time::sleep(self.limit) => return Outcome::Failed(TOO_SLOW.to_string()),
+            _ = tokio::time::sleep(self.limit) => {
+                diagnostics::warn("google", "sign-in failed (too slow)");
+                return Outcome::Failed(TOO_SLOW.to_string());
+            }
             _ = self.cancel.notified() => {
-                return if self.auth.is_waiting(self.id) { Outcome::Cancelled } else { Outcome::Superseded };
+                return if self.auth.is_waiting(self.id) {
+                    diagnostics::info("google", "sign-in cancelled");
+                    Outcome::Cancelled
+                } else {
+                    diagnostics::info("google", "sign-in superseded by another");
+                    Outcome::Superseded
+                };
             }
         };
         let (callback, mut stream) = answer;
@@ -249,6 +261,11 @@ impl SignIn {
             // `receive` turns these away and waits on; never here.
             Callback::Stray => Outcome::Failed(NOT_THIS_SIGN_IN.to_string()),
         };
+        match &outcome {
+            Outcome::Done(signed) => diagnostics::info("google", &format!("sign-in done (tasks {}, calendar {} granted)", yes_no(signed.granted.tasks), yes_no(signed.granted.calendar))),
+            Outcome::Failed(message) => diagnostics::warn("google", &format!("sign-in failed ({})", failure_kind(message))),
+            Outcome::Cancelled | Outcome::Superseded => {}
+        }
         match &outcome {
             Outcome::Done(_) => respond(&mut stream, 200, "OK", &page(&[SIGNED_IN_PAGE])).await,
             Outcome::Failed(message) => respond(&mut stream, 400, "Bad Request", &page(&[message, TRY_AGAIN_PAGE])).await,
@@ -319,6 +336,36 @@ impl SignIn {
             }
         }
         Outcome::Done(SignedIn { secret, granted })
+    }
+}
+
+fn yes_no(value: bool) -> &'static str {
+    if value {
+        "yes"
+    } else {
+        "no"
+    }
+}
+
+/// Which way a sign-in failed, in a word for the log: never the sentence,
+/// which may carry Google's own error text.
+fn failure_kind(message: &str) -> &'static str {
+    if message == TOO_SLOW {
+        "too slow"
+    } else if message == UNREACHABLE {
+        "unreachable"
+    } else if message == CLIENT_REFUSED {
+        "client refused"
+    } else if message == CODE_REFUSED {
+        "code refused"
+    } else if message == NO_REFRESH {
+        "no lasting sign-in"
+    } else if message == NOTHING_ALLOWED {
+        "nothing allowed"
+    } else if message == NOT_THIS_SIGN_IN {
+        "not this sign-in"
+    } else {
+        "other"
     }
 }
 

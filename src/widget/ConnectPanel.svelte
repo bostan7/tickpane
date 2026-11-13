@@ -15,11 +15,13 @@
     type SourceKind,
   } from "../lib/backend";
   import { signInOutcome } from "../lib/google";
+  import { waitingForAccount } from "../lib/pending";
 
   let {
     invalid,
     kind = "todoist",
     others = [],
+    pending = 0,
   }: {
     /** The service rejected a token that used to work, as opposed to none being saved yet. */
     invalid: boolean;
@@ -27,6 +29,8 @@
     kind?: SourceKind;
     /** The other sources that can be switched to, for a quiet "Use … instead" each; empty where there is nothing to switch to. */
     others?: SourceInfo[];
+    /** Changes made earlier that wait to be sent: they go to the account connected here. */
+    pending?: number;
   } = $props();
 
   const notion = $derived(kind === "notion");
@@ -186,6 +190,9 @@
   {#if notion && connectedNow}
     <p class="help">Now choose the database in Settings.</p>
     <button class="plain" type="button" onclick={() => void openSettings()}>Open settings</button>
+  {/if}
+  {#if pending > 0}
+    <p class="help">{waitingForAccount(pending)}</p>
   {/if}
   <p class="note">{google ? "The sign-in is stored in Windows Credential Manager on this PC." : "The token is stored in Windows Credential Manager on this PC."}</p>
   {#each others as other (other.kind)}

@@ -1,6 +1,9 @@
 //! The Google Tasks API's objects mapped onto the task model, and the bodies
 //! of the changes. Task lists are projects, notes are the description, the
-//! due date is a date only, subtasks come through `parent`.
+//! due date is a date only, subtasks come through `parent`. Also the search
+//! for a task an add made when its answer was lost.
+
+use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
@@ -15,6 +18,9 @@ pub const MAX_NOTES: usize = 8192;
 pub const TASKS_HOME: &str = "https://tasks.google.com/";
 const TASKS_HOST: &str = "tasks.google.com";
 const CURSOR_PREFIX: &str = "gtasks1";
+/// A task a lost add made is looked for from this long before the time
+/// asked: that time is the PC's, and `updated` is by Google's clock.
+pub const ADDED_CLOCK_MARGIN_MS: u64 = 30_000;
 
 /// A task list.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -188,6 +194,40 @@ pub fn check_title(title: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The query of the search for the task an add first tried at `since_ms`
+/// or later may have made, in the list it was added to: every task updated
+/// from half a minute before then (Google Tasks keeps no time of creation,
+/// and a task is updated when it is made), completed and hidden ones too,
+/// deleted ones not, a page of 100 at a time.
+pub fn added_query(since_ms: u64) -> String {
+    let from = since_ms.saturating_sub(ADDED_CLOCK_MARGIN_MS);
+    format!("maxResults=100&showCompleted=true&showHidden=true&showDeleted=false&updatedMin={}", crate::google::http::query_value(&format_instant(from)))
+}
+
+/// Of the tasks that search listed, the one the add made: named `title`
+/// exactly (as the add sends it), due on the add's date when it gave one, not
+/// deleted, none of the `known` tasks; the one updated last, and of those
+/// updated at the same moment the first listed (an added task goes to the
+/// top). One completed by now counts: it was made, and must not be made again.
+pub fn added_item<'a>(items: &'a [Value], title: &str, due: Option<&DueInput>, known: &HashSet<String>) -> Option<&'a Value> {
+    // The date as the add sends it; one it cannot send means it made nothing.
+    let date = match due {
+        Some(due) => Some(due_value(due).ok()?),
+        None => None,
+    };
+    fn text<'v>(value: &'v Value, name: &str) -> Option<&'v str> {
+        value.get(name).and_then(Value::as_str)
+    }
+    items
+        .iter()
+        .filter(|item| text(item, "title") == Some(title))
+        .filter(|item| date.as_deref().is_none_or(|date| text(item, "due").and_then(|due| due.get(..10)) == date.get(..10)))
+        .filter(|item| !item.get("deleted").and_then(Value::as_bool).unwrap_or(false))
+        .filter(|item| text(item, "id").is_some_and(|id| !id.is_empty() && !known.contains(id)))
+        .rev()
+        .max_by_key(|item| text(item, "updated").and_then(parse_instant).unwrap_or(0))
+}
+
 /// Where the reads of Google Tasks have got to; opaque to the core:
 /// `gtasks1|full=<ms>|since=<RFC3339>`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -336,6 +376,54 @@ mod tests {
         assert_eq!(list_from_self_link(&json!({ "selfLink": "http://127.0.0.1:8789/tasks/v1/lists/a%40b/tasks/t" })).as_deref(), Some("a@b"));
         assert!(list_from_self_link(&json!({ "selfLink": "https://example.com/lists/" })).is_none());
         assert!(list_from_self_link(&json!({})).is_none());
+    }
+
+    #[test]
+    fn a_lost_add_is_looked_for_among_the_tasks_updated_from_half_a_minute_before() {
+        let since = parse_instant("2026-11-12T09:41:30Z").unwrap() + 500;
+        assert_eq!(added_query(since), "maxResults=100&showCompleted=true&showHidden=true&showDeleted=false&updatedMin=2026-11-12T09%3A41%3A00Z");
+        assert_eq!(added_query(10_000), "maxResults=100&showCompleted=true&showHidden=true&showDeleted=false&updatedMin=1970-01-01T00%3A00%3A00Z");
+    }
+
+    fn listed(id: &str, title: &str, due: Option<&str>, updated: &str) -> Value {
+        let mut value = json!({ "id": id, "title": title, "status": "needsAction", "updated": updated });
+        if let Some(due) = due {
+            value["due"] = json!(due);
+        }
+        value
+    }
+
+    #[test]
+    fn the_task_a_lost_add_made_is_the_last_updated_with_its_name_and_date_that_is_not_known() {
+        let day = DueInput { date: "2026-12-05".into(), timezone: None, string: None, lang: None, is_recurring: false };
+        let mut completed = listed("t-done", "Pick up the parcel", Some("2026-12-05T00:00:00.000Z"), "2026-11-12T09:42:10.250Z");
+        completed["status"] = json!("completed");
+        let mut deleted = listed("t-deleted", "Pick up the parcel", Some("2026-12-05T00:00:00.000Z"), "2026-11-12T09:50:00.000Z");
+        deleted["deleted"] = json!(true);
+        let items = vec![
+            listed("t-known", "Pick up the parcel", Some("2026-12-05T00:00:00.000Z"), "2026-11-12T09:59:00.000Z"),
+            listed("t-other-day", "Pick up the parcel", Some("2026-12-06T00:00:00.000Z"), "2026-11-12T09:58:00.000Z"),
+            listed("t-other-name", "Pick up the parcel!", Some("2026-12-05T00:00:00.000Z"), "2026-11-12T09:57:00.000Z"),
+            deleted,
+            listed("t-older", "Pick up the parcel", Some("2026-12-05T00:00:00.000Z"), "2026-11-12T09:42:10.000Z"),
+            completed,
+            listed("t-undated", "Pick up the parcel", None, "2026-11-12T09:41:00.000Z"),
+        ];
+        let known: HashSet<String> = ["t-known".to_string()].into();
+        // The newest by `updated`, to the millisecond; completed by now still counts.
+        let found = added_item(&items, "Pick up the parcel", Some(&day), &known).unwrap();
+        assert_eq!(found["id"], "t-done");
+        // An add without a date takes a task whatever its date: one may have been given elsewhere.
+        assert_eq!(added_item(&items, "Pick up the parcel", None, &known).unwrap()["id"], "t-other-day");
+        assert_eq!(added_item(&items, "Pick up the parcel!", None, &known).unwrap()["id"], "t-other-name");
+        assert!(added_item(&items, "Pick up the parcel", Some(&DueInput { date: "2026-12-07".into(), ..day.clone() }), &known).is_none());
+        // A date the add cannot send: it made nothing.
+        assert!(added_item(&items, "Pick up the parcel", Some(&DueInput { date: "soon".into(), ..day.clone() }), &known).is_none());
+        // Updated at the same moment: the first listed, where an added task goes.
+        let twins = [listed("t-top", "Same", None, "2026-11-12T09:42:00.000Z"), listed("t-below", "Same", None, "2026-11-12T09:42:00.000Z")];
+        assert_eq!(added_item(&twins, "Same", None, &HashSet::new()).unwrap()["id"], "t-top");
+        assert!(added_item(&[json!({ "title": "Same" })], "Same", None, &HashSet::new()).is_none());
+        assert!(added_item(&[], "Same", None, &HashSet::new()).is_none());
     }
 
     #[test]

@@ -10,8 +10,16 @@
 //! Notion asks when it limits them (`notion::client`); only the ticked tasks
 //! sent in a hurry (`send`: the app closing, a switch, a disconnect) go as a
 //! burst, until Notion first asks to slow down.
+//!
+//! How nothing is done twice when an answer is lost (the queue sends again):
+//! Notion takes no idempotency key. Every change is a PATCH that sets values
+//! (done, a name, a date, an option), so making one again is harmless. An add
+//! whose answer was lost may have made its page: before it is sent again,
+//! `find_added` looks for that page (named the same, created since a little
+//! before the first attempt, by this integration, not known yet, the newest)
+//! and it is taken instead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -47,6 +55,8 @@ const MAX_PAGES_COMPLETED: usize = 5;
 const MAX_PAGES_SEARCH: usize = 5;
 /// A description read is kept this long before it is read again.
 const DESCRIPTION_KEPT: Duration = Duration::from_secs(2 * 60);
+/// The search for a page a lost add made: at most this many pages of `pages::ADDED_PAGE_SIZE`.
+const MAX_PAGES_ADDED: usize = 3;
 
 /// A property of the database, by Notion's id for it, which stays the same
 /// when the property is renamed, and by its name when the mapping was made.
@@ -183,6 +193,18 @@ pub struct NotionSource {
     mapping: Mutex<Option<NotionMapping>>,
     client: Client,
     memo: Mutex<Memo>,
+    /// The integration's own user id (`GET /v1/users/me`), which the pages it
+    /// makes carry as `created_by`: asked for once, and again with each token
+    /// checked, since another token can be another integration.
+    bot: Mutex<Option<Bot>>,
+}
+
+/// What `GET /v1/users/me` said of the integration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum Bot {
+    Id(String),
+    /// Its answer held no id: the pages' makers are not looked at.
+    Unknown,
 }
 
 /// What the source remembers between requests, for the mapped database.
@@ -235,7 +257,62 @@ impl NotionSource {
     }
 
     pub fn with_transport(mapping: Option<NotionMapping>, transport: Arc<dyn Transport>, pace: Pace) -> NotionSource {
-        NotionSource { mapping: Mutex::new(mapping), client: Client::new(transport, pace), memo: Mutex::new(Memo::default()) }
+        NotionSource { mapping: Mutex::new(mapping), client: Client::new(transport, pace), memo: Mutex::new(Memo::default()), bot: Mutex::new(None) }
+    }
+
+    fn bot(&self) -> MutexGuard<'_, Option<Bot>> {
+        self.bot.lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// The integration's user id, as kept or asked for now; `None` when Notion's answer holds none.
+    async fn bot_id(&self, secret: &str, retries: &Retries) -> Result<Option<String>, ApiError> {
+        let kept = self.bot().clone();
+        let bot = match kept {
+            Some(bot) => bot,
+            None => {
+                let answer = self.client.call(secret, Method::Get, "users/me", None, Purpose::Other, retries).await?;
+                let bot = bot_of(&answer.body);
+                *self.bot() = Some(bot.clone());
+                bot
+            }
+        };
+        Ok(match bot {
+            Bot::Id(id) => Some(id),
+            Bot::Unknown => None,
+        })
+    }
+
+    /// Looks for the page an add of `task` made, created from `since_ms` on and not `known`.
+    async fn added(&self, secret: &str, task: &NewTask, since_ms: u64, known: &HashSet<String>) -> Result<Option<Task>, ApiError> {
+        let mapping = self.mapped()?;
+        // The name as the add sends it; the add refuses an empty one.
+        let text = task.text.trim();
+        if text.is_empty() {
+            return Ok(None);
+        }
+        if !is_id(&mapping.data_source_id) {
+            return Err(ApiError::Setup("That is not a Notion database.".to_string()));
+        }
+        let retries = Retries::default();
+        let bot = self.bot_id(secret, &retries).await?;
+        let path = format!("data_sources/{}/query", mapping.data_source_id);
+        let mapped = mapping::mapped_words(&mapping);
+        let purpose = Purpose::Pages { database: Some(mapping.database_name.as_str()), mapped: &mapped };
+        let mut cursor: Option<String> = None;
+        for _ in 0..MAX_PAGES_ADDED {
+            let body = pages::added_query_body(&mapping, text, since_ms, cursor.as_deref());
+            let answer = self.client.call(secret, Method::Post, &path, Some(&body), purpose, &retries).await?;
+            let list = pages::list_of(&answer.body).map_err(ApiError::Server)?;
+            if let Some((task, date)) = pages::added_page(&list.results, &mapping, text, bot.as_deref(), known) {
+                self.memo().dates.insert(task.id.clone(), date);
+                return Ok(Some(task));
+            }
+            match list.next {
+                Some(next) => cursor = Some(next),
+                None => break,
+            }
+        }
+        Ok(None)
     }
 
     fn held(&self) -> MutexGuard<'_, Option<NotionMapping>> {
@@ -535,7 +612,13 @@ impl NotionSource {
 }
 
 fn same_source(a: &str, b: &str) -> bool {
-    a.replace('-', "").eq_ignore_ascii_case(&b.replace('-', ""))
+    pages::same_notion_id(a, b)
+}
+
+/// The integration's user id in the answer of `GET /v1/users/me`.
+fn bot_of(body: &str) -> Bot {
+    let id = serde_json::from_str::<Value>(body).ok().and_then(|user| user.get("id").and_then(Value::as_str).map(str::trim).filter(|id| !id.is_empty()).map(str::to_string));
+    id.map_or(Bot::Unknown, Bot::Id)
 }
 
 /// A mapping that no longer fits the database: what to change, and where.
@@ -603,9 +686,14 @@ impl Source for NotionSource {
         self.held().is_none().then(|| CHOOSE_DATABASE.to_string())
     }
 
-    /// Asks who the token belongs to: accepted means it works.
+    /// Asks who the token belongs to: accepted means it works. The answer
+    /// names the integration, whose pages `find_added` looks for.
     fn check<'a>(&'a self, secret: &'a str) -> Fut<'a, Result<Option<SyncDelta>, ApiError>> {
-        Box::pin(async move { self.client.call(secret, Method::Get, "users/me", None, Purpose::Other, &Retries::default()).await.map(|_| None) })
+        Box::pin(async move {
+            let answer = self.client.call(secret, Method::Get, "users/me", None, Purpose::Other, &Retries::default()).await?;
+            *self.bot() = Some(bot_of(&answer.body));
+            Ok(None)
+        })
     }
 
     fn sync<'a>(&'a self, secret: &'a str, cursor: &'a str) -> Fut<'a, Result<SyncDelta, ApiError>> {
@@ -640,13 +728,25 @@ impl Source for NotionSource {
 
     /// A page with the name, the date when there is one, open, and in the
     /// project when there is one and projects are mapped.
-    fn add<'a>(&'a self, secret: &'a str, task: NewTask) -> Fut<'a, Result<Option<Task>, ApiError>> {
+    /// Notion takes no key that would keep a page from being made twice; the
+    /// key is not sent. `find_added` looks for a page an attempt made.
+    fn add<'a>(&'a self, secret: &'a str, task: NewTask, _key: &'a str) -> Fut<'a, Result<Option<Task>, ApiError>> {
         Box::pin(async move {
             let mapping = self.mapped()?;
             let body = pages::create_body(&task, &mapping, &dates::local_offset_at).map_err(|message| ApiError::Rejected { status: 400, message })?;
             let answer = self.client.call(secret, Method::Post, "pages", Some(&body), Purpose::Create(&mapping.database_name), &Retries::default()).await?;
             Ok(self.remember(&answer.body, &mapping))
         })
+    }
+
+    /// The page an add whose answer was lost made, if it did: the newest page
+    /// of the mapped database named exactly as the add names it, created from
+    /// the minute of `since_ms` on, by this integration, and not `known`.
+    /// One `GET /v1/users/me` the first time (the integration's id is kept),
+    /// then a query of a few pages at a time, the newest first, spaced as
+    /// every request. A page that is done by now counts: it was made.
+    fn find_added<'a>(&'a self, secret: &'a str, task: &'a NewTask, since_ms: u64, known: &'a HashSet<String>) -> Fut<'a, Result<Option<Task>, ApiError>> {
+        Box::pin(self.added(secret, task, since_ms, known))
     }
 
     /// Notion has no filter queries; the pages offer none for it.
@@ -796,7 +896,7 @@ mod tests {
         assert!(setup(run(source.sync("secret", FULL_SYNC_TOKEN)).map(|_| ())));
         assert!(setup(run(source.apply("secret", "*", &[Change::close("p1")])).map(|_| ())));
         assert!(setup(run(source.send("secret", &[Change::close("p1")])).map(|_| ())));
-        assert!(setup(run(source.add("secret", NewTask { text: "x".into(), due: None, project_id: None })).map(|_| ())));
+        assert!(setup(run(source.add("secret", NewTask { text: "x".into(), due: None, project_id: None }, "key")).map(|_| ())));
         assert!(setup(run(source.completed_between("secret", 0, 1)).map(|_| ())));
         assert!(matches!(run(source.filter("secret", "today")), Err(ApiError::Rejected { .. })));
         // A source made the ordinary way in a unit test sends nothing anywhere.
@@ -1179,7 +1279,7 @@ mod tests {
                 .on(Method::Post, "pages", vec![script::ok(page("p-new", "Buy milk", json!({ "start": "2026-11-12" }), false)), script::error(404, "object_not_found", "Could not find data_source.")]),
         );
         let source = scripted(Some(tasks_mapping()), &script);
-        let task = run(source.add("secret", NewTask { text: "Buy milk".into(), due: Some(due.clone()), project_id: Some("o-err".into()) })).unwrap().unwrap();
+        let task = run(source.add("secret", NewTask { text: "Buy milk".into(), due: Some(due.clone()), project_id: Some("o-err".into()) }, "key")).unwrap().unwrap();
         assert_eq!((task.id.as_str(), task.content.as_str()), ("p-new", "Buy milk"));
         assert_eq!(task.due.unwrap().date, "2026-11-12");
         let body = script.sent()[0].body.clone().unwrap();
@@ -1187,10 +1287,10 @@ mod tests {
         assert_eq!(body["properties"]["h%5DwZ"], json!({ "select": { "id": "o-err" } }));
         assert_eq!(body["properties"]["Kq%7BN"], json!({ "checkbox": false }));
         // Not shared any more: something to change in Settings.
-        assert!(matches!(run(source.add("secret", NewTask { text: "Again".into(), due: None, project_id: None })), Err(ApiError::Setup(message)) if message.contains("“Tasks” is not shared")));
+        assert!(matches!(run(source.add("secret", NewTask { text: "Again".into(), due: None, project_id: None }, "key")), Err(ApiError::Setup(message)) if message.contains("“Tasks” is not shared")));
         // Refused before anything is sent.
         let long = NewTask { text: "x".repeat(2_001), due: None, project_id: None };
-        assert!(matches!(run(source.add("secret", long)), Err(ApiError::Rejected { message, .. }) if message.starts_with("Notion takes names")));
+        assert!(matches!(run(source.add("secret", long, "key")), Err(ApiError::Rejected { message, .. }) if message.starts_with("Notion takes names")));
         assert_eq!(script.sent().len(), 2);
     }
 
@@ -1286,6 +1386,96 @@ mod tests {
             other => panic!("{other:?}"),
         }
         assert_eq!(script.sent().len(), 2);
+    }
+
+    /// A page of "Tasks" made by the user `maker`.
+    fn made(id: &str, title: &str, maker: &str) -> Value {
+        let mut made = page(id, title, json!({ "start": "2026-11-12", "end": null, "time_zone": null }), false);
+        made["created_by"] = json!({ "object": "user", "id": maker });
+        made
+    }
+
+    fn me(id: &str) -> Reply {
+        script::ok(json!({ "object": "user", "id": id, "type": "bot", "bot": {} }))
+    }
+
+    #[test]
+    fn a_lost_add_is_looked_for_among_the_pages_this_integration_made_lately() {
+        let script = Arc::new(Script::new().on(Method::Get, "users/me", vec![me("bot-1"), me("bot-2")]).on(
+            Method::Post,
+            "data_sources/ds-tasks/query",
+            vec![
+                script::ok(list(vec![made("p-user", "Buy milk", "user-1"), made("p-known", "Buy milk", "bot-1")], Some("c2"))),
+                script::ok(list(vec![made("p-lost", "Buy milk", "bot-1"), made("p-old", "Buy milk", "bot-1")], None)),
+                script::ok(list(vec![made("p-lost", "Buy milk", "bot-1")], None)),
+                script::ok(list(vec![made("p-lost", "Buy milk", "bot-1"), made("p-two", "Buy milk", "bot-2")], None)),
+                script::ok(list(vec![], None)),
+            ],
+        ));
+        let source = scripted(Some(tasks_mapping()), &script);
+        let since = parse_instant("2026-11-12T09:41:30Z").unwrap();
+        let task = NewTask { text: "  Buy milk ".into(), due: None, project_id: None };
+        let known: HashSet<String> = ["p-known".to_string()].into();
+
+        // Not the user's page, not the known one: the newest this integration made, from the second page of results.
+        let found = run(source.find_added("secret", &task, since, &known)).unwrap().unwrap();
+        assert_eq!((found.id.as_str(), found.content.as_str()), ("p-lost", "Buy milk"));
+        assert_eq!(found.due.unwrap().date, "2026-11-12");
+        assert!(source.memo().dates.contains_key("p-lost"));
+        let sent = script.sent();
+        let paths: Vec<String> = sent.iter().map(|each| format!("{:?} {}", each.method, each.path)).collect();
+        assert_eq!(paths, ["Get users/me", "Post data_sources/ds-tasks/query", "Post data_sources/ds-tasks/query"]);
+        // The name as the add sends it, from the start of the minute, newest first.
+        assert_eq!(sent[1].body.as_ref().unwrap(), &pages::added_query_body(&tasks_mapping(), "Buy milk", since, None));
+        assert_eq!(sent[1].body.as_ref().unwrap()["filter"]["and"][1]["created_time"]["on_or_after"], "2026-11-12T09:41:00Z");
+        assert_eq!(sent[2].body.as_ref().unwrap()["start_cursor"], "c2");
+
+        // The integration is asked for once.
+        assert_eq!(run(source.find_added("secret", &task, since, &known)).unwrap().unwrap().id, "p-lost");
+        assert_eq!(script.sent().len(), 4);
+        // Another token checked can be another integration: its pages from then on.
+        assert!(run(source.check("other")).unwrap().is_none());
+        assert_eq!(run(source.find_added("other", &task, since, &known)).unwrap().unwrap().id, "p-two");
+        // None made: nothing found.
+        assert_eq!(run(source.find_added("other", &task, since, &known)).unwrap(), None);
+        let me_asked = script.sent().iter().filter(|each| each.path == "users/me").count();
+        assert_eq!(me_asked, 2);
+    }
+
+    #[test]
+    fn looking_for_a_lost_add_fails_as_every_read_does() {
+        // No database chosen: nothing is asked.
+        let script = Arc::new(Script::new());
+        let task = NewTask { text: "Buy milk".into(), due: None, project_id: None };
+        let none = HashSet::new();
+        let unmapped = scripted(None, &script);
+        assert!(matches!(run(unmapped.find_added("secret", &task, 0, &none)), Err(ApiError::Setup(message)) if message == CHOOSE_DATABASE));
+        assert!(script.sent().is_empty());
+        // Notion cannot be reached: the unit tests' source reaches nothing.
+        let away = NotionSource::new(Some(tasks_mapping())).unwrap();
+        assert!(matches!(run(away.find_added("secret", &task, 0, &none)), Err(ApiError::Network(_))));
+
+        let script = Arc::new(
+            Script::new()
+                .on(Method::Get, "users/me", vec![script::error(401, "unauthorized", "API token is invalid."), script::ok(json!({ "object": "user" }))])
+                .on(
+                    Method::Post,
+                    "data_sources/ds-tasks/query",
+                    vec![
+                        script::error(404, "object_not_found", "Could not find data_source with ID: ds-tasks."),
+                        script::error(503, "service_unavailable", "Unavailable."),
+                        script::ok(list(vec![made("p-user", "Buy milk", "user-1")], None)),
+                    ],
+                ),
+        );
+        let source = scripted(Some(tasks_mapping()), &script);
+        assert!(matches!(run(source.find_added("bad", &task, 0, &none)), Err(ApiError::Unauthorized)));
+        // The database not shared any more is for Settings; Notion unavailable is tried again later.
+        assert!(matches!(run(source.find_added("secret", &task, 0, &none)), Err(ApiError::Setup(message)) if message.contains("“Tasks” is not shared")));
+        assert!(matches!(run(source.find_added("secret", &task, 0, &none)), Err(ApiError::Server(_))));
+        // users/me answered without the integration's id: the makers are not looked at.
+        assert_eq!(run(source.find_added("secret", &task, 0, &none)).unwrap().unwrap().id, "p-user");
+        assert_eq!(script.sent().iter().filter(|each| each.path == "users/me").count(), 2);
     }
 
     #[test]

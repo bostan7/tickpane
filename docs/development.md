@@ -20,7 +20,7 @@ To build the installer:
 npm run tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.11.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.12.0_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
@@ -98,9 +98,22 @@ the top.
   permission and events that are declined or cancelled. Its own credential entries and
   settings folder are separate from the real ones, as the other stand-ins' are.
 - `mock-google-check.mjs` tests the Google stand-in itself.
+- All three stand-ins have two controls for the offline queue:
+  `/control/offline?on=1` makes every request fail as if the network were down
+  (`on=0` ends it), and `/control/fail?mode=lost` (Google: `api=tasks&mode=lost`)
+  makes the next adds be applied but their answer be lost, so the
+  "may have arrived" path can be tried. The Todoist stand-in also records the
+  `X-Request-Id` header that a quick add now carries.
 - A debug build that talks to a stand-in needs all three addresses, `TICKPANE_API_BASE`,
   `TICKPANE_NOTION_API_BASE` and `TICKPANE_GOOGLE_API_BASE`. With only some of
   them, the sources without a stand-in refuse every request.
+- `rig.ps1` starts and stops a whole test setup for this checkout: `start`
+  (with `-Build` to build first, `-Demo` for the demo tasks, `-NoCopy` for the
+  stand-ins only) picks free ports, starts the three stand-ins and this
+  checkout's debug build wired to them, and writes `.tickpane-test\rig.json`;
+  `status`, `env` (the port and address lines for your own shell), `identity`
+  (the test identity, below), `build`, and `stop` (`-Clean` also removes the
+  identity's mock entries and folders).
 - `screenshots.ps1` takes the pictures in the README and these docs, from a debug build
   talking to the stand-in's demo tasks. Since the glass is Windows' blur of
   what lies behind it, the windows are photographed on screen, in front of a
@@ -128,13 +141,36 @@ the top.
   stand-ins' addresses built into its program (`TICKPANE_BUILT_IN_API_BASE`,
   `TICKPANE_BUILT_IN_NOTION_API_BASE` and `TICKPANE_BUILT_IN_GOOGLE_API_BASE`,
   which only debug builds read), so a copy it installs uses the stand-ins
-  however it is started. `-Build` makes two versions (0.11.0 and 0.11.1); without
+  however it is started. `-Build` makes two versions (0.12.0 and 0.12.1); without
   switches it installs into a folder of its own over a copy run from another
   folder, starts the installed copy as Windows would at sign-in, updates it
   without being told the folder, tries the startup entry in each state and
   uninstalls; `-Gui` also clicks through the pages, found with UI Automation. It checks first that it cannot reach the real Tickpane, and
   afterwards that the real entries are as they were, and removes what it made
   (`-Cleanup` does only that).
+
+### The test identity
+
+Every debug build has a test identity: a name baked in at build time, `main`
+for the main checkout and the folder's name for a git worktree, or whatever
+`TICKPANE_TEST_IDENTITY` is set to when you build (`off` means none). With one,
+the build has its own data folders, web view folder, single-instance key (so
+`--quit` reaches only that copy), credential entries ("Tickpane test main (mock
+API): Todoist API token" and so on), startup entry and notifications, and its
+tray tooltip starts with "Tickpane test main". Test copies of different
+checkouts, and the installed Tickpane, can therefore run side by side.
+`tickpane.exe --test-identity` prints it as one line of JSON and exits. Release
+builds and the installer test build have none. The README pictures and GIFs
+need a build with `TICKPANE_TEST_IDENTITY=off`; the scripts refuse otherwise.
+
+### Working in parallel
+
+When several milestones are built at once, each one has its own git worktree and
+branch. A branch is merged into `main` only after it has been tested and the
+owner asks. The first to finish merges first; the other merges `main` into its
+branch, runs its tests again and rebuilds its setup file before it is tested. A
+single piece of work goes straight onto `main`. Never run two copies with the
+same identity at once.
 
 ## How the desktop pinning works
 

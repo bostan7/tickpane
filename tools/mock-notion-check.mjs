@@ -389,6 +389,80 @@ try {
   const st2 = await ctl("state");
   check("reset restores the starting data", st2.dbs[0].properties.some((p) => p.name === "Priority") && st2.dbs[0].pages.length === 150);
   check("reset clears the log and the clock", (await ctl("log")).length === 0 && st2.clock_offset_ms === 0);
+
+  // --- offline, lost answers, created_by and the queries find_added uses (milestone 12)
+  {
+  await ctl("reset");
+  await ctl("ratelimit?on=0");
+  const botId = (await api("GET", "/v1/users/me")).json.id;
+  const mk = (title, extra = {}) => ({ parent: { type: "data_source_id", data_source_id: tasks.id }, properties: { Name: { title: [{ text: { content: title } }] }, ...extra } });
+  const found = async (title, sinceIso) =>
+    (await api("POST", `/v1/data_sources/${tasks.id}/query`, {
+      filter: { and: [{ property: "Name", title: { equals: title } }, { timestamp: "created_time", created_time: { on_or_after: sinceIso } }] },
+      sorts: [{ timestamp: "created_time", direction: "descending" }],
+    }));
+
+  check("state shows offline false", (await ctl("state")).offline === false);
+  await ctl("offline?on=1");
+  check("state shows offline true", (await ctl("state")).offline === true);
+  let offDropped = false;
+  try { await api("GET", "/v1/users/me"); } catch { offDropped = true; }
+  check("offline: an API request gets no answer", offDropped);
+  let droppedAdd = false;
+  try { await api("POST", "/v1/pages", mk("Offline add")); } catch { droppedAdd = true; }
+  check("offline: a write gets no answer", droppedAdd);
+  check("offline: controls keep working", (await ctl("state")).dbs.length === 4);
+  await ctl("offline?on=0");
+  check("offline off: requests answer again", (await api("GET", "/v1/users/me")).status === 200);
+  check("offline: the offDropped add made no page", (await found("Offline add", "2000-01-01T00:00:00.000Z")).json.results.length === 0);
+  check("offline: requests are logged as offline", (await ctl("log")).some((e) => e.status === "offline" && e.method === "POST" && e.path === "/v1/pages"));
+  await ctl("offline?on=1");
+  await ctl("reset");
+  check("reset ends offline", (await ctl("state")).offline === false);
+  await ctl("ratelimit?on=0");
+
+  const since = new Date(Date.now() - 120000).toISOString();
+  const apiPage = await api("POST", "/v1/pages", mk("Made by the API"));
+  check("API page: created_by is the bot of users/me", apiPage.status === 200 && apiPage.json.created_by.object === "user" && apiPage.json.created_by.id === botId, JSON.stringify(apiPage.json.created_by));
+  check("API page: created_time rounded down to the minute", apiPage.json.created_time.endsWith(":00.000Z") && Date.parse(apiPage.json.created_time) <= Date.now());
+  const seedPage = (await queryAll(tasks.id)).results[0];
+  check("seed pages keep their creator, not the bot", seedPage.created_by.id !== botId);
+  const viaControl = await (await fetch(BASE + "/control/add?db=Tasks&title=" + encodeURIComponent("Made elsewhere"))).json();
+  check("control/add pages are not by the bot", viaControl.created_by.id !== botId);
+
+  const f1 = await found("Made by the API", since);
+  check("find_added query: title equals + created_time on_or_after finds the page", f1.status === 200 && f1.json.results.length === 1 && f1.json.results[0].id === apiPage.json.id, JSON.stringify(f1.json).slice(0, 200));
+  check("find_added query: created_by is checkable on the result", f1.json.results[0].created_by.id === botId);
+  check("find_added query: a later 'since' leaves it out", (await found("Made by the API", new Date(Date.now() + 3600000).toISOString())).json.results.length === 0);
+  check("find_added query: another title finds nothing", (await found("Not there", since)).json.results.length === 0);
+  await api("POST", "/v1/pages", mk("Made by the API"));
+  const f2 = await found("Made by the API", since);
+  const ts = f2.json.results.map((r) => Date.parse(r.created_time));
+  check("find_added query: two equal titles, sorted by created_time descending", f2.json.results.length === 2 && ts[0] >= ts[1]);
+  await ctl("clock?offset_ms=120000");
+  const later = await api("POST", "/v1/pages", mk("Made by the API"));
+  const f3 = await found("Made by the API", since);
+  check("find_added query: newest first across minutes", f3.json.results.length === 3 && f3.json.results[0].id === later.json.id, f3.json.results.map((r) => r.created_time).join());
+  await ctl("clock?offset_ms=0");
+
+  await ctl("fail?mode=lost&times=1");
+  check("fail lost is shown in state", (await ctl("state")).fail.mode === "lost");
+  check("lost: other requests are not touched and do not use it up", (await api("GET", "/v1/users/me")).status === 200 && (await api("POST", `/v1/data_sources/${tasks.id}/query`, { page_size: 1 })).status === 200 && (await ctl("state")).fail.mode === "lost");
+  let lost = false;
+  try { await api("POST", "/v1/pages", mk("Lost answer")); } catch { lost = true; }
+  check("lost: the add gets no answer", lost);
+  const f4 = await found("Lost answer", since);
+  check("lost: the page exists and find_added finds it, made by the bot", f4.json.results.length === 1 && f4.json.results[0].created_by.id === botId);
+  const again = await api("POST", "/v1/pages", mk("Lost answer 2"));
+  check("lost is one-shot: the next add is answered", again.status === 200 && (await ctl("state")).fail.mode === null);
+  await ctl("fail?mode=lost&times=2");
+  let l1 = false, l2 = false;
+  try { await api("POST", "/v1/pages", mk("Lost x")); } catch { l1 = true; }
+  try { await api("POST", "/v1/pages", mk("Lost y")); } catch { l2 = true; }
+  check("lost times=2: two adds lost, then answered", l1 && l2 && (await api("POST", "/v1/pages", mk("Lost z"))).status === 200);
+  check("lost: log marks the lost answers", (await ctl("log")).filter((e) => e.status === "lost").length === 3);
+  check("fail mode nonsense still refused", (await fetch(BASE + "/control/fail?mode=nope")).status === 400);
+  }
 } catch (e) {
   failed++;
   console.log(`FAIL  check script crashed: ${e?.stack ?? e}`);

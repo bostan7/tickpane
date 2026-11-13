@@ -32,6 +32,12 @@
 # Needs the debug build (npx tauri build --debug --no-bundle), Node and
 # PowerShell 7. Afterwards it closes the copy, the backdrop and the mock, and
 # removes the mock's token entry and its folders. Exits with 1 on a failure.
+# Needs a debug build WITHOUT a test identity (the reminder picture uses the
+# installed app's app ID, and the mock folders and entries are the old
+# com.bostan7.tickpane\mock and "Tickpane (mock API)" ones). Build one with:
+#   $env:TICKPANE_TEST_IDENTITY='off'; npx tauri build --debug --no-bundle
+# (a normal build afterwards brings the identity back). It stops at the start if
+# the build has an identity.
 param(
     [switch]$CloseRunningCopy,
     [int]$CdpPort = 9222
@@ -41,6 +47,32 @@ $ErrorActionPreference = 'Stop'
 
 $root = Split-Path -Parent $PSScriptRoot
 $exe = Join-Path $root 'src-tauri\target\debug\tickpane.exe'
+# Reads the test identity baked into a debug build (see tools\rig.ps1). A build
+# that does not contain "--test-identity" is never run with it (an old build
+# would start a full copy on the user's real token): $null. One that does is run
+# with closed mock addresses in its environment and stopped after 10 s.
+function Get-ExeTestIdentity([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($Path))
+    if (-not $text.Contains('--test-identity', [StringComparison]::Ordinal)) { return $null }
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($Path)
+    $psi.ArgumentList.Add('--test-identity')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE') { $psi.Environment[$v] = 'http://127.0.0.1:9' }
+    $proc0 = [System.Diagnostics.Process]::Start($psi)
+    $out0 = $proc0.StandardOutput.ReadToEndAsync()
+    [void]$proc0.StandardError.ReadToEndAsync()
+    if (-not $proc0.WaitForExit(10000)) { try { $proc0.Kill($true) } catch {}; return $null }
+    $line0 = ($out0.GetAwaiter().GetResult() -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    try { return ($line0 | ConvertFrom-Json) } catch { return $null }
+}
+
+$builtIdentity = Get-ExeTestIdentity $exe
+if ($builtIdentity -and $null -ne $builtIdentity.name) {
+    Write-Host ("This build has the test identity '" + $builtIdentity.name + "'; this tool needs one without. Build without one first: `$env:TICKPANE_TEST_IDENTITY='off'; npx tauri build --debug --no-bundle (a normal build afterwards brings the identity back).")
+    exit 1
+}
 $out = Join-Path $root 'docs\screenshots'
 $work = Join-Path ([IO.Path]::GetTempPath()) 'tickpane-screenshots'
 $mockBase = 'http://127.0.0.1:8787'

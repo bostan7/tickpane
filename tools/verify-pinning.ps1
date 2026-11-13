@@ -1,6 +1,7 @@
 # Inspects the running Tickpane widget: styles, z-order relative to the desktop,
 # how quickly it follows "Show desktop", and an optional screenshot of its area.
 param(
+    [int]$ProcessId = 0,     # which tickpane process; default: this checkout's debug build, else the first one
     [switch]$ToggleDesktop,   # toggle "Show desktop", inspect, toggle back
     [string]$Shot = ''        # PNG path; with -ToggleDesktop it is taken while the desktop shows
 )
@@ -52,7 +53,18 @@ public static class T {
 # Physical pixels everywhere, so rectangles and the screenshot line up.
 [void][T]::SetThreadDpiAwarenessContext([IntPtr](-4))
 
-$proc = Get-Process -Name tickpane -ErrorAction SilentlyContinue | Select-Object -First 1
+# Which copy to drive: -ProcessId; else the copy running from this checkout's
+# debug build (tools\rig.ps1 start); failing that, the first tickpane process (so an installed copy can be checked).
+$checkoutExe = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri\target\debug\tickpane.exe'))
+$proc = $null
+if ($ProcessId) {
+    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $proc) { 'there is no process with id ' + $ProcessId; return }
+} else {
+    $mine = @(Get-CimInstance Win32_Process -Filter "Name='tickpane.exe'" | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $checkoutExe, 'OrdinalIgnoreCase') })
+    if ($mine.Count -gt 0) { $proc = Get-Process -Id $mine[0].ProcessId }
+}
+if (-not $proc -and $ProcessId -eq 0) { $proc = Get-Process -Name tickpane -ErrorAction SilentlyContinue | Select-Object -First 1 }
 if (-not $proc) { 'tickpane is not running'; return }
 
 function Find-Widget {
@@ -71,9 +83,18 @@ $widget = Find-Widget
 if ($widget -eq [IntPtr]::Zero) { 'widget window not found'; return }
 $sentinel = Find-Sentinel
 
+# What lies directly below the widget, once other Tickpane widgets (top-level,
+# title "Tickpane", the widget's own window class, another process) are skipped:
+# several test copies and the installed one may run together.
+function Walk-Below {
+    $cls = [T]::Cls($widget); $n = 0
+    $h = [T]::GetWindow($widget, 2)
+    while ($h -ne [IntPtr]::Zero -and [T]::Txt($h) -eq 'Tickpane' -and [T]::Cls($h) -eq $cls -and [T]::Pid($h) -ne $proc.Id) { $n++; $h = [T]::GetWindow($h, 2) }
+    return @{ Next = $h; Between = $n }
+}
+
 function Above-Host {
-    $hostWnd = [T]::Host()
-    return ([T]::GetWindow($widget, 2) -eq $hostWnd)
+    return ((Walk-Below).Next -eq [T]::Host())
 }
 
 function Report([string]$name) {
@@ -83,7 +104,8 @@ function Report([string]$name) {
     [void][T]::GetWindowRect($widget, [ref]$r)
     $style = [T]::Style($widget)
     $ex = [T]::ExStyle($widget)
-    $below = [T]::GetWindow($widget, 2)
+    $walk = Walk-Below
+    $below = $walk.Next
     $wIdx = $order.IndexOf($widget)
     $hIdx = $order.IndexOf($hostWnd)
 
@@ -101,7 +123,7 @@ function Report([string]$name) {
     "=== $name ==="
     "widget: class='$([T]::Cls($widget))' visible=$([T]::IsWindowVisible($widget)) iconic=$([T]::IsIconic($widget)) rect=$($r.L),$($r.T) $($r.R - $r.L)x$($r.B - $r.T)"
     "styles: toolwindow=$(($ex -band 0x80) -ne 0) appwindow=$(($ex -band 0x40000) -ne 0) topmost=$(($ex -band 0x8) -ne 0) minbox=$(($style -band 0x20000) -ne 0) maxbox=$(($style -band 0x10000) -ne 0) sizebox=$(($style -band 0x40000) -ne 0)"
-    "z-order: total=$($order.Count) widget=$wIdx sentinel=$($order.IndexOf($sentinel)) host=$hIdx ($([T]::Cls($hostWnd))) directly-above-host=$($below -eq $hostWnd) below-widget='$([T]::Cls($below))'"
+    "z-order: total=$($order.Count) widget=$wIdx sentinel=$($order.IndexOf($sentinel)) host=$hIdx ($([T]::Cls($hostWnd))) directly-above-host=$($below -eq $hostWnd) widgets-between=$($walk.Between) below-widget='$([T]::Cls($below))'"
     "non-topmost windows drawn over the widget: $covering    foreground='$([T]::Cls([T]::GetForegroundWindow()))'"
     ''
 }

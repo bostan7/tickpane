@@ -12,12 +12,12 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.11.0 and
-#                                        0.11.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.12.0 and
+#                                        0.12.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.10.0, commit
-#                                        8774f23) in a detached git worktree with
+#                                        the user has installed (0.11.0, commit
+#                                        657b5e3) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
@@ -56,18 +56,28 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.11.0',
-    [string]$Second = '0.11.1',
+    [string]$First = '0.12.0',
+    [string]$Second = '0.12.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.10.0',
-    [string]$PreviousCommit = '8774f23',
+    [string]$Previous = '0.11.0',
+    [string]$PreviousCommit = '657b5e3',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
 )
 
 $ErrorActionPreference = 'Stop'
+
+# Only one checkout may run installer tests at a time: they share the installer
+# test identity and the real Desktop. The mutex is released at the end, and
+# Windows frees it if this process dies.
+$testsMutex = [System.Threading.Mutex]::new($false, 'Local\TickpaneInstallerTests')
+if (-not $testsMutex.WaitOne(0)) {
+    Write-Host 'another checkout is running installer tests'
+    exit 1
+}
+try {
 
 # The test build's names, as tools/installer-test gives them. The proof below
 # reads them back from what was built.
@@ -720,7 +730,7 @@ function Test-Update {
     Check 'Windows starts it at sign-in' ($startup.state -eq 'on' -and (Get-Value $runKey $runValue) -eq "`"$program`"") "$($startup.state), $(Get-Value $runKey $runValue)"
     Check 'it has cached its tasks' (Wait-Until { Test-Path -LiteralPath $cacheFile } 20)
     $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
-    Check "its settings name Todoist as the source (as $Previous writes them) and nothing of Google, opacity 40" ($settings.source -eq 'todoist' -and $null -eq $settings.PSObject.Properties['google'] -and $settings.opacity -eq 40) "$($settings.source), opacity $($settings.opacity)"
+    Check "its settings name Todoist as the source (as $Previous writes them), opacity 40" ($settings.source -eq 'todoist' -and $settings.opacity -eq 40) "$($settings.source), opacity $($settings.opacity)"
     $written = [InstallerTests]::CredentialWritten($tokenEntry)
     $ticked = Tick 'Water the plants'
 
@@ -1111,3 +1121,8 @@ if ($script:failed -gt 0) {
 }
 Write-Host 'All checks passed.'
 exit 0
+
+} finally {
+    $testsMutex.ReleaseMutex()
+    $testsMutex.Dispose()
+}

@@ -4,6 +4,20 @@
 
 ## Troubleshooting
 
+**A change shows a clock and does not go away.** The clock means the change is
+waiting to be sent because the service could not be reached. Click "N waiting
+to send" at the bottom of the widget to see why: "could not reach Todoist" means
+the internet or the service is down, and Tickpane tries again after each
+refresh; "Tried N times" shows how often. If you signed out of the service or
+your token stopped working, the widget says so; fix that and the changes are
+sent. If you do not want a change any more, press **Discard** in that list.
+
+**It says a task "was changed elsewhere".** While Tickpane could not reach the
+service, the same task was changed in another place, and Tickpane does not
+overwrite that. The message names the task and what was not applied (a new
+date, a new name, a move). Check it in the service and make the change again
+if you still want it.
+
 **A hotkey does nothing, or the widget says "Ctrl+Alt+T unavailable".**
 Another program holds that combination. Tickpane keeps running and says so at
 the bottom of the widget (point at it for the whole message) and in the tray
@@ -74,6 +88,20 @@ and leave **Google Tasks** ticked on Google's page (step 9).
 **The browser did not open when you signed in.** Settings shows "Open the
 sign-in page again" while the sign-in waits, which opens it. A firewall prompt
 is not expected: the sign-in listens only on 127.0.0.1, on your own PC.
+
+## Sending a useful report
+
+When you report a problem, press **Copy diagnostics** in the settings (under
+Troubleshooting) and paste the result into your message. It tells what version
+and source you use, how the last syncs went and what the log last said, and it
+holds no task names, notes, tokens or secrets. Read it first if you like; it is
+plain text.
+
+The log itself is in `%LOCALAPPDATA%\com.bostan7.tickpane\logs` (**Open log
+folder** in the settings opens it): up to three files of at most 256 KB each,
+the oldest replaced first. It holds times, kinds of events, ids and counts,
+and never your task names, notes, tokens or user folder. Nothing leaves your PC
+unless you paste it somewhere yourself.
 
 **Switches for troubleshooting.** Running `tickpane.exe --quit` closes the
 widget that is already running, the same as **Quit Tickpane** in the tray menu.

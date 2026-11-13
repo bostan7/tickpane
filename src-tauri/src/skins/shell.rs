@@ -10,13 +10,13 @@ use std::os::windows::ffi::OsStrExt;
 use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows::core::w;
+use windows::core::{w, Interface, HSTRING, PCWSTR};
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, IFileOpenDialog, FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_PATHMUSTEXIST,
-    SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, FOS_FILEMUSTEXIST,
+    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -50,6 +50,69 @@ unsafe fn show_dialog(owner: RawHwnd) -> Result<Option<String>, String> {
         let filters = [COMDLG_FILTERSPEC { pszName: w!("Tickpane skins"), pszSpec: w!("*.tickpane-skin.json;*.json") }];
         dialog.SetFileTypes(&filters).map_err(failed)?;
         dialog.SetTitle(w!("Install a skin")).map_err(failed)?;
+        let owner = (owner != 0).then_some(HWND(owner as *mut c_void));
+        if let Err(error) = dialog.Show(owner) {
+            return if error.code().0 as u32 == CANCELLED { Ok(None) } else { Err(failed(error)) };
+        }
+        let item = dialog.GetResult().map_err(failed)?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0 as *const c_void));
+        path.map(Some).map_err(|_| "the chosen path is not valid text".to_string())
+    }
+}
+
+/// What a backup file's dialogs offer.
+const BACKUP_FILTER_NAME: &str = "Tickpane backup";
+const BACKUP_FILTER_SPEC: &str = "*.tickpane-backup.json;*.json";
+
+/// The open dialog for a backup file; as `pick_file` otherwise.
+pub async fn pick_backup_file(owner: RawHwnd) -> Result<Option<String>, String> {
+    on_shell_thread(move || unsafe { show_backup_dialog(owner, None) }).await.map_err(dialog_failed)
+}
+
+/// The save dialog for a backup file, suggesting `default_name`. The path chosen, or `None` on cancel.
+pub async fn save_backup_file(owner: RawHwnd, default_name: String) -> Result<Option<String>, String> {
+    on_shell_thread(move || unsafe { show_backup_dialog(owner, Some(&default_name)) }).await.map_err(dialog_failed)
+}
+
+fn dialog_failed(error: String) -> String {
+    eprintln!("backup: the file dialog failed: {error}");
+    format!("The file dialog could not be shown ({error}).")
+}
+
+/// Opens (`save_as` is `None`) or saves. Only the text of the choice leaves.
+unsafe fn show_backup_dialog(owner: RawHwnd, save_as: Option<&str>) -> Result<Option<String>, String> {
+    let failed = |error: windows::core::Error| error.message();
+    let dialog: IFileDialog = unsafe {
+        match save_as {
+            Some(_) => CoCreateInstance::<_, IFileSaveDialog>(&FileSaveDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(failed)?
+                .cast()
+                .map_err(failed)?,
+            None => CoCreateInstance::<_, IFileOpenDialog>(&FileOpenDialog, None, CLSCTX_INPROC_SERVER)
+                .map_err(failed)?
+                .cast()
+                .map_err(failed)?,
+        }
+    };
+    let filter_name = HSTRING::from(BACKUP_FILTER_NAME);
+    let filter_spec = HSTRING::from(BACKUP_FILTER_SPEC);
+    unsafe {
+        let options = dialog.GetOptions().map_err(failed)?;
+        let wanted = FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR;
+        let wanted = if save_as.is_some() { wanted | FOS_OVERWRITEPROMPT } else { wanted | FOS_FILEMUSTEXIST };
+        dialog.SetOptions(options | wanted).map_err(failed)?;
+        let filters = [COMDLG_FILTERSPEC { pszName: PCWSTR(filter_name.as_ptr()), pszSpec: PCWSTR(filter_spec.as_ptr()) }];
+        dialog.SetFileTypes(&filters).map_err(failed)?;
+        match save_as {
+            Some(name) => {
+                dialog.SetTitle(w!("Back up Tickpane")).map_err(failed)?;
+                dialog.SetFileName(&HSTRING::from(name)).map_err(failed)?;
+                dialog.SetDefaultExtension(w!("json")).map_err(failed)?;
+            }
+            None => dialog.SetTitle(w!("Restore from a backup")).map_err(failed)?,
+        }
         let owner = (owner != 0).then_some(HWND(owner as *mut c_void));
         if let Err(error) = dialog.Show(owner) {
             return if error.code().0 as u32 == CANCELLED { Ok(None) } else { Err(failed(error)) };

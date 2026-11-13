@@ -11,8 +11,9 @@ use tauri::{AppHandle, Emitter, LogicalSize, Manager};
 
 use crate::calendar::CalendarEngine;
 use crate::desktop_pin::{self, PinEvent, PinStatus};
+use crate::diagnostics;
 use crate::effects::{self, Backdrop, Tint};
-use crate::geometry::{self, SavedGeometry};
+use crate::geometry::{self, Monitor, SavedGeometry};
 use crate::google::{GoogleAuth, GoogleStatus};
 use crate::hotkey::{self, Action, HotkeyEvent, HotkeyStatus};
 use crate::quick_add;
@@ -34,13 +35,15 @@ const REVEAL_TASK_EVENT: &str = "reveal-task";
 const SKIN_CHANGED_EVENT: &str = "skin-changed";
 
 /// How many tasks are due, as the widget's page counts them for its Today
-/// view, and how many were completed today.
+/// view, how many were completed today, and how many changes wait to be sent.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct DueCounts {
     pub today: u32,
     pub overdue: u32,
     #[serde(default)]
     pub done: u32,
+    #[serde(default)]
+    pub pending: u32,
 }
 
 /// The skin in use and its id.
@@ -69,6 +72,12 @@ pub struct AppState {
     revealed: AtomicBool,
     /// What the widget's page last counted, for the tray tooltip.
     counts: Mutex<Option<DueCounts>>,
+    /// The arrangement of monitors (`geometry::layout_key`) the widget was
+    /// last laid out on; `None` before the first time.
+    layout: Mutex<Option<String>>,
+    /// A hash of the backup file last previewed, so that applying refuses a
+    /// file that changed after the user saw what it would do.
+    backup_hash: Mutex<Option<[u8; 32]>>,
 }
 
 impl AppState {
@@ -87,7 +96,18 @@ impl AppState {
             tray: OnceLock::new(),
             revealed: AtomicBool::new(false),
             counts: Mutex::new(None),
+            layout: Mutex::new(None),
+            backup_hash: Mutex::new(None),
         }
+    }
+
+    /// Remembers (or, with `None`, forgets) the hash of the backup file that was previewed.
+    pub fn set_backup_hash(&self, hash: Option<[u8; 32]>) {
+        *held(&self.backup_hash) = hash;
+    }
+
+    pub fn backup_hash(&self) -> Option<[u8; 32]> {
+        *held(&self.backup_hash)
     }
 
     pub fn attach_widget(&self, hwnd: RawHwnd, backdrop: Backdrop) {
@@ -357,6 +377,99 @@ pub fn install_skin(app: &AppHandle, path: &str) -> Result<skins::Installed, Str
     Ok(installed)
 }
 
+/// What a restored backup asks of the running app.
+pub struct Restore {
+    /// The settings as they should be afterwards; `source` and `visible` are never applied.
+    pub settings: Settings,
+    /// Skin files, already checked once, to install first.
+    pub skins: Vec<Vec<u8>>,
+    /// Keep the Notion mapping of `settings` as it is (Notion is not connected,
+    /// so nothing can check it; the engine puts it in use otherwise).
+    pub keep_notion_mapping: bool,
+}
+
+/// Applies a backup: installs its skins, writes its settings and puts each
+/// one to work live through the same setters the settings screen uses. What
+/// could not be applied (a hotkey Windows refuses, a skin that is not there)
+/// is listed in the result, and the rest goes on. Runs on the main thread.
+pub fn restore_backup(app: &AppHandle, restore: Restore) -> Vec<String> {
+    let mut notes = Vec::new();
+    let state = app.state::<AppState>();
+    let new = &restore.settings;
+    for bytes in &restore.skins {
+        match skins::install_bytes(state.skins_dir(), bytes) {
+            Ok(installed) => {
+                // A skin in use that was replaced shows its new version at once.
+                let active = held(&state.skin).id.clone();
+                if active == installed.skin.id {
+                    if let Ok(skin) = skins::load(state.skins_dir(), &active) {
+                        use_skin(app, active, skin);
+                    }
+                }
+            }
+            Err(error) => notes.push(format!("A skin could not be installed: {error}")),
+        }
+    }
+    let old = state.settings();
+    let moved = old.geometry != new.geometry || old.placements != new.placements;
+    if moved {
+        update(app, |settings| {
+            settings.geometry = new.geometry.clone();
+            settings.placements = new.placements.clone();
+        });
+    }
+    if old.opacity != new.opacity {
+        set_opacity(app, new.opacity, true);
+    }
+    if old.text_size != new.text_size {
+        set_text_size(app, new.text_size);
+    }
+    if old.compact != new.compact {
+        set_compact(app, new.compact);
+    }
+    if old.locked != new.locked {
+        set_locked(app, new.locked);
+    }
+    if old.reminders != new.reminders {
+        set_reminders(app, new.reminders);
+    }
+    if old.reminder_lead != new.reminder_lead {
+        set_reminder_lead(app, new.reminder_lead);
+    }
+    if old.skin != new.skin {
+        if let Err(error) = set_skin(app, &new.skin) {
+            notes.push(format!("The skin was not switched: {error}"));
+        }
+    }
+    if old.view != new.view {
+        set_view(app, new.view.clone());
+    }
+    for (action, was, wanted, name) in [
+        (Action::QuickAdd, &old.hotkey, &new.hotkey, "The quick add hotkey"),
+        (Action::Peek, &old.peek_hotkey, &new.peek_hotkey, "The peek hotkey"),
+    ] {
+        if was != wanted {
+            if let Err(error) = set_hotkey(app, action, wanted) {
+                notes.push(format!("{name} was not changed: {error}"));
+            }
+        }
+    }
+    if old.google.calendars != new.google.calendars {
+        set_google_calendars(app, new.google.calendars.clone());
+    }
+    if restore.keep_notion_mapping && old.notion.mapping != new.notion.mapping {
+        update(app, |settings| settings.notion.mapping = new.notion.mapping.clone());
+    }
+    if moved {
+        // Lay the widget out again as for new monitors, so that the place
+        // kept in the backup for the monitors there are now wins.
+        *held(&state.layout) = None;
+        lay_out(app);
+    }
+    broadcast(app);
+    notes
+}
+
 /// Removes an installed skin. If it is the one in use, Default is put in use first.
 pub fn remove_skin(app: &AppHandle, id: &str) -> Result<(), String> {
     let state = app.state::<AppState>();
@@ -385,7 +498,8 @@ pub fn set_width(app: &AppHandle, width: f64, keep: bool) {
         return;
     };
     placement.width = width.clamp(geometry::MIN_WIDTH, geometry::MAX_WIDTH);
-    change(app, keep, |settings| settings.geometry = Some(placement));
+    // For these monitors too, or the next display change would put the old width back.
+    keep_place(app, keep, placement);
     lay_out(app);
     broadcast(app);
 }
@@ -422,7 +536,14 @@ pub fn set_compact(app: &AppHandle, compact: bool) {
 /// Puts the widget where the settings say, at the size they say: its saved
 /// placement, or only as tall as its title in compact mode. A peek opens a
 /// folded widget out for as long as it lasts, since it is for looking at the list.
+///
+/// On monitors other than the ones it was last laid out on (at start, and
+/// after a display or scale change), the placement kept for them comes first
+/// (`follow_layout`). Sizes are logical, so a monitor with another scale gets
+/// the same size to the eye, and the size limits, given in logical pixels
+/// too, follow the window's scale by themselves.
 pub fn lay_out(app: &AppHandle) {
+    follow_layout(app);
     let state = app.state::<AppState>();
     let settings = state.settings();
     let widget = state.widget.load(Relaxed);
@@ -465,6 +586,60 @@ pub fn lay_out(app: &AppHandle) {
 /// The widget is only as tall as its title: compact mode, and no peek opening it out.
 fn folded(settings: &Settings) -> bool {
     settings.compact && !desktop_pin::is_peeking()
+}
+
+/// When the monitors are not the ones the widget was last laid out on, the
+/// placement kept for these becomes the current one. With none kept for them,
+/// the current one stays, and `geometry::place` moves it onto a monitor that
+/// is there when its own is gone. Each change is logged, with the number of
+/// monitors and their scales only.
+fn follow_layout(app: &AppHandle) {
+    let monitors = geometry::monitors();
+    if monitors.is_empty() {
+        // Between two arrangements, or no display at all: nothing to go by.
+        return;
+    }
+    let layout = geometry::layout_key(&monitors);
+    let state = app.state::<AppState>();
+    let previous = held(&state.layout).replace(layout.clone());
+    if previous.as_deref() == Some(layout.as_str()) {
+        return;
+    }
+    let when = if previous.is_some() { "changed" } else { "at start" };
+    diagnostics::info("monitors", &format!("{when}: {}", monitors_note(&monitors)));
+    if let Some(kept) = placement_to_follow(&state.settings(), &layout) {
+        update(app, |settings| settings.geometry = Some(kept));
+    }
+}
+
+/// The placement kept for `layout`, when it is not the current one already.
+fn placement_to_follow(settings: &Settings, layout: &str) -> Option<SavedGeometry> {
+    geometry::placement_for(&settings.placements, layout).filter(|kept| settings.geometry.as_ref() != Some(*kept)).cloned()
+}
+
+/// "2 monitors at 150%, 100%": how many monitors there are and their scales,
+/// in the order of the layout key, for the log. No sizes, places or names.
+fn monitors_note(monitors: &[Monitor]) -> String {
+    let mut sorted: Vec<&Monitor> = monitors.iter().collect();
+    sorted.sort_by_key(|monitor| (monitor.bounds.left, monitor.bounds.top));
+    let scales: Vec<String> = sorted.iter().map(|monitor| format!("{}%", geometry::percent(monitor.scale))).collect();
+    let noun = if monitors.len() == 1 { "monitor" } else { "monitors" };
+    format!("{} {noun} at {}", monitors.len(), scales.join(", "))
+}
+
+/// Keeps a place the user gave the widget: as the current one, and as the one
+/// for the monitors there are now. `keep` as for `set_opacity`.
+fn keep_place(app: &AppHandle, keep: bool, place: SavedGeometry) {
+    let monitors = geometry::monitors();
+    let layout = (!monitors.is_empty()).then(|| geometry::layout_key(&monitors));
+    change(app, keep, |settings| settings_with_place(settings, layout.as_deref(), place));
+}
+
+fn settings_with_place(settings: &mut Settings, layout: Option<&str>, place: SavedGeometry) {
+    if let Some(layout) = layout {
+        geometry::remember(&mut settings.placements, layout, place.clone());
+    }
+    settings.geometry = Some(place);
 }
 
 /// Where the widget is, in the form that is saved: the saved placement, or the
@@ -743,12 +918,13 @@ pub fn handle_pin_event(app: &AppHandle, event: PinEvent) {
                     // height to open to again is the one from before.
                     placement.height = settings.geometry.map_or(geometry::DEFAULT_HEIGHT, |saved| saved.height);
                 }
-                update(app, |settings| settings.geometry = Some(placement));
+                keep_place(app, true, placement);
             }
         }
         PinEvent::DisplayChanged => {
-            // Put the widget back where the user left it; a monitor may have
-            // appeared, disappeared or changed size.
+            // Put the widget back where the user left it on these monitors: a
+            // monitor may have appeared, disappeared, changed size or changed
+            // scale (desktop_pin sends this for a new scale too).
             lay_out(app);
         }
     }
@@ -775,5 +951,73 @@ fn change(app: &AppHandle, keep: bool, alter: impl FnOnce(&mut Settings)) {
     }
     if let Err(error) = settings::save(&state.settings_path, &snapshot) {
         eprintln!("settings: could not save {}: {error}", state.settings_path.display());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::Rect;
+
+    fn place(monitor: &str, width: f64) -> SavedGeometry {
+        SavedGeometry {
+            monitor: monitor.into(),
+            anchor_right: true,
+            anchor_bottom: false,
+            dx: 24.0,
+            dy: 24.0,
+            width,
+            height: 520.0,
+            screen: None,
+        }
+    }
+
+    fn monitor(left: i32, scale: f64, primary: bool) -> Monitor {
+        let bounds = Rect { left, top: 0, right: left + 1920, bottom: 1080 };
+        Monitor { name: format!(r"\\.\DISPLAY{left}"), bounds, work: bounds, scale, primary }
+    }
+
+    #[test]
+    fn a_move_keeps_the_place_for_these_monitors_and_another_layout_brings_its_own_back() {
+        let mut settings = Settings::default();
+        // Moved on the desk, with two monitors.
+        settings_with_place(&mut settings, Some("desk"), place(r"\\.\DISPLAY2", 360.0));
+        assert_eq!(settings.geometry, Some(place(r"\\.\DISPLAY2", 360.0)));
+        // Undocked: nothing kept for the laptop alone, so the current place stays
+        // (and `geometry::place` moves it onto the laptop's screen).
+        assert_eq!(placement_to_follow(&settings, "laptop"), None);
+        // Moved there: kept for the laptop as well.
+        settings_with_place(&mut settings, Some("laptop"), place(r"\\.\DISPLAY1", 300.0));
+        assert_eq!(settings.placements.len(), 2);
+        // Docked again: the desk's place comes back.
+        assert_eq!(placement_to_follow(&settings, "desk"), Some(place(r"\\.\DISPLAY2", 360.0)));
+        settings.geometry = placement_to_follow(&settings, "desk");
+        // Nothing to follow when it is the current place already.
+        assert_eq!(placement_to_follow(&settings, "desk"), None);
+        assert_eq!(placement_to_follow(&settings, "laptop"), Some(place(r"\\.\DISPLAY1", 300.0)));
+    }
+
+    #[test]
+    fn a_new_width_is_kept_for_the_monitors_it_was_set_on() {
+        let mut settings = Settings::default();
+        settings_with_place(&mut settings, Some("desk"), place("A", 360.0));
+        settings_with_place(&mut settings, Some("desk"), place("A", 500.0));
+        assert_eq!(settings.placements.len(), 1);
+        // A display change on the same monitors keeps the new width.
+        assert_eq!(placement_to_follow(&settings, "desk"), None);
+        assert_eq!(settings.geometry.as_ref().map(|geometry| geometry.width), Some(500.0));
+        // With no monitors to name, only the current place is kept.
+        settings_with_place(&mut settings, None, place("A", 400.0));
+        assert_eq!(settings.placements.len(), 1);
+        assert_eq!(settings.geometry.as_ref().map(|geometry| geometry.width), Some(400.0));
+    }
+
+    #[test]
+    fn the_log_says_how_many_monitors_and_their_scales_and_nothing_else() {
+        let one = monitors_note(&[monitor(0, 1.5, true)]);
+        assert_eq!(one, "1 monitor at 150%");
+        let two = monitors_note(&[monitor(1920, 1.0, false), monitor(0, 1.5, true), monitor(-1920, 1.25, false)]);
+        assert_eq!(two, "3 monitors at 125%, 150%, 100%");
+        assert!(!two.contains("DISPLAY") && !two.contains("1920"), "{two}");
     }
 }

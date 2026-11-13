@@ -1,6 +1,13 @@
 //! Todoist as a source: the trait over `todoist::Client`, sending exactly the
 //! requests the widget has always sent. A change goes out as the Sync command
 //! it always was, with the change's id as the command's `uuid`.
+//!
+//! No change is made twice, however often the queue of changes waiting to be
+//! sent (`sync::queue`) tries one again: Todoist does not carry out a command
+//! whose `uuid` it has already seen, and a quick add carries its key as the
+//! `X-Request-Id` header, which Todoist applies only once. So nothing needs to
+//! be looked for after an add whose answer was lost: `find_added` keeps the
+//! trait's answer, none, and the add is simply sent again with the same key.
 
 use super::model::{ApiError, CompletedTask, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
 use super::{Capabilities, Change, Descriptions, Fut, NewTask, Source, SourceKind};
@@ -67,8 +74,8 @@ impl Source for TodoistSource {
 
     /// Todoist's Quick Add reads the date, project, priority and labels out of
     /// the text, so a date or project given apart is left aside.
-    fn add<'a>(&'a self, secret: &'a str, task: NewTask) -> Fut<'a, Result<Option<Task>, ApiError>> {
-        Box::pin(async move { self.client.quick_add(secret, &task.text).await })
+    fn add<'a>(&'a self, secret: &'a str, task: NewTask, key: &'a str) -> Fut<'a, Result<Option<Task>, ApiError>> {
+        Box::pin(async move { self.client.quick_add(secret, &task.text, key).await })
     }
 
     fn filter<'a>(&'a self, secret: &'a str, query: &'a str) -> Fut<'a, Result<Vec<Task>, ApiError>> {
@@ -193,8 +200,12 @@ mod tests {
             Err(ApiError::Network(reason)) => assert_eq!(reason, "this test run has no mock address for Todoist"),
             other => panic!("expected no request at all, got {other:?}"),
         }
-        let added = tauri::async_runtime::block_on(source.add("a-token", NewTask { text: "x".into(), due: None, project_id: None }));
+        let added = tauri::async_runtime::block_on(source.add("a-token", NewTask { text: "x".into(), due: None, project_id: None }, "key-1"));
         assert!(matches!(added, Err(ApiError::Network(_))));
+        // Nothing to look for after a lost answer: the key keeps the add from being made twice.
+        let task = NewTask { text: "x".into(), due: None, project_id: None };
+        let found = tauri::async_runtime::block_on(source.find_added("a-token", &task, 0, &std::collections::HashSet::new()));
+        assert!(matches!(found, Ok(None)));
         let completed = tauri::async_runtime::block_on(source.completed_between("a-token", 0, 1));
         assert!(matches!(completed, Err(ApiError::Network(_))));
     }

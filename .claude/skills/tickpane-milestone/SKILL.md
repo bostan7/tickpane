@@ -9,6 +9,24 @@ You are the lead. You plan, delegate, review and integrate; subagents
 (workers) write most of the code. The rules in `CLAUDE.md` bind you and every
 worker.
 
+## 0. Where the milestone runs
+
+- **Alone:** in the main checkout, committed straight onto `main` when the
+  user asks.
+- **In a parallel wave:** in its own git worktree and branch. Never stash,
+  reset or switch another checkout's branch. It is merged into `main` only
+  after the user has tested it and asks. The first milestone of the wave to
+  finish merges first; the other then merges `main` into its branch, reruns
+  its tests and the mock run, and rebuilds its setup file before the user
+  tests it.
+- **Memory:** in a worktree, your auto-memory folder is not the project's.
+  Read and write the main project memory by its absolute path (see
+  `CLAUDE.md`, "Memory in a worktree"), and say so to workers that need a note.
+- **Test copies:** each checkout's debug build has its own test identity, so
+  start and stop yours with `tools\rig.ps1` (see `/tickpane-test-rig`); it can
+  run beside the user's copy and the other milestone's. Never two copies of
+  the same identity at once. Installer tests run in one checkout at a time.
+
 ## 1. Understand
 
 - Read the brief, `CLAUDE.md`, `MEMORY.md` and the memory notes it links.
@@ -86,7 +104,11 @@ worker.
 ## 5. Integrate and test
 
 - Do the end-to-end tests against the mock yourself, or through a single
-  tester worker, following `/tickpane-test-rig`.
+  tester worker, following `/tickpane-test-rig` (`tools\rig.ps1 start`, and
+  `stop -Clean` at the end).
+- In a parallel wave, if the other milestone has merged into `main` first:
+  merge `main` into your branch, then rerun the three suites and the mock run
+  and rebuild the setup file before you report.
 - After any change near `desktop_pin.rs`, `quick_add.rs` or
   `settings_window.rs`, run `tools\verify-pinning.ps1`.
 - Bump the version in the five places, then build the setup file with
@@ -101,7 +123,8 @@ worker.
   `tickpane-installer-design.md`. It holds the decisions and why, what was
   measured, what was not verified, and how to apply it.
 - Update `tickpane-project-state.md` (the milestone's status) and the
-  `MEMORY.md` index. Add a hand-over note in the shared notes folder, as
+  `MEMORY.md` index — in a worktree, those of the main project memory folder,
+  by its absolute path. Add a hand-over note in the shared notes folder, as
   earlier milestones did.
 - Update the README.
 - Close the bar: `mcp__savvy-progress__progress { phase: "close",
@@ -118,5 +141,7 @@ Your final message contains:
    test tasks themselves; you never do.
 4. The decisions and why.
 5. What was not verified.
+6. In a parallel wave: the branch it is on, and that it is merged into
+   `main` only when they ask.
 
-Do not commit or push; the user tests first and then asks.
+Do not commit, merge or push; the user tests first and then asks.

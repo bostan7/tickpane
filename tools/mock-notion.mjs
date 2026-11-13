@@ -35,10 +35,17 @@
 //                                          last_edited_time timestamps, and / or), sorts,
 //                                          page_size (1 to 100), start_cursor
 //   GET   /v1/pages/{id}   PATCH /v1/pages/{id}   POST /v1/pages
+//                                          (a page made through the API has created_by = the
+//                                          bot that GET /v1/users/me returns; pages made by
+//                                          /control/add and the seed pages are by another user)
 //                                          properties by id or by name; unknown ones, wrong
 //                                          types and bad dates are refused with 400
 //                                          validation_error; in_trash is understood
 //   GET   /v1/blocks/{id}/children         one level of a page's content, paged
+// To find a page whose add may have been lost (Tickpane's find_added), a query takes
+// {"and": [{"property": "Name", "title": {"equals": "<text>"}},
+//          {"timestamp": "created_time", "created_time": {"on_or_after": "<ISO>"}}]}
+// with "sorts": [{"timestamp": "created_time", "direction": "descending"}].
 // Times last_edited_time and created_time are rounded down to the minute, as
 // Notion does, and every write updates last_edited_time. Trashed pages are left
 // out of queries. A token bucket (3 requests a second, burst 6) answers 429
@@ -60,7 +67,14 @@
 //   /control/trash?id=        moves a page to the trash (restore?id= brings it back)
 //   /control/fail?mode=http|drop|unauthorized|notfound|validation|ratelimit&times=1
 //                             the next N API requests fail: 503, the connection
-//                             drops, 401, 404, 400, 429 with Retry-After
+//                             drops, 401, 404, 400, 429 with Retry-After.
+//                             mode=lost: the next N POST /v1/pages requests (adds) are
+//                             carried out (the page exists) and the connection then
+//                             drops without an answer; other requests are not touched
+//                             and do not use it up
+//   /control/offline?on=1|0   on=1 makes every API request fail as if the network were
+//                             down (the socket is destroyed, no answer); on=0 ends it.
+//                             /control/state shows "offline"
 //   /control/slow?ms=N        delays every API answer by N milliseconds
 //   /control/ratelimit?on=0|1 switches the token bucket (on by default)
 //   /control/unshare?db=      that data source answers 404 object_not_found, as
@@ -287,7 +301,7 @@ const minutesToday = () => {
 
 function seed() {
   S = {
-    dbs: buildSchemas(), pages: [], pageMap: new Map(), fail: { mode: null, times: 0 }, slowMs: 0, rl: true,
+    dbs: buildSchemas(), pages: [], pageMap: new Map(), fail: { mode: null, times: 0 }, offline: false, slowMs: 0, rl: true,
     bucket: { tokens: 6, last: Date.now() }, log: [], newCount: 0,
   };
   const tasks = dbByKey("tasks");
@@ -473,7 +487,7 @@ function renderPage(page) {
   for (const p of db.props) properties[p.name] = renderValue(p, page.vals[p.id]);
   return {
     object: "page", id: page.id, created_time: iso(page.created), last_edited_time: iso(page.edited),
-    created_by: { object: "user", id: USER_ID }, last_edited_by: { object: "user", id: USER_ID },
+    created_by: { object: "user", id: page.byBot ? BOT_ID : USER_ID }, last_edited_by: { object: "user", id: USER_ID },
     cover: null, icon: null, parent: { type: "data_source_id", data_source_id: db.dsId, database_id: db.id },
     archived: page.trashed, in_trash: page.trashed, is_locked: false, properties,
     url: `https://www.notion.so/${hex(page.id)}`, public_url: null,
@@ -890,7 +904,7 @@ function route(method, url, body) {
     } else throw bad("body.parent should be defined and be a data_source_id or database_id parent.");
     const n = S.newCount++;
     const t = now();
-    const page = { id: uuid(`new:${n}`), dbKey: db.key, created: t, edited: t, trashed: false, vals: {}, blocks: [] };
+    const page = { id: uuid(`new:${n}`), dbKey: db.key, created: t, edited: t, trashed: false, vals: {}, blocks: [], byBot: true };
     writeProperties(db, page, b.properties ?? {});
     const titleProp = db.props.find((p) => p.type === "title");
     if (!(titleProp.id in page.vals)) page.vals[titleProp.id] = [];
@@ -992,7 +1006,7 @@ function control(url) {
   switch (op) {
     case "state":
       return {
-        today: day(0), now: new Date(now()).toISOString(), clock_offset_ms: clockOffset, rate_limit: S.rl, slow_ms: S.slowMs, fail: S.fail,
+        today: day(0), now: new Date(now()).toISOString(), clock_offset_ms: clockOffset, rate_limit: S.rl, slow_ms: S.slowMs, fail: S.fail, offline: S.offline,
         dbs: S.dbs.map((db) => ({
           name: db.name, database_id: db.id, data_source_id: db.dsId, shared: db.shared,
           properties: db.props.map((p) => ({ id: p.id, name: p.name, type: p.type })),
@@ -1038,10 +1052,11 @@ function control(url) {
     }
     case "fail": {
       const mode = q.get("mode");
-      if (!["http", "drop", "unauthorized", "notfound", "validation", "ratelimit"].includes(mode)) throw bad("mode must be http, drop, unauthorized, notfound, validation or ratelimit.");
+      if (!["http", "drop", "unauthorized", "notfound", "validation", "ratelimit", "lost"].includes(mode)) throw bad("mode must be http, drop, unauthorized, notfound, validation, ratelimit or lost.");
       S.fail = { mode, times: n("times", 1) };
       return S.fail;
     }
+    case "offline": S.offline = q.get("on") === "1"; return { offline: S.offline };
     case "slow": S.slowMs = n("ms", 0); return { slow_ms: S.slowMs };
     case "ratelimit": S.rl = q.get("on") !== "0"; S.bucket = { tokens: 6, last: Date.now() }; return { rate_limit: S.rl };
     case "unshare": case "share": {
@@ -1119,8 +1134,18 @@ const server = http.createServer((req, res) => {
       entry.status = e.status;
       send(res, e.status, errorBody(e), e.headers);
     };
+    if (S.offline) {
+      entry.status = "offline";
+      return req.socket.destroy();
+    }
+    const isAdd = req.method === "POST" && url.pathname.replace(/\/+$/, "") === "/v1/pages";
+    let lostAnswer = false;
     try {
-      if (S.fail.times > 0 && S.fail.mode) {
+      if (S.fail.mode === "lost" && S.fail.times > 0 && isAdd) {
+        S.fail.times -= 1;
+        if (S.fail.times === 0) S.fail.mode = null;
+        lostAnswer = true;
+      } else if (S.fail.times > 0 && S.fail.mode && S.fail.mode !== "lost") {
         const mode = S.fail.mode;
         S.fail.times -= 1;
         if (S.fail.times === 0) S.fail.mode = null;
@@ -1152,6 +1177,10 @@ const server = http.createServer((req, res) => {
       const out = route(req.method, url, body);
       out.request_id = crypto.randomUUID();
       entry.status = 200;
+      if (lostAnswer) {
+        entry.status = "lost";
+        return req.socket.destroy();
+      }
       send(res, 200, out);
     } catch (e) {
       if (e instanceof HttpError) return fail(e);

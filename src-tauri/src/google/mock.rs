@@ -17,9 +17,14 @@
 //! TICKPANE_GOOGLE_API_BASE=http://127.0.0.1:8789 cargo test --offline -- --ignored calendar_mock
 //! ```
 //!
-//! Both use the one mock and count its requests, so to run them together add
-//! `--test-threads=1` (`-- --ignored --test-threads=1 google::mock`).
+//! `google_mock_lost_add` does the same for an add whose answer is lost and
+//! the search for the task it made (`find_added`), and for Google that cannot
+//! be reached at all.
+//!
+//! They all use the one mock and count its requests, so to run them together
+//! add `--test-threads=1` (`-- --ignored --test-threads=1 google::mock`).
 
+use std::collections::HashSet;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -34,7 +39,7 @@ use crate::calendar::{CalendarEngine, CalendarState, CACHE_FILE, GONE};
 use crate::credentials::MemoryStore;
 use crate::links;
 use crate::source::google_tasks::GoogleTasksSource;
-use crate::source::model::{civil_from_days, days_from_civil, parse_instant, ApiError, DueInput, Task, FULL_SYNC_TOKEN};
+use crate::source::model::{civil_from_days, days_from_civil, format_instant, parse_instant, ApiError, DueInput, Task, FULL_SYNC_TOKEN};
 use crate::source::{Change, NewTask, Source};
 
 const CLIENT_ID: &str = "test-client.apps.googleusercontent.com";
@@ -247,9 +252,9 @@ fn google_mock_end_to_end() {
     }
 
     // Adding: to the chosen list, or Google's default one.
-    let added = run(source.add(&secret, NewTask { text: "Book the venue".into(), due: Some(day("2026-12-03")), project_id: Some(work.clone()) })).unwrap().unwrap();
+    let added = run(source.add(&secret, NewTask { text: "Book the venue".into(), due: Some(day("2026-12-03")), project_id: Some(work.clone()) }, "key")).unwrap().unwrap();
     assert_eq!((added.project_id.as_deref(), added.due.as_ref().map(|due| due.date.as_str())), (Some(work.as_str()), Some("2026-12-03")));
-    let plain = run(source.add(&secret, NewTask { text: "Buy stamps".into(), due: None, project_id: None })).unwrap().unwrap();
+    let plain = run(source.add(&secret, NewTask { text: "Buy stamps".into(), due: None, project_id: None }, "key")).unwrap().unwrap();
     assert_eq!(plain.project_id.as_deref(), Some(my_tasks.as_str()));
     let state = mock.state();
     assert_eq!(task(&state, "Book the venue")["list"], work.as_str());
@@ -338,6 +343,141 @@ fn google_mock_end_to_end() {
     assert!(run(SignIn::start(nowhere.clone(), true, false)).is_err());
     let offline = GoogleTasksSource::new(nowhere);
     assert_eq!(run(offline.forget_account(Some(&partial.secret))).unwrap().as_deref(), Some(REVOKE_FAILED));
+}
+
+// ------------------------------------------------------------------ an add whose answer is lost
+
+/// The ids of the tasks named `title` in list `list`, as the mock holds them.
+fn tasks_named(state: &Value, list: &str, title: &str) -> Vec<String> {
+    let tasks = state["tasks"].as_array().unwrap();
+    tasks.iter().filter(|task| task["title"] == title && task["list"] == list).map(|task| task["id"].as_str().unwrap().to_string()).collect()
+}
+
+/// The tasks known before an uncertain add is sent again, as the queue gives
+/// them: everything read, but nothing with the add's name, since the read may
+/// have brought the task the lost attempt made.
+fn known_but(tasks: &[Task], text: &str) -> HashSet<String> {
+    tasks.iter().filter(|task| task.content != text).map(|task| task.id.clone()).collect()
+}
+
+fn network<T: std::fmt::Debug>(what: &str, result: Result<T, ApiError>) {
+    assert!(matches!(result, Err(ApiError::Network(_))), "{what}: {result:?}");
+}
+
+/// The mock's log entries for the tasks of a list, from entry `since` on.
+fn list_reads(log: &[Value], since: usize) -> Vec<&Value> {
+    log.iter().skip(since).filter(|entry| entry["method"] == "GET" && entry["path"].as_str().is_some_and(|path| path.starts_with("/tasks/v1/lists/") && path.ends_with("/tasks"))).collect()
+}
+
+#[test]
+#[ignore = "needs the Google mock: node tools/mock-google.mjs 8789, and TICKPANE_GOOGLE_API_BASE"]
+fn google_mock_lost_add() {
+    let mock = Mock { base: base(), http: reqwest::Client::builder().timeout(Duration::from_secs(30)).build().unwrap() };
+    mock.control("reset", &[]);
+    let start = mock.state();
+    let (my_tasks, work) = (list_id(&start, "My Tasks"), list_id(&start, "Work"));
+    let store = Arc::new(MemoryStore::default());
+    let auth = mock.auth(&store);
+    auth.save_client(CLIENT_ID, CLIENT_SECRET).unwrap();
+    let (outcome, page) = mock.sign_in(&auth, true, false);
+    let Outcome::Done(signed_in) = outcome else { panic!("not signed in: {page}") };
+    let secret = signed_in.secret;
+    let source = GoogleTasksSource::new(auth.clone());
+    run(source.check(&secret)).unwrap();
+
+    let text = "Pick up the parcel";
+    let wanted = NewTask { text: format!("{text} "), due: Some(day("2026-12-05")), project_id: Some(work.clone()) };
+    // The same task added ten minutes before the lost attempt, and a minute and a half before.
+    mock.control("clock", &[("offset_ms", "-600000")]);
+    let long_ago = run(source.add(&secret, wanted.clone(), "key-1")).unwrap().unwrap().id;
+    mock.control("clock", &[("offset_ms", "-90000")]);
+    let just_before = run(source.add(&secret, wanted.clone(), "key-2")).unwrap().unwrap().id;
+    mock.control("clock", &[("offset_ms", "0")]);
+
+    // The add whose answer is lost: Google makes the task, and the connection drops.
+    let first_try = now_ms();
+    mock.control("fail", &[("api", "tasks"), ("mode", "lost"), ("times", "1")]);
+    network("the lost add", run(source.add(&secret, wanted.clone(), "key-3")));
+    // Just after, elsewhere: the same name for another day in the same list, and in another list.
+    let other_day = mock.control("add", &[("list", "Work"), ("title", text), ("due", "2026-12-06")])["id"].as_str().unwrap().to_string();
+    mock.control("add", &[("list", "Shopping"), ("title", text), ("due", "2026-12-05")]);
+    let made = tasks_named(&mock.state(), &work, text);
+    assert_eq!(made.len(), 4, "the lost add was made once: {made:?}");
+    let lost = made.iter().find(|id| ![&long_ago, &just_before, &other_day].contains(id)).unwrap().clone();
+
+    // The read before the attempt again brings them; none of that name is known.
+    let read = run(source.sync(&secret, FULL_SYNC_TOKEN)).unwrap();
+    let known = known_but(&read.tasks, text);
+
+    // Found: exactly the lost add's task, not the one made just before it, nor long before, nor the others.
+    let since = first_try - 120_000;
+    let before = mock.log().len();
+    let found = run(source.find_added(&secret, &wanted, since, &known)).unwrap().expect("the task the lost add made");
+    assert_eq!(found.id, lost);
+    assert_eq!((found.content.as_str(), found.project_id.as_deref(), found.checked), (text, Some(work.as_str()), false));
+    assert_eq!(found.due.as_ref().unwrap().date, "2026-12-05");
+    // One read of the add's list: the tasks updated from half a minute before `since`, completed and hidden ones too.
+    let log = mock.log();
+    let reads = list_reads(&log, before);
+    assert_eq!(reads.len(), 1);
+    assert_eq!(reads[0]["path"], format!("/tasks/v1/lists/{work}/tasks"));
+    let query = reads[0]["query"].as_object().unwrap();
+    let asked: Vec<(&str, &str)> = query.iter().map(|(key, value)| (key.as_str(), value.as_str().unwrap())).collect();
+    let from = format_instant(since - 30_000);
+    let mut expected = vec![("maxResults", "100"), ("showCompleted", "true"), ("showHidden", "true"), ("showDeleted", "false"), ("updatedMin", from.as_str())];
+    let mut asked = asked;
+    asked.sort();
+    expected.sort();
+    assert_eq!(asked, expected);
+    assert_eq!(reads[0]["status"], 200);
+    assert_eq!(log.len() - before, 1, "nothing else was asked");
+
+    // Made before the first attempt and before the window: not taken, even when nothing else is left.
+    let mut taken = known.clone();
+    taken.extend([lost.clone(), just_before.clone()]);
+    assert_eq!(run(source.find_added(&secret, &wanted, since, &taken)).unwrap(), None);
+    // Completed by now: found all the same, since it was made.
+    mock.control("complete", &[("id", &lost)]);
+    let done = run(source.find_added(&secret, &wanted, since, &known)).unwrap().unwrap();
+    assert_eq!((done.id.as_str(), done.checked), (lost.as_str(), true));
+
+    // An add to no list in particular: looked for in Google's default list, as it was added there.
+    let plain = NewTask { text: "Buy stamps".into(), due: None, project_id: None };
+    let first_try = now_ms();
+    mock.control("fail", &[("api", "tasks"), ("mode", "lost"), ("times", "1")]);
+    network("the lost add to the default list", run(source.add(&secret, plain.clone(), "key-5")));
+    let stamps = tasks_named(&mock.state(), &my_tasks, "Buy stamps");
+    assert_eq!(stamps.len(), 1);
+    let read = run(source.sync(&secret, FULL_SYNC_TOKEN)).unwrap();
+    let before = mock.log().len();
+    let found = run(source.find_added(&secret, &plain, first_try - 120_000, &known_but(&read.tasks, "Buy stamps"))).unwrap().unwrap();
+    assert_eq!((found.id.as_str(), found.project_id.as_deref()), (stamps[0].as_str(), Some(my_tasks.as_str())));
+    assert_eq!(list_reads(&mock.log(), before)[0]["path"], "/tasks/v1/lists/@default/tasks");
+
+    // Google cannot be reached at all: every request fails as one that did not get through.
+    mock.control("offline", &[("on", "1")]);
+    network("check", run(source.check(&secret)));
+    network("sync", run(source.sync(&secret, &read.sync_token)));
+    network("full sync", run(source.sync(&secret, FULL_SYNC_TOKEN)));
+    network("apply", run(source.apply(&secret, &read.sync_token, &[Change::close(&lost)])));
+    network("send", run(source.send(&secret, &[Change::close(&lost)])));
+    network("add", run(source.add(&secret, wanted.clone(), "key-6")));
+    network("find_added", run(source.find_added(&secret, &wanted, since, &known)));
+    let now = now_ms();
+    network("completed_between", run(source.completed_between(&secret, now - 60_000, now)));
+    // A fresh access token cannot be had either.
+    auth.forget_access(&secret);
+    network("find_added with a new access token", run(source.find_added(&secret, &wanted, since, &known)));
+    assert_eq!(mock.state()["offline"], true);
+    // The mock dropped each of them without an answer; the last was for a fresh access token.
+    let log = mock.log();
+    assert!(log.iter().rev().take(5).all(|entry| !entry["status"].is_u64()), "answered while offline");
+    assert_eq!(log.last().unwrap()["path"], "/token");
+    mock.control("offline", &[("on", "0")]);
+    assert!(run(source.sync(&secret, FULL_SYNC_TOKEN)).is_ok());
+    // Nothing was made while it could not be reached.
+    assert_eq!(tasks_named(&mock.state(), &work, text).len(), 4);
+    mock.control("reset", &[]);
 }
 
 // ------------------------------------------------------------------ Google Calendar

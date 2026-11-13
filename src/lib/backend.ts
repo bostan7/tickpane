@@ -31,6 +31,37 @@ export interface DueCounts {
   today: number;
   overdue: number;
   done: number;
+  /** Changes waiting to be sent to the service. */
+  pending: number;
+}
+
+/** What a queued change does. Mirrors `PendingMark` / `PendingItem` in src-tauri/src/sync. */
+export type PendingKind = "close" | "edit" | "move" | "add" | "restore";
+
+/** A task in `TaskData.tasks` (or a temporary one) that has a change waiting to be sent. */
+export interface PendingMark {
+  /** The task's id, or the temporary id ("pending:…") of a task still to be added. */
+  id: string;
+  kind: PendingKind;
+  /** The queue item it belongs to; what `discardPending` takes. */
+  queueId: string;
+}
+
+/** One item of the queue, for the pending list. */
+export interface PendingItem {
+  /** The queue item's id. */
+  id: string;
+  kind: PendingKind;
+  /** Words for the row, such as "Complete “Buy milk”", built from the task's name. */
+  label: string;
+  taskId: string | null;
+  /** When the change was made, in Unix milliseconds. */
+  madeAt: number;
+  attempts: number;
+  /** Why the last attempt failed, as a sentence; null before the first attempt. */
+  lastError: string | null;
+  /** An attempt may have reached the service without its answer coming back. */
+  uncertain: boolean;
 }
 
 /** Where the tasks come from. Mirrors `SourceKind` in src-tauri/src/source/mod.rs. */
@@ -257,6 +288,10 @@ export interface SyncStatus {
   hasSnapshot: boolean;
   /** What must be done in Settings before the source can sync, as a sentence; null when nothing. */
   setup: string | null;
+  /** How many changes wait in the queue to be sent; absent from an older payload. */
+  pending?: number;
+  /** Why the latest of them could not be sent; null when none failed. */
+  pendingError?: string | null;
 }
 
 /** What Todoist said about one filter query. */
@@ -409,7 +444,8 @@ export const updateTasks = (edits: TaskEdit[]) => invoke<Unchanged[]>("update_ta
  * Adds a task from one line of text. Todoist reads it with its Quick Add and
  * ignores `due` and `projectId`; a source that does not read the text takes
  * them. Resolves to the task it made, or null if the service did not describe
- * it. Rejects with a message for the user.
+ * it; when the service could not be reached the add is queued and it is a
+ * temporary task whose id starts with "pending:". Rejects with a message for the user.
  */
 export const addTask = (text: string, due?: DueInput | null, projectId?: string | null) =>
   invoke<Task | null>("add_task", { text, due: due ?? null, projectId: projectId ?? null });
@@ -424,6 +460,10 @@ export const taskDescription = (id: string) => invoke<string | null>("task_descr
 export const getDoneToday = () => invoke<DoneToday>("get_done_today");
 /** Has the service's list of completed tasks read again; the answer comes as an event. */
 export const refreshDoneToday = () => invoke<void>("refresh_done_today");
+/** The changes waiting to be sent, oldest first. */
+export const getPending = () => invoke<PendingItem[]>("get_pending");
+/** Drops one waiting change (the data is sent again without it). Rejects with a message for the user. */
+export const discardPending = (id: string) => invoke<void>("discard_pending", { id });
 /** Takes a completion back in the service. Rejects with a message for the user, and then the task is as it was. */
 export const restoreTask = (key: string) => invoke<void>("restore_task", { key });
 
@@ -655,3 +695,50 @@ export const onCalendarEvents = on<CalendarData>("calendar-events");
  */
 export const onQuickAddShown = on<{ focused: boolean }>("quick-add-shown");
 export const onQuickAddHidden = on<null>("quick-add-hidden");
+
+// Diagnostics and backups (milestone 12). Mirror the commands in src-tauri.
+
+/** Plain text for a bug report: versions, sync and queue state, recent errors. No tokens, task names or notes. */
+export const diagnosticsReport = () => invoke<string>("diagnostics_report");
+/** Opens the log folder in Explorer, making it first. Rejects with a message. */
+export const openLogFolder = () => invoke<void>("open_log_folder");
+
+/** One setting a backup would change, as readable labels and values. */
+export interface BackupChange {
+  setting: string;
+  from: string;
+  to: string;
+}
+export interface BackupSkin {
+  name: string;
+  file: string;
+  ok: boolean;
+  problem: string | null;
+  /** A skin with this file name is installed already and would be replaced. */
+  replaces: boolean;
+}
+/** What happens to the Notion mapping: "none" is not in the file. */
+export type NotionMappingChange = "none" | "same" | "new" | "invalid";
+export interface BackupPreview {
+  /** File name only. */
+  file: string;
+  /** The Tickpane version that wrote the file. */
+  app: string;
+  /** RFC 3339, as in the file. */
+  exportedAt: string;
+  changes: BackupChange[];
+  skins: BackupSkin[];
+  notionMapping: NotionMappingChange;
+  /** Calendars chosen in the file. */
+  calendars: number;
+  /** Settings in the file that could not be read, as labels. */
+  ignored: string[];
+  sourceNote: string | null;
+}
+/** Windows' save dialog over the settings window. Resolves to the saved file's NAME, or null when cancelled. */
+export const exportBackup = () => invoke<string | null>("export_backup");
+/** Windows' open dialog for a backup file. Resolves to the path chosen, or null when cancelled. */
+export const pickBackup = () => invoke<string | null>("pick_backup");
+export const previewBackup = (path: string) => invoke<BackupPreview>("preview_backup", { path });
+/** Applies the previewed file. Resolves to a note (for example a skin that could not be installed), or null. */
+export const applyBackup = (path: string) => invoke<string | null>("apply_backup", { path });

@@ -38,6 +38,7 @@
 # plays another program that holds the hotkey: registers it and keeps it for
 # that many seconds.
 param(
+    [int]$ProcessId = 0,      # which tickpane process; default: this checkout's debug build
     [string]$Steps = '',
     [string]$Hotkey = 'Ctrl+Alt+T',
     [int]$Hold = 0,
@@ -176,8 +177,18 @@ if ($Hold -gt 0) {
     exit 0
 }
 
-$proc = Get-Process -Name tickpane -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $proc) { 'tickpane is not running'; exit 1 }
+# Which copy to drive: -ProcessId; else the copy running from this checkout's
+# debug build (tools\rig.ps1 start); otherwise it stops.
+$checkoutExe = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri\target\debug\tickpane.exe'))
+$proc = $null
+if ($ProcessId) {
+    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $proc) { 'there is no process with id ' + $ProcessId; exit 1 }
+} else {
+    $mine = @(Get-CimInstance Win32_Process -Filter "Name='tickpane.exe'" | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $checkoutExe, 'OrdinalIgnoreCase') })
+    if ($mine.Count -gt 0) { $proc = Get-Process -Id $mine[0].ProcessId }
+}
+if (-not $proc) { 'no copy of this checkout is running (tools\rig.ps1 start); or pass -ProcessId'; exit 1 }
 $popup = [IntPtr]::Zero
 foreach ($h in [H]::Order()) {
     if ([H]::Pid($h) -eq $proc.Id -and [H]::Txt($h) -eq 'Tickpane quick add') { $popup = $h }

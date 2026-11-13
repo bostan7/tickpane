@@ -5,8 +5,9 @@ desktop icons so it never covers the user's windows, and it shows the user's
 tasks from one source at a time (Todoist, Notion or Google Tasks), with Google
 Calendar events read-only beside them. Stack: Tauri 2.11.6 (pinned) + Svelte 5
 + TypeScript; Rust 1.89. All service calls are made in Rust. The service is
-the single source of truth; the widget keeps only a cache. Branch `main`,
-private GitHub repo `bostan7/tickpane`.
+the single source of truth; the widget keeps only a cache. Branch `main`
+(plus one worktree branch per milestone during a parallel wave), private
+GitHub repo `bostan7/tickpane`.
 
 The project memory (`MEMORY.md` and the notes it links) holds the decisions,
 measurements and history of each milestone. Read it before changing anything
@@ -29,16 +30,29 @@ brief.
   `cmdkey /list` is fine.
 - **Never start a debug build without `TICKPANE_API_BASE`,
   `TICKPANE_NOTION_API_BASE` and `TICKPANE_GOOGLE_API_BASE`** pointing at the
-  mocks. Without any of them, the build uses the real tokens and the real
-  files; with only some, the sources without a mock refuse every request.
+  mocks. With only some, the sources without a mock refuse every request.
+  Start test copies only with `tools\rig.ps1 start`, which picks this
+  checkout's ports and passes all three.
+- **Each checkout's debug build has a test identity of its own**
+  (`src-tauri/src/identity.rs`, named by `build.rs`: `main`, or the worktree's
+  folder name): identifier `com.bostan7.tickpane.test-<name>`, so its own data
+  folders, WebView2 folder, single-instance key and toast app ID; product
+  name `Tickpane test <name>`; entries `Tickpane test <name> (mock API): …`
+  and Run value `Tickpane test <name> (mock API)`; no hotkeys at first. So it
+  runs beside the user's copy and beside other checkouts' test copies, and its
+  `--quit` reaches only a copy of the same identity. **Never run two copies of
+  the same identity at once.** A build with `TICKPANE_TEST_IDENTITY=off` has
+  none and collides with the user's copy (only the README pictures need one).
 - **The user's copy is the installed one.** Its folder is the uninstall
   entry's `InstallLocation`; read it through WMI. The real Run value "Tickpane"
   starts it at sign-in.
   - Never delete, re-point or rename that value.
   - Never run the real installer or uninstaller.
   - Never start the user's copy from the shell.
-  - You may close it with `<any tickpane.exe> --quit` for tests (single
-    instance by identifier). If you do, tell the user it is stopped.
+  - Tests no longer need it closed. If one does (a build without a test
+    identity), close it with `src-tauri\target\release\tickpane.exe --quit`
+    (single instance by identifier; a test identity's `--quit` does not reach
+    it) and tell the user it is stopped.
 - **The shell is sandboxed.** It sees its own copies of `%APPDATA%` and
   `%LOCALAPPDATA%` (the Start menu included) and a copy-on-write registry.
   Read real files with WMI `CIM_DataFile` and the real registry with WMI
@@ -47,9 +61,20 @@ brief.
 - **The user may be at the PC.** Inject keys, mouse input or Show desktop
   only when they are idle (`GetLastInputInfo`). Keep test notifications few
   and clear them afterwards.
-- **Git.** Commit only when the user asks, straight onto `main`. Push only
-  when told; ask once per milestone after its commit. Never create a GitHub
-  release unasked. The author is the user's GitHub no-reply address.
+- **Git.** Commit only when the user asks. Push only when told; ask once per
+  milestone after its commit. Never create a GitHub release unasked. The
+  author is the user's GitHub no-reply address.
+  - A milestone that runs alone commits straight onto `main`.
+  - In a parallel wave, each milestone works in its own git worktree and
+    branch. It is merged into `main` only after the user has tested it and
+    asks. The first to finish merges first; the other then merges `main` in,
+    retests and rebuilds its setup file before the user tests it.
+  - Never stash, reset or switch the branch of another session's checkout.
+- **Memory in a worktree.** A worktree session's own auto-memory folder is a
+  different one. Read and write the main project memory by its absolute
+  path: `%USERPROFILE%\.claude\projects\<the MAIN checkout's path, with each
+  `:`, `\`, space and `.` written as `-`>\memory\` (the folder whose
+  `MEMORY.md` lists the Tickpane notes).
 - **GateGuard (ECC hook).** Never disable it. When it asks for facts, state
   them and retry the identical call.
 - **Licensing and naming.** Write code from scratch; keep the licence notice
@@ -65,12 +90,18 @@ brief.
   every command that runs cargo or tauri.
 - `npm test` (vitest), `npm run check` (svelte-check), and `cargo test` in
   `src-tauri` (add `--offline` when there is no network).
-- Debug build without a dev server: `npx tauri build --debug --no-bundle`,
-  giving `src-tauri\target\debug\tickpane.exe`. A plain `cargo build` expects
+- Debug build without a dev server: `tools\rig.ps1 build` (that is
+  `npx tauri build --debug --no-bundle` with Rust on PATH), giving
+  `src-tauri\target\debug\tickpane.exe` with this checkout's test identity
+  (`tickpane.exe --test-identity` prints it). A plain `cargo build` expects
   the Vite dev server.
 - Release program and setup file: `npx tauri build`, giving
   `src-tauri\target\release\bundle\nsis\Tickpane_<version>_x64-setup.exe`.
-- A running copy locks its exe: `--quit` it before rebuilding that profile.
+- A running copy locks its exe: `tools\rig.ps1 stop` (or the release exe's
+  `--quit`) before rebuilding that profile.
+- Installer tests (`tools\installer-tests.ps1`) run in one checkout at a
+  time: they share the installer test build's identity and the real Desktop,
+  and the script holds a lock.
 - Each milestone bumps the minor version, in five places: `package.json`,
   `src-tauri/Cargo.toml`, `src-tauri/tauri.conf.json`, and the root entries
   of `package-lock.json` and `src-tauri/Cargo.lock`.
@@ -99,7 +130,8 @@ brief.
   savvy-progress bar, review, integrate, report).
 - **Checking a finished milestone, and before a commit or a push:**
   `/tickpane-verify`.
-- **Running anything against the mock:** `/tickpane-test-rig`.
+- **Running anything against the mock:** `/tickpane-test-rig`
+  (`tools\rig.ps1 start` / `stop -Clean` for this checkout).
 - **Fixed review points:**
   - Before each commit, run `ecc:rust-review` on Rust changes and
     `code-review` on the whole diff.

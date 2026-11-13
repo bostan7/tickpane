@@ -4,7 +4,9 @@
   import {
     addTask,
     completeTask,
+    discardPending,
     dismissSettingsProblem,
+    getPending,
     dismissSkinNotice,
     endPeek,
     getCalendarEvents,
@@ -38,11 +40,13 @@
     type CalendarData,
     type DoneToday as DoneList,
     type FilterResult,
+    type PendingItem,
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
   import { doneLabel, doneNote, doneRows, type DoneRow } from "../lib/done";
+  import { isPendingId, markFor, pendingLabel, pendingRows, queuedAddMessage, rowActions, type PendingRow } from "../lib/pending";
   import { reminderSchedule } from "../lib/reminders";
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
   import { hotkeyWarning } from "../lib/hotkeys";
@@ -68,6 +72,7 @@
   import DoneToday from "./DoneToday.svelte";
   import EventRow from "./EventRow.svelte";
   import MoveOverdue from "./MoveOverdue.svelte";
+  import PendingList from "./PendingList.svelte";
   import TaskRow from "./TaskRow.svelte";
   import ViewSwitcher from "./ViewSwitcher.svelte";
 
@@ -80,6 +85,10 @@
   let done = $state.raw<DoneList | null>(null);
   /** The list of what was completed today shows in place of the tasks. */
   let showDone = $state(false);
+  /** The list of changes waiting to be sent shows in place of the tasks. */
+  let showPending = $state(false);
+  /** What the queue holds; read when the list opens and again whenever the queue changes while it is open. */
+  let pendingItems = $state.raw<PendingItem[]>([]);
   let now = $state(new Date());
   /** Google Calendar events and how reading them goes; read-only, and never tasks. */
   let calendar = $state.raw<CalendarData | null>(null);
@@ -219,15 +228,37 @@
   /** Where the list of completions comes from, when it is not simply the service's own. */
   const doneText = $derived(doneNote(done));
 
+  /** How many changes wait to be sent; 0 for a backend that does not say. */
+  const pendingCount = $derived(connected ? (status?.pending ?? 0) : 0);
+  const pendingText = $derived(pendingLabel(pendingCount));
+  const pendingListRows = $derived(pendingRows(pendingItems, sourceName));
+  let pendingRequest = 0;
+
+  // The list is read when it opens, and again when the queue changes under it.
+  $effect(() => {
+    void status?.pending;
+    void data.pending;
+    if (!showPending) return;
+    const request = ++pendingRequest;
+    getPending().then(
+      (items) => {
+        if (request === pendingRequest) pendingItems = items;
+      },
+      (reason) => console.error("could not read the pending changes", reason),
+    );
+  });
+
   /**
    * What the tray icon's tooltip is told: how many tasks are due today and how
    * many are overdue, whichever view is showing, and how many were completed
    * today. Nothing while there are no tasks to count.
    */
-  const counts = $derived(connected && status?.hasSnapshot ? { ...dueCounts(data, now, options), done: doneCount ?? 0 } : null);
+  const counts = $derived(
+    connected && status?.hasSnapshot ? { ...dueCounts(data, now, options), done: doneCount ?? 0, pending: pendingCount } : null,
+  );
   let reported: string | undefined;
   $effect(() => {
-    const key = counts ? `${counts.today}/${counts.overdue}/${counts.done}` : "none";
+    const key = counts ? `${counts.today}/${counts.overdue}/${counts.done}/${counts.pending}` : "none";
     if (key === reported) return;
     reported = key;
     void setDueCounts(counts);
@@ -317,6 +348,7 @@
     detailsFor = null;
     eventOpen = null;
     showDone = false;
+    showPending = false;
     void setView(next);
   }
 
@@ -324,9 +356,28 @@
   function toggleDone() {
     showDone = !showDone;
     if (!showDone) return;
+    showPending = false;
     open = null;
     adding = false;
     void refreshDoneToday();
+  }
+
+  /** Opens the list of changes waiting to be sent in place of the tasks, or goes back. */
+  function togglePending() {
+    showPending = !showPending;
+    if (!showPending) return;
+    showDone = false;
+    open = null;
+    adding = false;
+  }
+
+  async function discard(row: PendingRow): Promise<void> {
+    try {
+      await discardPending(row.id);
+    } catch (reason) {
+      say(messageOf(reason));
+      throw reason;
+    }
   }
 
   function restore(row: DoneRow) {
@@ -344,6 +395,7 @@
    */
   function revealTask(id: string) {
     showDone = false;
+    showPending = false;
     adding = false;
     open = null;
     const lists = (candidate: View) =>
@@ -454,7 +506,7 @@
   function completeRow(all: HTMLElement[], at: number) {
     const row = all[at];
     const task = taskOf(row);
-    if (!row || !task || !isCompletable(task)) return;
+    if (!row || !task || !isCompletable(task) || !rowActions(task.id).tick) return;
     const next = all[afterCompleting(all.map((each) => Number(each.dataset.depth ?? 0)), at)];
     row.dataset.leaving = "";
     complete(task, row);
@@ -495,6 +547,12 @@
     if (showDone) {
       event.preventDefault();
       showDone = false;
+      return;
+    }
+    if (showPending && !event.defaultPrevented) {
+      // A question in the list itself took this Esc already (defaultPrevented).
+      event.preventDefault();
+      showPending = false;
       return;
     }
     if (eventOpen !== null && !event.defaultPrevented) {
@@ -557,6 +615,8 @@
   async function add(text: string, due: DueInput | null, chosen: string | null): Promise<string> {
     // Todoist reads the text and ignores both; a source that does not read it takes the date, and the list chosen in the add box (Google Tasks) or else the project being viewed.
     const added = await addTask(text, due, chosen ?? addProjectId(view, caps));
+    // The service could not be reached: the add is kept and sent later.
+    if (added && isPendingId(added.id)) return queuedAddMessage(sourceName);
     return addedSummary(added, data, new Date());
   }
 
@@ -616,7 +676,7 @@
     <header class="bar" onmousedown={beginDrag} onclick={unfoldFromBar}>
       <h1>{connected ? title : "Tickpane"}</h1>
       <p class="bar-count" class:warn={summary.warn} aria-live="polite">
-        {summary.text}{#if summary.overdue > 0}<span class="bar-overdue">&nbsp;· {summary.overdue} overdue</span>{/if}{#if doneCount}<span class="bar-done">&nbsp;· {doneCount} done</span>{/if}
+        {summary.text}{#if summary.overdue > 0}<span class="bar-overdue">&nbsp;· {summary.overdue} overdue</span>{/if}{#if doneCount}<span class="bar-done">&nbsp;· {doneCount} done</span>{/if}{#if pendingCount}<span class="bar-pending">&nbsp;· {pendingCount} waiting</span>{/if}
       </p>
       {#if foldedAlert}<span class="status-dot warn" role="img" aria-label={foldedAlert} title={foldedAlert}></span>{/if}
       <button class="icon-button" type="button" title="Show the list" aria-label="Show the list" aria-expanded="false" onclick={() => void setCompact(false)}>
@@ -694,10 +754,12 @@
   {/if}
 
   <section class="body" aria-live="polite" bind:this={list} onfocusin={rememberRow}>
-    {#if showDone && connected && caps.completedToday}
+    {#if showPending && connected}
+      <PendingList rows={pendingListRows} {sourceName} ondiscard={discard} onclose={() => (showPending = false)} />
+    {:else if showDone && connected && caps.completedToday}
       <DoneToday rows={doneToday} projects={data.projects} note={doneText} {sourceName} onrestore={restore} onclose={() => (showDone = false)} />
     {:else if body === "connect"}
-      <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} />
+      <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} pending={status?.pending ?? 0} />
     {:else if body === "list"}
       {#each model.groups as group (group.id)}
         <section class="group" class:overdue={group.tone === "overdue"} class:muted={group.tone === "muted"}>
@@ -752,6 +814,7 @@
                   projects={data.projects}
                   {caps}
                   {sourceName}
+                  pending={markFor(data.pending, row.task.id)}
                   expanded={open?.id === row.task.id ? open.what : "none"}
                   details={detailsFor === row.task.id}
                   subtasks={detailsFor === row.task.id ? caps.subtasks ? subtaskRows(data, row.task.id, now, options) : [] : []}
@@ -849,6 +912,11 @@
     {#if hotkeyProblem}<span class="hotkey-problem" title={hotkeyProblem.detail}>{hotkeyProblem.label}</span>{/if}
     <!-- During a peek the keys need the room. -->
     {#if calendarNote && !peeking}<span class="calendar-note" title={calendarNote}>{calendarNote}</span>{/if}
+    {#if pendingText}
+      <button class="pending-button" class:active={showPending} type="button" aria-expanded={showPending} title={showPending ? "Back to the tasks" : `Changes ${sourceName} has not been told about yet`} onclick={togglePending}>
+        {pendingText}
+      </button>
+    {/if}
     {#if doneCount}
       <button class="done-button" class:active={showDone} type="button" aria-expanded={showDone} title={showDone ? "Back to the tasks" : "What was completed today"} onclick={toggleDone}>
         {doneLabel(doneCount)}
@@ -925,6 +993,9 @@
 
   .bar-done {
     color: var(--text-3);
+  }
+  .bar-pending {
+    color: var(--pending-count);
   }
 
   .unlocked .bar {
@@ -1351,7 +1422,8 @@
   }
 
   /* How many were completed today; it opens the list of them. */
-  .done-button {
+  .done-button,
+  .pending-button {
     flex: none;
     margin: -3px 0;
     padding: 2px 6px;
@@ -1366,7 +1438,8 @@
       color 120ms ease;
   }
 
-  .done-button:hover {
+  .done-button:hover,
+  .pending-button:hover {
     background: var(--fill-hover);
     color: var(--text);
   }
@@ -1375,7 +1448,12 @@
     color: var(--done-mark);
   }
 
-  .done-button:focus-visible {
+  .pending-button.active {
+    color: var(--pending-count);
+  }
+
+  .done-button:focus-visible,
+  .pending-button:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
   }

@@ -23,6 +23,7 @@
   import { addPlaceholder, addTitle, capabilitiesOf, quickAddHint, sourceNameOf, viewedProjectId } from "../lib/source";
   import { EMPTY_DATA, type DueInput, type Project } from "../lib/todoist";
   import { addedSummary } from "../lib/views";
+  import { isPendingId, queuedAddMessage } from "../lib/pending";
   import AddBox from "../widget/AddBox.svelte";
 
   /** How long "Added to …" stays up before the popup closes by itself. */
@@ -168,6 +169,7 @@
       // Todoist reads the text and ignores `due`; a source that does not read it takes the chosen day.
       // `projectId` is only there for a source that asks for a list (Google Tasks).
       const added = await addTask(typed, due, projectId);
+      const queued = added !== null && isPendingId(added.id);
       // Only for the project's name in "Added to …"; failing to get it is not a failure to add.
       const data = await getData().then(
         (bundle) => bundle.data,
@@ -176,6 +178,8 @@
       if (shown) closeTimer = setTimeout(close, CONFIRMATION_MS);
       // Closed meanwhile: nobody is there to read "Added", and it must not greet the next opening.
       else setTimeout(() => (shown ? undefined : box?.clearConfirmation()));
+      // The service could not be reached: the add is kept and sent later.
+      if (queued) return queuedAddMessage(sourceName);
       return addedSummary(added, data, new Date());
     } catch (reason) {
       // Closed meanwhile: a task that was not added must not go unnoticed, so the popup comes back.

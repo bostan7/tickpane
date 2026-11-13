@@ -25,6 +25,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager};
 
 use crate::app;
+use crate::diagnostics;
 use crate::source;
 use crate::sync::{Occurrence, SyncEngine};
 use crate::toasts::{self, Status, Toast, ToastEvent, Toaster};
@@ -488,6 +489,19 @@ impl Reminders {
         self.shared.lock().note.clone()
     }
 
+    /// What the diagnostics report says of the reminders: counts and the
+    /// system's own note, never a task's name.
+    pub fn diagnostics(&self) -> serde_json::Value {
+        let state = self.shared.lock();
+        serde_json::json!({
+            "enabled": state.enabled,
+            "leadMinutes": state.lead / MINUTE,
+            "scheduled": state.entries.len(),
+            "snoozed": state.store.snoozed.len(),
+            "note": state.note,
+        })
+    }
+
     /// Before the app exits: writes down that it was running until now.
     pub fn flush(&self) {
         let mut state = self.shared.lock();
@@ -580,12 +594,19 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
                     match (argument.as_str(), entry) {
                         ("done", Some(entry)) => {
                             if engine.occurrence(&entry.id, &entry.due) == Occurrence::Open {
-                                if let Err(error) = engine.complete(&app, entry.id.clone()) {
-                                    eprintln!("reminders: could not complete {}: {error}", entry.id);
+                                match engine.complete(&app, entry.id.clone()) {
+                                    Ok(_) => diagnostics::info("reminders", &format!("task {} done from the notification", entry.id)),
+                                    Err(error) => {
+                                        eprintln!("reminders: could not complete {}: {error}", entry.id);
+                                        diagnostics::warn("reminders", &format!("task {} could not be completed from the notification", entry.id));
+                                    }
                                 }
                             }
                         }
-                        ("snooze", Some(entry)) => snoozes.push(Snooze { entry, until: now + SNOOZE }),
+                        ("snooze", Some(entry)) => {
+                            diagnostics::info("reminders", &format!("task {} snoozed", entry.id));
+                            snoozes.push(Snooze { entry, until: now + SNOOZE });
+                        }
                         // The notification itself: the widget in front, with the task opened if it is one.
                         ("open", entry) => show_task(&app, entry.map(|entry| entry.id)),
                         _ => {}
@@ -633,9 +654,13 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
                 let note = snoozed.then_some("Snoozed");
                 match toaster.show(&reminder_toast(entry, note, look)) {
                     Ok(()) => {
+                        diagnostics::info("reminders", &format!("shown for task {} ({})", entry.id, if *snoozed { "after a snooze" } else { "on time" }));
                         shown.insert(entry.id.clone(), Shown { entry: Some(entry.clone()) });
                     }
-                    Err(error) => eprintln!("reminders: could not show the reminder for {}: {error}", entry.id),
+                    Err(error) => {
+                        eprintln!("reminders: could not show the reminder for {}: {error}", entry.id);
+                        diagnostics::warn("reminders", &format!("the reminder for task {} could not be shown", entry.id));
+                    }
                 }
             }
             let missed: Vec<Entry> = plan.missed.iter().filter(|entry| engine.occurrence(&entry.id, &entry.due) == Occurrence::Open).cloned().collect();
@@ -649,9 +674,16 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
                 };
                 match shown_now {
                     Ok((tag, entry)) => {
+                        match &entry {
+                            Some(only) => diagnostics::info("reminders", &format!("shown for task {} (after downtime)", only.id)),
+                            None => diagnostics::info("reminders", &format!("one summary shown for {} tasks (after downtime)", missed.len())),
+                        }
                         shown.insert(tag, Shown { entry });
                     }
-                    Err(error) => eprintln!("reminders: could not show what was missed: {error}"),
+                    Err(error) => {
+                        eprintln!("reminders: could not show what was missed: {error}");
+                        diagnostics::warn("reminders", &format!("what was missed ({} tasks) could not be shown", missed.len()));
+                    }
                 }
             }
             // A reminder on screen for a task completed or moved since goes.

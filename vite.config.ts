@@ -1,4 +1,6 @@
+/// <reference types="vitest/config" />
 import { defineConfig } from "vite";
+import { configDefaults } from "vitest/config";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
 
 export default defineConfig({
@@ -9,7 +11,13 @@ export default defineConfig({
     // tauri.conf.json points devUrl at this port, so fail instead of picking another one.
     port: 1420,
     strictPort: true,
-    watch: { ignored: ["**/src-tauri/**"] },
+    // .claude/worktrees holds the other checkouts of a parallel wave.
+    watch: { ignored: ["**/src-tauri/**", "**/.claude/**"] },
+  },
+  test: {
+    // Only this checkout's tests: a parallel wave's worktrees live under
+    // .claude/worktrees, inside the main checkout's folder.
+    exclude: [...configDefaults.exclude, ".claude/**"],
   },
   build: {
     // WebView2 is evergreen Chromium; no need to transpile down.

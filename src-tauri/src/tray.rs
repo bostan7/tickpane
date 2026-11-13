@@ -196,7 +196,8 @@ fn problem_label(name: &str, hotkey: &HotkeyStatus) -> Option<String> {
 /// how much is done, such as "Tickpane · 4 today, 1 overdue · 3 done", and
 /// after it whatever is not as it should be.
 fn tooltip(ui: &UiState) -> String {
-    let mut text = "Tickpane".to_string();
+    // "Tickpane test main" for a test copy, beside which the user's may run.
+    let mut text = crate::identity::display().to_string();
     if let Some(counts) = ui.counts {
         text.push_str(" · ");
         text.push_str(&due_summary(counts));
@@ -227,9 +228,13 @@ fn due_summary(counts: DueCounts) -> String {
         (0, overdue) => format!("{overdue} overdue"),
         (today, overdue) => format!("{today} today, {overdue} overdue"),
     };
-    match counts.done {
+    let done = match counts.done {
         0 => due,
         done => format!("{due} · {done} done"),
+    };
+    match counts.pending {
+        0 => done,
+        pending => format!("{done} · {pending} waiting to send"),
     }
 }
 
@@ -299,7 +304,7 @@ mod tests {
     }
 
     fn with_counts(today: u32, overdue: u32) -> UiState {
-        UiState { counts: Some(DueCounts { today, overdue, done: 0 }), ..ui(HotkeyState::Active, "Ctrl+Alt+T", None) }
+        UiState { counts: Some(DueCounts { today, overdue, done: 0, pending: 0 }), ..ui(HotkeyState::Active, "Ctrl+Alt+T", None) }
     }
 
     #[test]
@@ -314,13 +319,29 @@ mod tests {
 
     #[test]
     fn the_tooltip_says_how_much_is_done_once_something_is() {
-        let done = |today, overdue, done| UiState { counts: Some(DueCounts { today, overdue, done }), ..with_counts(0, 0) };
+        let done = |today, overdue, done| UiState { counts: Some(DueCounts { today, overdue, done, pending: 0 }), ..with_counts(0, 0) };
         assert_eq!(tooltip(&done(4, 1, 3)), "Tickpane · 4 today, 1 overdue · 3 done");
         assert_eq!(tooltip(&done(0, 0, 5)), "Tickpane · nothing due today · 5 done");
         assert_eq!(tooltip(&done(2, 0, 0)), "Tickpane · 2 today");
         // The page that sends no done count, as before, still works.
         let counts: DueCounts = serde_json::from_str(r#"{"today":1,"overdue":0}"#).unwrap();
         assert_eq!(counts.done, 0);
+    }
+
+    #[test]
+    fn the_tooltip_says_how_many_changes_wait_to_be_sent_after_the_done_count() {
+        let counts = |done, pending| UiState { counts: Some(DueCounts { today: 4, overdue: 1, done, pending }), ..with_counts(0, 0) };
+        assert_eq!(tooltip(&counts(3, 2)), "Tickpane · 4 today, 1 overdue · 3 done · 2 waiting to send");
+        assert_eq!(tooltip(&counts(0, 1)), "Tickpane · 4 today, 1 overdue · 1 waiting to send");
+        assert_eq!(tooltip(&counts(3, 0)), "Tickpane · 4 today, 1 overdue · 3 done");
+        // A page from before the queue sends no pending count.
+        let older: DueCounts = serde_json::from_str(r#"{"today":1,"overdue":0,"done":2}"#).unwrap();
+        assert_eq!(older.pending, 0);
+        // With every note too, it stays inside what Windows shows of a tooltip.
+        let mut busy = counts(12, 30);
+        busy.pin = PinStatus { mode: PinMode::Fallback, show_desktop: false };
+        busy.settings_problem = Some("The settings file could not be read.".into());
+        assert!(tooltip(&busy).chars().count() < 127, "{}", tooltip(&busy));
     }
 
     #[test]

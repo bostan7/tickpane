@@ -49,6 +49,7 @@
 # DevTools port open (see tools/cdp.mjs). Exits with 1 if a step or an
 # expectation fails.
 param(
+    [int]$ProcessId = 0,      # which tickpane process; default: this checkout's debug build
     [string]$Steps = '',
     [switch]$RealInput,
     [switch]$Disruptive,
@@ -155,8 +156,18 @@ public static class P {
 $WM_COMMAND = 0x0111; $WM_HOTKEY = 0x0312; $WM_WTSSESSION_CHANGE = 0x02B1
 $QUICK_ADD_ID = 1; $PEEK_ID = 3; $LOCK = 7; $UNLOCK = 8
 
-$proc = Get-Process -Name tickpane -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $proc) { 'tickpane is not running'; exit 1 }
+# Which copy to drive: -ProcessId; else the copy running from this checkout's
+# debug build (tools\rig.ps1 start); otherwise it stops.
+$checkoutExe = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri\target\debug\tickpane.exe'))
+$proc = $null
+if ($ProcessId) {
+    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $proc) { 'there is no process with id ' + $ProcessId; exit 1 }
+} else {
+    $mine = @(Get-CimInstance Win32_Process -Filter "Name='tickpane.exe'" | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $checkoutExe, 'OrdinalIgnoreCase') })
+    if ($mine.Count -gt 0) { $proc = Get-Process -Id $mine[0].ProcessId }
+}
+if (-not $proc) { 'no copy of this checkout is running (tools\rig.ps1 start); or pass -ProcessId'; exit 1 }
 if ($proc.Path -notlike '*\target\debug\*') { "this runs only against a debug build; the running copy is $($proc.Path)"; exit 1 }
 
 function Find-Own([string]$class, [string]$title) {

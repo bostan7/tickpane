@@ -6,7 +6,7 @@ use std::ptr::{null, null_mut};
 use windows_sys::Win32::Foundation::{ERROR_FILE_NOT_FOUND, ERROR_SUCCESS};
 use windows_sys::Win32::System::Registry::{
     RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW, RegOpenKeyExW, RegSetValueExW, HKEY,
-    HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_BINARY,
+    HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RRF_NOEXPAND, RRF_RT_REG_BINARY,
     RRF_RT_REG_DWORD, RRF_RT_REG_EXPAND_SZ, RRF_RT_REG_SZ,
 };
 
@@ -18,20 +18,36 @@ pub type Code = u32;
 /// The text of a value; `Ok(None)` when the key or the value is not there.
 pub fn read_string(key: &str, name: &str) -> Result<Option<String>, Code> {
     // Not expanded: `%NAME%` parts stay as they are written, and the size Windows reports is exact.
-    let Some(bytes) = read(key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND)? else {
+    let Some(bytes) = read(HKEY_CURRENT_USER, key, name, RRF_RT_REG_SZ | RRF_RT_REG_EXPAND_SZ | RRF_NOEXPAND)? else {
         return Ok(None);
     };
+    Ok(Some(text_of(&bytes)))
+}
+
+/// The text of a value under `HKEY_LOCAL_MACHINE` (read only), for the
+/// diagnostics report: the Windows version.
+pub fn read_machine_string(key: &str, name: &str) -> Result<Option<String>, Code> {
+    Ok(read(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_SZ | RRF_NOEXPAND)?.map(|bytes| text_of(&bytes)))
+}
+
+/// A number under `HKEY_LOCAL_MACHINE` (read only).
+pub fn read_machine_number(key: &str, name: &str) -> Result<Option<u32>, Code> {
+    let bytes = read(HKEY_LOCAL_MACHINE, key, name, RRF_RT_REG_DWORD)?;
+    Ok(bytes.and_then(|bytes| bytes.get(..4).map(|four| u32::from_le_bytes([four[0], four[1], four[2], four[3]]))))
+}
+
+fn text_of(bytes: &[u8]) -> String {
     let units: Vec<u16> = bytes.chunks_exact(2).map(|pair| u16::from_le_bytes([pair[0], pair[1]])).collect();
     let end = units.iter().position(|&unit| unit == 0).unwrap_or(units.len());
-    Ok(Some(String::from_utf16_lossy(&units[..end])))
+    String::from_utf16_lossy(&units[..end])
 }
 
 pub fn read_binary(key: &str, name: &str) -> Result<Option<Vec<u8>>, Code> {
-    read(key, name, RRF_RT_REG_BINARY)
+    read(HKEY_CURRENT_USER, key, name, RRF_RT_REG_BINARY)
 }
 
 pub fn read_number(key: &str, name: &str) -> Result<Option<u32>, Code> {
-    let bytes = read(key, name, RRF_RT_REG_DWORD)?;
+    let bytes = read(HKEY_CURRENT_USER, key, name, RRF_RT_REG_DWORD)?;
     Ok(bytes.and_then(|bytes| bytes.get(..4).map(|four| u32::from_le_bytes([four[0], four[1], four[2], four[3]]))))
 }
 
@@ -89,10 +105,10 @@ pub fn delete_value(key: &str, name: &str) -> Result<(), Code> {
 
 /// The bytes of a value of one of the given kinds; `Ok(None)` when the key or
 /// the value is not there.
-fn read(key: &str, name: &str, kinds: u32) -> Result<Option<Vec<u8>>, Code> {
+fn read(root: HKEY, key: &str, name: &str, kinds: u32) -> Result<Option<Vec<u8>>, Code> {
     let (key, name) = (win::wide(key), win::wide(name));
     let ask = |data: *mut u8, size: &mut u32| unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, key.as_ptr(), name.as_ptr(), kinds, null_mut(), data.cast(), size)
+        RegGetValueW(root, key.as_ptr(), name.as_ptr(), kinds, null_mut(), data.cast(), size)
     };
 
     // Once for the size, once for the data.
@@ -119,6 +135,14 @@ mod tests {
     use windows_sys::Win32::System::Registry::RegDeleteKeyW;
 
     /// Uses the real registry, in a key of its own that it removes again.
+    #[test]
+    fn the_windows_version_can_be_read() {
+        let key = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
+        assert!(read_machine_string(key, "ProductName").unwrap().is_some());
+        assert!(read_machine_number(key, "UBR").unwrap().is_some());
+        assert_eq!(read_machine_string(key, "No such value"), Ok(None));
+    }
+
     #[test]
     fn a_value_round_trips_and_a_missing_one_is_not_an_error() {
         let parent = r"Software\Tickpane tests";

@@ -1,6 +1,9 @@
 //! Notion pages as tasks: reading a page through the mapping, the filters
 //! that ask for open, changed and completed pages, the bodies that change or
-//! add a page, and the cursor the source hands the core.
+//! add a page, the search for a page an add made when its answer was lost,
+//! and the cursor the source hands the core.
+
+use std::collections::HashSet;
 
 use serde_json::{json, Map, Value};
 
@@ -19,6 +22,11 @@ pub const OVERLAP_MS: u64 = 2 * 60 * 1000;
 /// Notion's limit for one piece of rich text, in UTF-16 code units.
 const MAX_TITLE: usize = 2_000;
 const PAGE_SIZE: u32 = 100;
+/// The search for a page a lost add made asks for this many at a time:
+/// the newest come first, and the page wanted is almost always the first.
+pub const ADDED_PAGE_SIZE: u32 = 10;
+/// Notion's `created_time` is to the minute, rounded down.
+const MINUTE_MS: u64 = 60_000;
 
 /// Where the reads have got to: when the last full read was made (by this
 /// PC's clock) and from when changes are to be read (by Notion's).
@@ -439,6 +447,51 @@ pub fn create_body(task: &NewTask, mapping: &NotionMapping, offset_at: &dyn Fn(&
     }))
 }
 
+/// From when a page made by an add first tried at `since_ms` or later can
+/// show as created: Notion keeps `created_time` to the minute, rounded down,
+/// so from the start of that minute.
+pub fn added_since(since_ms: u64) -> u64 {
+    since_ms - since_ms % MINUTE_MS
+}
+
+/// One page of the search for the page an add of `text` may have made:
+/// pages named `text` exactly, created from `since_ms` on (to the minute),
+/// the newest first, a few at a time. `text` is the name as the add sends it.
+pub fn added_query_body(mapping: &NotionMapping, text: &str, since_ms: u64, cursor: Option<&str>) -> Value {
+    let mut body = json!({
+        "filter": { "and": [
+            { "property": mapping.title.id, "title": { "equals": text } },
+            { "timestamp": "created_time", "created_time": { "on_or_after": format_instant(added_since(since_ms)) } },
+        ] },
+        "sorts": [{ "timestamp": "created_time", "direction": "descending" }],
+        "page_size": ADDED_PAGE_SIZE,
+    });
+    if let Some(cursor) = cursor {
+        body["start_cursor"] = json!(cursor);
+    }
+    body
+}
+
+/// Whether two of Notion's ids are the same, with or without their dashes.
+pub fn same_notion_id(a: &str, b: &str) -> bool {
+    a.replace('-', "").eq_ignore_ascii_case(&b.replace('-', ""))
+}
+
+/// Of the pages that search found, in its order (the newest first), the one
+/// the add made: named `text` exactly (Notion's `equals` may be looser), made
+/// by this integration (`bot`, the id of `GET /v1/users/me`; not checked when
+/// it could not be read), none of the `known` tasks, and readable through the
+/// mapping. A page that is done or in the trash by now counts too: it was
+/// made, and must not be made again.
+pub fn added_page(pages: &[Value], mapping: &NotionMapping, text: &str, bot: Option<&str>, known: &HashSet<String>) -> Option<(Task, Option<NotionDate>)> {
+    pages
+        .iter()
+        .filter(|page| rich(value(page, &mapping.title.id).and_then(|value| value.get("title"))) == text)
+        .filter(|page| bot.is_none_or(|bot| page.pointer("/created_by/id").and_then(Value::as_str).is_some_and(|maker| same_notion_id(maker, bot))))
+        .filter_map(|page| task_of(page, mapping))
+        .find(|(task, _)| !known.contains(&task.id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -808,6 +861,68 @@ mod tests {
         assert!(cursor.full_due(cursor.full_ms + FULL_EVERY_MS));
         // A clock that went back cannot tell how old the last full read is.
         assert!(cursor.full_due(cursor.full_ms - 1));
+    }
+
+    #[test]
+    fn a_lost_add_is_looked_for_by_its_name_from_the_minute_it_may_have_been_made_newest_first() {
+        let (_, mapping) = tasks();
+        // Notion keeps created_time to the minute, rounded down: the window starts with that minute.
+        let at = parse_instant("2026-11-12T09:41:59Z").unwrap() + 999;
+        assert_eq!(format_instant(added_since(at)), "2026-11-12T09:41:00Z");
+        let whole = parse_instant("2026-11-12T09:41:00Z").unwrap();
+        assert_eq!(added_since(whole), whole);
+        assert_eq!(
+            added_query_body(&mapping, "Buy milk", at, None),
+            json!({
+                "filter": { "and": [
+                    { "property": "title", "title": { "equals": "Buy milk" } },
+                    { "timestamp": "created_time", "created_time": { "on_or_after": "2026-11-12T09:41:00Z" } }
+                ] },
+                "sorts": [{ "timestamp": "created_time", "direction": "descending" }],
+                "page_size": 10
+            })
+        );
+        assert_eq!(added_query_body(&mapping, "Buy milk", at, Some("c2"))["start_cursor"], "c2");
+        // The title property by its id, whatever it is called.
+        let (_, board) = board();
+        assert_eq!(added_query_body(&board, "Plan", at, None)["filter"]["and"][0]["property"], board.title.id.as_str());
+    }
+
+    fn made_by(id: &str, title: &str, maker: &str, done: bool) -> Value {
+        let mut made = page(id, rich(title), Value::Null, done, json!({}));
+        made["created_by"] = json!({ "object": "user", "id": maker });
+        made
+    }
+
+    #[test]
+    fn the_page_a_lost_add_made_is_the_newest_with_its_name_made_by_this_integration_and_not_known() {
+        let (_, mapping) = tasks();
+        let bot = "7d6b1c52-0d1e-4c43-9a4f-2b1c0e5a9f10";
+        let found = vec![
+            // The newest first, as the search sorts them.
+            made_by("p-user", "Buy milk", "0b1e7f3c-1111-4c43-9a4f-2b1c0e5a9f10", false),
+            made_by("p-known", "Buy milk", bot, false),
+            made_by("p-case", "buy milk", bot, false),
+            made_by("p-space", "Buy milk ", bot, false),
+            made_by("p-lost", "Buy milk", &bot.replace('-', "").to_uppercase(), true),
+            made_by("p-older", "Buy milk", bot, false),
+        ];
+        let known: HashSet<String> = ["p-known".to_string()].into();
+        let (task, date) = added_page(&found, &mapping, "Buy milk", Some(bot), &known).unwrap();
+        // Done by now still counts: it was made.
+        assert_eq!((task.id.as_str(), task.content.as_str(), task.checked), ("p-lost", "Buy milk", true));
+        assert_eq!(date, None);
+        // Not made by this integration, known already, or another name: none of them.
+        assert!(added_page(&found[..4], &mapping, "Buy milk", Some(bot), &known).is_none());
+        assert!(added_page(&found, &mapping, "Buy bread", Some(bot), &known).is_none());
+        // When the integration's id could not be read, the maker is not looked at.
+        assert_eq!(added_page(&found, &mapping, "Buy milk", None, &known).unwrap().0.id, "p-user");
+        // A page that has no creator is not one this integration made.
+        let mut anonymous = made_by("p-anon", "Buy milk", bot, false);
+        anonymous.as_object_mut().unwrap().remove("created_by");
+        assert!(added_page(&[anonymous], &mapping, "Buy milk", Some(bot), &HashSet::new()).is_none());
+        assert!(added_page(&[json!({ "object": "list" })], &mapping, "Buy milk", None, &HashSet::new()).is_none());
+        assert!(same_notion_id("1429989f-e8ac-4eff-bc8f-57f56486db54", "1429989FE8AC4EFFBC8F57F56486DB54") && !same_notion_id("a", "b"));
     }
 
     #[test]

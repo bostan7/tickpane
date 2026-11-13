@@ -23,19 +23,20 @@ const RUN_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Run";
 /// under Settings > Apps > Startup. The entry itself stays in `RUN_KEY`.
 const APPROVED_KEY: &str = r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
 
-/// The name of the entry. The installer writes and removes the same one
-/// (src-tauri/installer/hooks.nsh).
+/// The name of the entry, which `identity::run_value` gives a build without
+/// a test identity. The installer writes and removes the same one
+/// (src-tauri/installer/hooks.nsh); the tests hold both to it.
+#[cfg(test)]
 const ENTRY: &str = "Tickpane";
 /// The entry of a test run against a mock API, which never touches the real
 /// one, and of the installer's test build.
+#[cfg(test)]
 const MOCK_ENTRY: &str = "Tickpane (mock API)";
 
+/// `ENTRY`, `MOCK_ENTRY` in a test run, or a debug build's test identity's
+/// own name (identity.rs), such as "Tickpane test main (mock API)".
 fn entry_name() -> &'static str {
-    if source::mock_mode() {
-        MOCK_ENTRY
-    } else {
-        ENTRY
-    }
+    crate::identity::run_value(source::mock_mode())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -250,6 +251,13 @@ mod tests {
         let test_hooks = include_str!("../../tools/installer-test/hooks.nsh");
         assert!(test_hooks.contains(&format!(r#"!define TICKPANE_RUN_VALUE "{MOCK_ENTRY}""#)));
         assert_ne!(ENTRY, MOCK_ENTRY);
+        // A build without a test identity (the installer's builds) reads those
+        // names; a test identity's are its own and never these.
+        assert_eq!(crate::identity::entry_prefix(None, false), ENTRY);
+        assert_eq!(crate::identity::entry_prefix(None, true), MOCK_ENTRY);
+        let main = crate::identity::Identity::new("main");
+        assert_ne!(crate::identity::entry_prefix(main.as_ref(), false), ENTRY);
+        assert_ne!(crate::identity::entry_prefix(main.as_ref(), true), MOCK_ENTRY);
     }
 
     #[test]

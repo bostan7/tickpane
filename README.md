@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.11.0" src="https://img.shields.io/badge/version-0.11.0-2F7BFF">
+  <img alt="Version 0.12.0" src="https://img.shields.io/badge/version-0.12.0-2F7BFF">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E">
   <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
@@ -85,9 +85,22 @@ Also: five views (Today, Upcoming, All projects, a project, a Todoist filter),
 reschedule and edit in place, move everything overdue to today in one go, full
 keyboard control while peeking, and an offline copy when the internet drops.
 
+- **Changes made offline are kept.** Tick, add or edit a task with no internet
+  and it shows at once, with a small clock and "2 waiting to send" at the
+  bottom. Everything is sent in order when your service is back, even after a
+  restart, and nothing newer is overwritten.
+- **Back up and restore.** One file holds your settings, Notion mapping,
+  calendars and skins. It never holds a sign-in or a token.
+- **Diagnostics without telemetry.** A log stays on your PC, and **Copy
+  diagnostics** in Settings gives you a report with no task names and no
+  secrets to paste into a bug report. Nothing is ever sent for you.
+- **Several monitors.** The widget remembers its place for each arrangement of
+  monitors and comes back to it, and moves to the main monitor if its own is
+  unplugged.
+
 ## Install
 
-1. Download `Tickpane_0.11.0_x64-setup.exe` from
+1. Download `Tickpane_0.12.0_x64-setup.exe` from
    [Releases](https://github.com/bostan7/tickpane/releases/latest).
 2. Run it. It installs for your Windows account only, with no administrator
    rights, and can start Tickpane with Windows.
@@ -101,7 +114,7 @@ keyboard control while peeking, and an offline copy when the internet drops.
 
 The setup file is not code-signed yet, so Windows SmartScreen may stop a
 downloaded copy. Click **More info**, check that the app is
-`Tickpane_0.11.0_x64-setup.exe` from "Unknown publisher", and click **Run
+`Tickpane_0.12.0_x64-setup.exe` from "Unknown publisher", and click **Run
 anyway**. If Smart App Control is on, Windows blocks unsigned programs entirely.
 See the [install guide](docs/install.md#windows-protected-your-pc) for details.
 

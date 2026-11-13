@@ -6,18 +6,22 @@ compile_error!("Tickpane only runs on Windows.");
 
 mod app;
 mod autostart;
+mod backup;
 mod calendar;
 mod credentials;
 mod desktop_pin;
+mod diagnostics;
 mod effects;
 mod geometry;
 mod google;
 mod hotkey;
+mod identity;
 mod links;
 mod notion;
 mod quick_add;
 mod registry;
 mod reminders;
+mod report;
 mod settings;
 mod settings_window;
 mod skins;
@@ -506,6 +510,19 @@ async fn restore_task(app: AppHandle, key: String) -> Result<(), String> {
     engine.restore(&app, key).await
 }
 
+/// The changes waiting to be sent to the source in use, oldest first.
+#[tauri::command]
+fn get_pending(app: AppHandle) -> Vec<sync::PendingItem> {
+    app.state::<SyncEngine>().pending_items()
+}
+
+/// Drops one waiting change; the tasks are sent to the page again without
+/// it. The error is a message for the user.
+#[tauri::command]
+fn discard_pending(app: AppHandle, id: String) -> Result<(), String> {
+    app.state::<SyncEngine>().discard_pending(&app, &id)
+}
+
 /// Whether Windows starts Tickpane when the user signs in, read from the registry.
 #[tauri::command]
 fn get_autostart() -> autostart::Autostart {
@@ -603,6 +620,18 @@ fn dismiss_skin_notice(app: AppHandle) {
 }
 
 fn main() {
+    // Which copy this is, before anything uses a name, a folder or the
+    // single-instance key: a debug build's test identity has its own
+    // identifier and names (identity.rs).
+    let mut context = tauri::generate_context!();
+    identity::settle(context.config_mut());
+    // For tools/rig.ps1: prints them and exits, before anything starts and
+    // without reaching a copy that is running.
+    if std::env::args().any(|arg| arg == identity::SWITCH) {
+        identity::print(context.config(), &credentials::removal_targets(true));
+        std::process::exit(0);
+    }
+
     // Before anything else starts, and without passing it to a copy that is
     // running: the uninstaller has closed that copy by now.
     if std::env::args().any(|arg| arg == REMOVE_TOKEN_SWITCH) {
@@ -671,6 +700,8 @@ fn main() {
             get_done_today,
             refresh_done_today,
             restore_task,
+            get_pending,
+            discard_pending,
             get_autostart,
             set_autostart,
             glass_note,
@@ -685,7 +716,13 @@ fn main() {
             pick_skin_file,
             remove_skin,
             open_skins_folder,
-            dismiss_skin_notice
+            dismiss_skin_notice,
+            report::diagnostics_report,
+            report::open_log_folder,
+            backup::export_backup,
+            backup::pick_backup,
+            backup::preview_backup,
+            backup::apply_backup
         ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {
@@ -701,7 +738,7 @@ fn main() {
                 }
             }
         })
-        .build(tauri::generate_context!())
+        .build(context)
         .expect("failed to start Tickpane")
         .run(|app, event| match event {
             // Stay alive in the tray when no window is open. `code` is only set
@@ -716,8 +753,10 @@ fn main() {
             // message (WM_ENDSESSION) into this event, and Windows waits for
             // it to return before it ends the program.
             RunEvent::Exit => {
+                diagnostics::info("app", "exit");
                 if let Some(engine) = app.try_state::<SyncEngine>() {
-                    // Tasks ticked in the last few seconds are still waiting out their Undo window.
+                    // Tasks ticked in the last few seconds are still waiting out their
+                    // Undo window: they join the queue file first, then go out.
                     engine.finish_closes();
                     engine.flush();
                 }
@@ -770,8 +809,19 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         cache_dir.push("mock");
     }
 
+    // The local log (diagnostics.rs), beside the caches: machine-local, never sent anywhere.
+    diagnostics::init(&cache_dir.join("logs"));
+    diagnostics::info("app", &format!("started {} ({})", env!("CARGO_PKG_VERSION"), if source::mock_mode() { "test run against stand-ins" } else { "release data" }));
+
     let settings_path = config_dir.join("settings.json");
+    let first_run = !settings_path.exists();
     let mut loaded = settings::load(&settings_path);
+    if first_run && identity::current().is_some() {
+        // A test copy starts without hotkeys, so that it never holds the
+        // user's: theirs may run beside it, or start after it (identity.rs).
+        loaded.settings.hotkey.clear();
+        loaded.settings.peek_hotkey.clear();
+    }
     if let Some(problem) = &loaded.problem {
         eprintln!("settings: {problem}");
     }

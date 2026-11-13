@@ -1,7 +1,8 @@
 <script lang="ts">
   import { slide } from "svelte/transition";
-  import type { Capabilities, TaskEdit } from "../lib/backend";
+  import type { Capabilities, PendingMark, TaskEdit } from "../lib/backend";
   import { parseDue, type Day } from "../lib/dates";
+  import { pendingMarkTitle, rowActions } from "../lib/pending";
   import { shownLevel, showsDescription } from "../lib/source";
   import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task } from "../lib/todoist";
   import type { Row, SubtaskRow } from "../lib/views";
@@ -28,7 +29,10 @@
     oncompletesubtask,
     onopenlink,
     onopentask,
+    pending = null,
   }: {
+    /** A change to this task is waiting to be sent: a small mark shows. */
+    pending?: PendingMark | null;
     row: Row;
     today: Day;
     /** The day the calendar's weeks start on, 0 (Sunday) to 6. */
@@ -57,12 +61,14 @@
 
   const level = $derived(shownLevel(priorityLevel(row.task), caps));
   const text = $derived(plainText(row.task.content));
-  const completable = $derived(isCompletable(row.task));
+  /** A task still waiting to be added has no tick, no editor and no schedule buttons until it is sent. */
+  const allowed = $derived(rowActions(row.task.id));
+  const completable = $derived(isCompletable(row.task) && allowed.tick);
   const described = $derived(showsDescription(row.task, caps));
   const labels = $derived(caps.labels ? row.task.labels : []);
   const subtaskCount = $derived(caps.subtasks ? row.subtasks : 0);
   const repeats = $derived(caps.repeating && (row.due?.recurring ?? false));
-  const hasMeta = $derived(row.due !== null || row.project !== null || labels.length > 0 || subtaskCount > 0 || described);
+  const hasMeta = $derived(pending !== null || row.due !== null || row.project !== null || labels.length > 0 || subtaskCount > 0 || described);
 
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   // A ticked task folds away rather than blinking out.
@@ -88,17 +94,25 @@
   bind:this={element}
   out:slide={{ duration: leave }}
 >
-  {#if expanded === "edit"}
+  {#if expanded === "edit" && allowed.edit}
     <TaskEditor task={row.task} {today} {weekStart} {projects} {caps} {onsave} onclose={() => onexpand("none")} />
   {:else}
     <div class="line">
       <Tick {level} label={text} {completable} {oncomplete} />
 
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="text" ondblclick={() => onexpand("edit")}>
+      <div class="text" ondblclick={() => allowed.edit && onexpand("edit")}>
         <p class="content" title={details ? undefined : text}>{text}</p>
         {#if hasMeta}
           <p class="meta">
+            {#if pending}
+              <span class="pending" title={pendingMarkTitle(sourceName)}>
+                <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" role="img" aria-label={pendingMarkTitle(sourceName)}>
+                  <circle cx="8" cy="8" r="6.2" />
+                  <path d="M8 4.6V8l2.2 1.4" />
+                </svg>
+              </span>
+            {/if}
             {#if row.due}
               <span class="due" class:overdue={row.due.overdue}>
                 {#if repeats}
@@ -149,6 +163,7 @@
         {/if}
       </div>
 
+      {#if allowed.edit}
       <div class="actions" class:pinned={expanded === "schedule"}>
         <button
           class="action"
@@ -176,9 +191,10 @@
           </svg>
         </button>
       </div>
+      {/if}
     </div>
 
-    {#if expanded === "schedule"}
+    {#if expanded === "schedule" && allowed.edit}
       <!-- The calendar has its own use for the arrow keys. -->
       <div class="schedule" data-keys="own">
         <DuePicker day={parseDue(row.task.due)?.day ?? null} {today} {weekStart} onpick={onreschedule} />
@@ -264,6 +280,10 @@
     gap: 4px;
     min-width: 0;
     white-space: nowrap;
+  }
+
+  .pending {
+    color: var(--pending-mark);
   }
 
   .due.overdue {

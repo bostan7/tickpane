@@ -11,6 +11,7 @@
 #             ticked task to Todoist and closes the widget.
 param(
     [Parameter(Mandatory = $true)][ValidateSet('lock', 'move', 'display', 'blur', 'ui', 'endsession')][string]$Mode,
+    [int]$ProcessId = 0,      # which tickpane process; default: this checkout's debug build
     [string]$Shot = '',
     # For -Mode ui: steps separated by ';' -
     #   invoke:<name>  press the button or menu item with that accessible name
@@ -55,8 +56,38 @@ public static class U {
 
 [void][U]::SetThreadDpiAwarenessContext([IntPtr](-4))
 
-$proc = Get-Process -Name tickpane -ErrorAction SilentlyContinue | Select-Object -First 1
-if (-not $proc) { 'tickpane is not running'; return }
+# Reads the test identity baked into a debug build (see tools\rig.ps1). A build
+# that does not contain "--test-identity" is never run with it (an old build
+# would start a full copy on the user's real token): $null. One that does is run
+# with closed mock addresses in its environment and stopped after 10 s.
+function Get-ExeTestIdentity([string]$Path) {
+    if (-not (Test-Path -LiteralPath $Path)) { return $null }
+    $text = [System.Text.Encoding]::Latin1.GetString([System.IO.File]::ReadAllBytes($Path))
+    if (-not $text.Contains('--test-identity', [StringComparison]::Ordinal)) { return $null }
+    $psi = [System.Diagnostics.ProcessStartInfo]::new($Path)
+    $psi.ArgumentList.Add('--test-identity')
+    $psi.UseShellExecute = $false; $psi.CreateNoWindow = $true
+    $psi.RedirectStandardOutput = $true; $psi.RedirectStandardError = $true
+    foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE') { $psi.Environment[$v] = 'http://127.0.0.1:9' }
+    $proc0 = [System.Diagnostics.Process]::Start($psi)
+    $out0 = $proc0.StandardOutput.ReadToEndAsync()
+    [void]$proc0.StandardError.ReadToEndAsync()
+    if (-not $proc0.WaitForExit(10000)) { try { $proc0.Kill($true) } catch {}; return $null }
+    $line0 = ($out0.GetAwaiter().GetResult() -split "`r?`n" | Where-Object { $_.Trim() } | Select-Object -First 1)
+    try { return ($line0 | ConvertFrom-Json) } catch { return $null }
+}
+# Which copy to drive: -ProcessId; else the copy running from this checkout's
+# debug build (tools\rig.ps1 start); otherwise it stops.
+$checkoutExe = [System.IO.Path]::GetFullPath((Join-Path (Split-Path -Parent $PSScriptRoot) 'src-tauri\target\debug\tickpane.exe'))
+$proc = $null
+if ($ProcessId) {
+    $proc = Get-Process -Id $ProcessId -ErrorAction SilentlyContinue
+    if (-not $proc) { 'there is no process with id ' + $ProcessId; return }
+} else {
+    $mine = @(Get-CimInstance Win32_Process -Filter "Name='tickpane.exe'" | Where-Object { $_.ExecutablePath -and [string]::Equals($_.ExecutablePath, $checkoutExe, 'OrdinalIgnoreCase') })
+    if ($mine.Count -gt 0) { $proc = Get-Process -Id $mine[0].ProcessId }
+}
+if (-not $proc) { 'no copy of this checkout is running (tools\rig.ps1 start); or pass -ProcessId'; return }
 
 $widget = [IntPtr]::Zero
 $sentinel = [IntPtr]::Zero
@@ -67,10 +98,20 @@ foreach ($h in [U]::Order()) {
 }
 if ($widget -eq [IntPtr]::Zero) { 'widget window not found'; return }
 
-# A debug build is taken to be a test run against the mock API, which keeps its
-# settings in a folder of its own (see setup in src-tauri/src/main.rs).
-$settingsFolder = if ($proc.Path -like '*\target\debug\*') { 'com.bostan7.tickpane\mock' } else { 'com.bostan7.tickpane' }
-$settingsPath = "$env:APPDATA\$settingsFolder\settings.json"
+# This checkout's debug build keeps its mock settings in the test identity's
+# folder (rig.json from tools\rig.ps1, else the exe's own --test-identity).
+# Any other copy gets the old guess: debug builds 'com.bostan7.tickpane\mock'.
+$mockConfig = $null
+if ([string]::Equals($proc.Path, $checkoutExe, 'OrdinalIgnoreCase')) {
+    $rigFile = Join-Path (Split-Path -Parent $PSScriptRoot) '.tickpane-test\rig.json'
+    if (Test-Path -LiteralPath $rigFile) { try { $mockConfig = (Get-Content -LiteralPath $rigFile -Raw | ConvertFrom-Json).identity.mockConfigFolder } catch {} }
+    if (-not $mockConfig) { $idn = Get-ExeTestIdentity $proc.Path; if ($idn) { $mockConfig = $idn.mockConfigFolder } }
+}
+if ($mockConfig) { $settingsPath = Join-Path $mockConfig 'settings.json' }
+else {
+    $settingsFolder = if ($proc.Path -like '*\target\debug\*') { 'com.bostan7.tickpane\mock' } else { 'com.bostan7.tickpane' }
+    $settingsPath = "$env:APPDATA\$settingsFolder\settings.json"
+}
 $noZ = 0x0004 -bor 0x0010          # SWP_NOZORDER | SWP_NOACTIVATE
 
 function Get-Rect {

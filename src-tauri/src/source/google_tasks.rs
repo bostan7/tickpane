@@ -8,8 +8,18 @@
 //! included, so that they leave. Every write needs the list of its task, which
 //! an index in memory keeps, filled by every read and every answer. Each
 //! change is one request.
+//!
+//! How nothing is done twice when an answer is lost (the queue sends again):
+//! Google Tasks takes no request id. Name, notes, date and status changes are
+//! PATCHes that set values, so making one again is harmless; a move sent
+//! again finds the task in its new list already, which the queue checks
+//! first (`sync::queue::resolve`) and which `make` sends nothing for. An add
+//! whose answer was lost may have made its task: before it is sent again,
+//! `find_added` looks in its list for that task (named the same, due the same
+//! day if a date was given, updated since a little before the first attempt,
+//! not known yet, the newest) and it is taken instead.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -31,6 +41,8 @@ const MAX_PAGES_FULL: usize = 50;
 const MAX_PAGES_CHANGES: usize = 10;
 /// One list's completed tasks: at most this many pages of 100.
 const MAX_PAGES_COMPLETED: usize = 5;
+/// The tasks of a list updated since a lost add was first tried: at most this many pages of 100.
+const MAX_PAGES_ADDED: usize = 10;
 /// Changes are read from this long before Google's clock said the last read began.
 const SINCE_MARGIN_MS: u64 = 5_000;
 /// Without Google's clock, from this long before the PC's.
@@ -143,6 +155,24 @@ fn target(change: &ChangeKind) -> &str {
 
 fn task_path(list: &str, task: &str) -> String {
     format!("lists/{}/tasks/{}", segment(list), segment(task))
+}
+
+/// The list an add puts its task in: the one asked for, or Google's default
+/// one (`None`). The error, a sentence: that is no list's id.
+fn list_to_add_to(task: &NewTask) -> Result<Option<&str>, String> {
+    let list = task.project_id.as_deref().map(str::trim).filter(|list| !list.is_empty());
+    if list.is_some_and(|list| !plausible_id(list)) {
+        return Err("That is not a Google Tasks list.".to_string());
+    }
+    Ok(list)
+}
+
+/// The address of the tasks of a list, or of Google's default list.
+fn tasks_of(list: Option<&str>) -> String {
+    match list {
+        Some(list) => format!("lists/{}/tasks", segment(list)),
+        None => "lists/@default/tasks".to_string(),
+    }
 }
 
 impl GoogleTasksSource {
@@ -319,6 +349,37 @@ impl GoogleTasksSource {
         let task = tasks::task_of(value, list)?;
         self.memo().index.insert(task.id.clone(), known(&task, value));
         Some(task)
+    }
+
+    /// The list of a task an add made, which Google's answer does not name:
+    /// its own link does, else the list asked for (`asked`), else the default
+    /// one, which is the first.
+    fn placed(&self, value: &Value, asked: Option<&str>) -> Option<String> {
+        tasks::list_from_self_link(value).or(asked.map(str::to_string)).or_else(|| self.memo().lists.first().cloned())
+    }
+
+    /// Looks in the list the add went to for the task it made, updated from
+    /// a little before `since_ms` on and not `known`.
+    async fn added(&self, secret: &str, task: &NewTask, since_ms: u64, known: &HashSet<String>) -> Result<Option<Task>, ApiError> {
+        Self::allowed(secret)?;
+        // An add refused before it is sent made nothing.
+        let title = task.text.trim();
+        let Ok(list) = list_to_add_to(task) else { return Ok(None) };
+        if tasks::check_title(title).is_err() {
+            return Ok(None);
+        }
+        let items = match self.pages(secret, &tasks_of(list), &tasks::added_query(since_ms), MAX_PAGES_ADDED).await {
+            Ok((items, _, _)) => items,
+            // The list is gone, and what was added to it with it.
+            Err(failure) if failure.status() == Some(404) => return Ok(None),
+            Err(failure) => return Err(failure.into_api(Api::Tasks)),
+        };
+        let Some(item) = tasks::added_item(&items, title, task.due.as_ref(), known) else { return Ok(None) };
+        Ok(match self.placed(item, list) {
+            Some(list) => self.remember(item, &list),
+            // Made, though no list can be named for it: taken all the same, so that it is not made again.
+            None => tasks::task_of(item, "").map(|found| Task { project_id: None, ..found }),
+        })
     }
 
     /// Makes one change; the tasks as Google answered.
@@ -525,26 +586,28 @@ impl Source for GoogleTasksSource {
         Box::pin(async move { self.make_all(secret, changes).await.map(|(_, refused)| refused) })
     }
 
-    /// A task in the given list, or in Google's default one.
-    fn add<'a>(&'a self, secret: &'a str, task: NewTask) -> Fut<'a, Result<Option<Task>, ApiError>> {
+    /// A task in the given list, or in Google's default one. Google Tasks
+    /// takes no key that would keep a task from being made twice; the key is
+    /// not sent. `find_added` looks for a task an attempt made.
+    fn add<'a>(&'a self, secret: &'a str, task: NewTask, _key: &'a str) -> Fut<'a, Result<Option<Task>, ApiError>> {
         Box::pin(async move {
             Self::allowed(secret)?;
             let refused = |message: String| ApiError::Rejected { status: 400, message };
             let body = tasks::insert_body(task.text.trim(), task.due.as_ref()).map_err(refused)?;
-            let list = task.project_id.as_deref().map(str::trim).filter(|list| !list.is_empty());
-            if list.is_some_and(|list| !plausible_id(list)) {
-                return Err(refused("That is not a Google Tasks list.".to_string()));
-            }
-            let path = match list {
-                Some(list) => format!("lists/{}/tasks", segment(list)),
-                None => "lists/@default/tasks".to_string(),
-            };
-            let answer = http::call(&self.auth, secret, Api::Tasks, Method::Post, &path, Some(body)).await.map_err(|failure| failure.into_api(Api::Tasks))?;
-            // The answer does not name its list: its own link does, else the
-            // list asked for, else the default one, which is the first.
-            let list = tasks::list_from_self_link(&answer.body).or(list.map(str::to_string)).or_else(|| self.memo().lists.first().cloned());
-            Ok(list.and_then(|list| self.remember(&answer.body, &list)))
+            let list = list_to_add_to(&task).map_err(refused)?;
+            let answer = http::call(&self.auth, secret, Api::Tasks, Method::Post, &tasks_of(list), Some(body)).await.map_err(|failure| failure.into_api(Api::Tasks))?;
+            Ok(self.placed(&answer.body, list).and_then(|list| self.remember(&answer.body, &list)))
         })
+    }
+
+    /// The task an add whose answer was lost made, if it did: in the list the
+    /// add went to (`@default` when it named none), the task updated last
+    /// from half a minute before `since_ms` on (the PC's clock may be ahead of
+    /// Google's), named as the add names it, due on its date when it gave one,
+    /// and not `known`. One read of that list's tasks updated since, page
+    /// after page, completed and hidden ones included, deleted ones not.
+    fn find_added<'a>(&'a self, secret: &'a str, task: &'a NewTask, since_ms: u64, known: &'a HashSet<String>) -> Fut<'a, Result<Option<Task>, ApiError>> {
+        Box::pin(self.added(secret, task, since_ms, known))
     }
 
     /// Google Tasks has no filters; the pages offer none for it.
@@ -714,7 +777,7 @@ mod tests {
         assert!(setup(run(source.check(&secret)).map(|_| ())));
         assert!(setup(run(source.sync(&secret, FULL_SYNC_TOKEN)).map(|_| ())));
         assert!(setup(run(source.apply(&secret, "*", &[Change::close("t1")])).map(|_| ())));
-        assert!(setup(run(source.add(&secret, NewTask { text: "x".into(), due: None, project_id: None })).map(|_| ())));
+        assert!(setup(run(source.add(&secret, NewTask { text: "x".into(), due: None, project_id: None }, "key")).map(|_| ())));
         assert!(setup(run(source.completed_between(&secret, 0, 1)).map(|_| ())));
         assert!(script.sent().is_empty());
         assert!(matches!(run(source.filter(&secret, "today")), Err(ApiError::Rejected { status: 400, message }) if message == "Google Tasks has no filters."));
@@ -997,19 +1060,78 @@ mod tests {
             .on(Method::Post, "/tasks/v1/lists/@default/tasks", vec![made("l1"), script::ok(item("n2", "No link"))]);
         let (source, script, secret) = source(script);
         let day = DueInput { date: "2026-11-13".into(), timezone: None, string: None, lang: None, is_recurring: false };
-        let added = run(source.add(&secret, NewTask { text: " Buy milk ".into(), due: Some(day), project_id: Some("l2".into()) })).unwrap().unwrap();
+        let added = run(source.add(&secret, NewTask { text: " Buy milk ".into(), due: Some(day), project_id: Some("l2".into()) }, "key")).unwrap().unwrap();
         assert_eq!((added.id.as_str(), added.project_id.as_deref(), added.due.as_ref().map(|due| due.date.as_str())), ("n1", Some("l2"), Some("2026-11-13")));
-        let to_default = run(source.add(&secret, NewTask { text: "Buy milk".into(), due: None, project_id: None })).unwrap().unwrap();
+        let to_default = run(source.add(&secret, NewTask { text: "Buy milk".into(), due: None, project_id: None }, "key")).unwrap().unwrap();
         assert_eq!(to_default.project_id.as_deref(), Some("l1"));
         // No link and no list known: the task is added, but cannot be placed.
-        assert_eq!(run(source.add(&secret, NewTask { text: "No link".into(), due: None, project_id: None })).unwrap(), None);
+        assert_eq!(run(source.add(&secret, NewTask { text: "No link".into(), due: None, project_id: None }, "key")).unwrap(), None);
         let sent: Vec<_> = script.sent().into_iter().filter(|sent| sent.method == Method::Post && sent.path.starts_with(L)).collect();
         assert_eq!(sent[0].json, Some(json!({ "title": "Buy milk", "due": "2026-11-13T00:00:00.000Z" })));
         assert_eq!(sent[1].path, "/tasks/v1/lists/@default/tasks");
         assert_eq!(sent[1].json, Some(json!({ "title": "Buy milk" })));
-        assert!(matches!(run(source.add(&secret, NewTask { text: "x".repeat(1_025), due: None, project_id: None })), Err(ApiError::Rejected { status: 400, .. })));
+        assert!(matches!(run(source.add(&secret, NewTask { text: "x".repeat(1_025), due: None, project_id: None }, "key")), Err(ApiError::Rejected { status: 400, .. })));
         // The task added lately is known to the index, for its link.
         assert_eq!(source.task_link("n1", false).unwrap(), "https://tasks.google.com/task/n1");
+    }
+
+    #[test]
+    fn a_lost_add_is_looked_for_in_its_list_among_the_tasks_updated_since() {
+        let updated = |mut value: Value, at: &str, list: &str| {
+            value["updated"] = json!(at);
+            value["selfLink"] = json!(format!("https://www.googleapis.com/tasks/v1/lists/{list}/tasks/{}", value["id"].as_str().unwrap()));
+            value
+        };
+        let script = Script::new()
+            .on(
+                Method::Get,
+                "/tasks/v1/lists/l2/tasks",
+                vec![
+                    page(vec![updated(item("n-known", "Buy milk"), "2026-11-12T09:45:00.000Z", "l2"), updated(item("n-old", "Buy milk"), "2026-11-12T09:41:10.000Z", "l2")], Some("p2")),
+                    page(vec![updated(item("n-lost", "Buy milk"), "2026-11-12T09:42:00.000Z", "l2")], None),
+                    script::error(404, "notFound", "Task list not found."),
+                    script::error(503, "backendError", "Try later"),
+                ],
+            )
+            .on(Method::Get, "/tasks/v1/lists/@default/tasks", vec![page(vec![updated(item("n-mine", "Buy milk"), "2026-11-12T09:42:00.000Z", "l1")], None), page(vec![], None)]);
+        let (source, script, secret) = source(script);
+        let since = crate::source::model::parse_instant("2026-11-12T09:41:30Z").unwrap();
+        let known: HashSet<String> = ["n-known".to_string()].into();
+        let to_l2 = NewTask { text: " Buy milk ".into(), due: None, project_id: Some("l2".into()) };
+
+        // The one updated last that is not known, over two pages; kept in the index for its link.
+        let found = run(source.find_added(&secret, &to_l2, since, &known)).unwrap().unwrap();
+        assert_eq!((found.id.as_str(), found.content.as_str(), found.project_id.as_deref()), ("n-lost", "Buy milk", Some("l2")));
+        assert_eq!(source.task_link("n-lost", false).unwrap(), "https://tasks.google.com/task/n-lost");
+        let query = "maxResults=100&showCompleted=true&showHidden=true&showDeleted=false&updatedMin=2026-11-12T09%3A41%3A00Z";
+        assert_eq!(api(&script), [format!("Get {L}lists/l2/tasks?{query}"), format!("Get {L}lists/l2/tasks?{query}&pageToken=p2")]);
+        // The list is gone: nothing can have been made in it. Google unavailable: tried again later.
+        assert_eq!(run(source.find_added(&secret, &to_l2, since, &known)).unwrap(), None);
+        assert!(matches!(run(source.find_added(&secret, &to_l2, since, &known)), Err(ApiError::Server(_))));
+
+        // No list named: Google's default one, as the add does, and the list from the task's own link.
+        let to_default = NewTask { text: "Buy milk".into(), due: None, project_id: Some("  ".into()) };
+        let found = run(source.find_added(&secret, &to_default, since, &HashSet::new())).unwrap().unwrap();
+        assert_eq!((found.id.as_str(), found.project_id.as_deref()), ("n-mine", Some("l1")));
+        assert_eq!(api(&script).last().unwrap(), &format!("Get {L}lists/@default/tasks?{query}"));
+        assert_eq!(run(source.find_added(&secret, &to_default, since, &HashSet::new())).unwrap(), None);
+
+        // An add refused before it is sent made nothing: nothing is asked.
+        let asked = api(&script).len();
+        for refused in [NewTask { text: "Buy milk".into(), due: None, project_id: Some("a list".into()) }, NewTask { text: "x".repeat(1_025), due: None, project_id: None }] {
+            assert_eq!(run(source.find_added(&secret, &refused, since, &HashSet::new())).unwrap(), None);
+        }
+        assert_eq!(api(&script).len(), asked);
+    }
+
+    #[test]
+    fn looking_for_a_lost_add_needs_tasks_allowed_and_a_connection() {
+        let task = NewTask { text: "Buy milk".into(), due: None, project_id: None };
+        let (calendar_only, script, secret) = source_with(Script::new(), CALENDAR_LIST_SCOPE);
+        assert!(matches!(run(calendar_only.find_added(&secret, &task, 0, &HashSet::new())), Err(ApiError::Setup(_))));
+        assert!(script.sent().is_empty());
+        let (offline, _, secret) = source(Script::new().on_results(Method::Get, "/tasks/v1/lists/@default/tasks", vec![Err("no connection".into())]));
+        assert!(matches!(run(offline.find_added(&secret, &task, 0, &HashSet::new())), Err(ApiError::Network(reason)) if reason == "no connection"));
     }
 
     #[test]

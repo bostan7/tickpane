@@ -25,6 +25,7 @@ use tokio::sync::Notify;
 use windows_sys::Win32::Foundation::SYSTEMTIME;
 use windows_sys::Win32::System::Time::{GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTimeEx, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID};
 
+use crate::diagnostics;
 use crate::google::calendar::{self as wire, CalendarEvent, CalendarInfo, EventsRead, KnownCalendar, Shown, StoredEvent, Window};
 use crate::google::http::{not_allowed_sentence, Api};
 use crate::google::{sentence, GoogleAuth, GOOGLE_SIGNED_OUT};
@@ -315,6 +316,18 @@ fn kind_of(error: &ApiError) -> String {
     }
 }
 
+/// The kind of an error in a word, for the log: never its text.
+fn error_word(error: &ApiError) -> &'static str {
+    match error {
+        ApiError::Unauthorized => "unauthorized",
+        ApiError::RateLimited(_) => "rate-limited",
+        ApiError::Rejected { .. } => "rejected",
+        ApiError::Server(_) => "server",
+        ApiError::Network(_) => "network",
+        ApiError::Setup(_) => "setup",
+    }
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as u64).unwrap_or(0)
 }
@@ -585,14 +598,21 @@ impl CalendarEngine {
         let Some(plan) = plan else {
             return self.timings.idle;
         };
+        let began = Instant::now();
+        let mode = if plan.forced || plan.calendars.iter().any(|(_, token)| token.is_none()) { "full" } else { "incremental" };
         match self.read(&plan, now).await {
             Ok(true) => {
+                let events: usize = self.lock().cache.per_calendar.values().map(|per| per.events.len()).sum();
+                diagnostics::info("calendar", &format!("read ok ({mode}) in {} ms: {events} event(s) in {} calendar(s)", began.elapsed().as_millis(), plan.calendars.len()));
                 self.publish(app);
                 self.timings.changes_every
             }
             // Calendars were chosen, or the account changed, meanwhile: read for them next.
             Ok(false) => Duration::from_secs(1),
-            Err(error) => self.failed(app, &plan, error),
+            Err(error) => {
+                diagnostics::warn("calendar", &format!("read failed ({mode}) after {} ms: {}", began.elapsed().as_millis(), error_word(&error)));
+                self.failed(app, &plan, error)
+            }
         }
     }
 

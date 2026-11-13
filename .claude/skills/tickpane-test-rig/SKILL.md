@@ -11,22 +11,70 @@ tests away from the real accounts and gets true readings despite the sandbox. Th
 memory note `tickpane-test-rig.md`; read it when something below doesn't
 behave.
 
-## 1. Before a run
+## 1. Start the rig for this checkout
 
-1. Check nothing of yours is running:
-   `Get-CimInstance Win32_Process -Filter "Name like 'tickpane%'"`, which
-   shows each `ExecutablePath`.
-2. If the user's installed copy is running, only one copy can run (single
-   instance by identifier). Close it with
-   `src-tauri\target\release\tickpane.exe --quit`; any copy's `--quit`
-   reaches it. Note the time, and tell the user in your final message that
-   it is stopped. Never start it again from the shell.
-3. Check whether the user is at the PC (`GetLastInputInfo`) before anything
-   that injects input, opens windows on their screen or toggles Show desktop.
+Every checkout (the main one, and each worktree of a parallel wave) has a
+test identity of its own, baked into its debug build by `build.rs`
+(`src-tauri/src/identity.rs`): `main` for the main checkout, the worktree's
+folder name otherwise. It has its own identifier
+(`com.bostan7.tickpane.test-<name>`: data folders, WebView2 folder,
+single-instance key, toast app ID), product name, mock entries
+`Tickpane test <name> (mock API): …` and Run value
+`Tickpane test <name> (mock API)`, and starts with no hotkeys. So a test copy
+runs beside the user's installed copy and beside other checkouts' test
+copies; the user's copy no longer needs closing.
 
-## 2. The mocks and a debug build
+```powershell
+pwsh -NoProfile -File tools\rig.ps1 start -Build   # build, three mocks, the copy
+pwsh -NoProfile -File tools\rig.ps1 status         # identity, ports, processes
+pwsh -NoProfile -File tools\rig.ps1 env            # $env:CDP_PORT=… and the mock addresses
+pwsh -NoProfile -File tools\rig.ps1 stop -Clean    # quit the copy, stop the mocks, remove its entries and folders
+```
 
-- Three mocks, all three every time (each explains itself at the top):
+- `start` picks four free ports for this checkout (Todoist, Notion and
+  Google mocks, DevTools), starts the three mocks (`-Demo` for ordinary-looking
+  data) and the debug build with all three mock addresses in its own
+  environment, and writes `.tickpane-test\rig.json` (git-ignored) with the
+  ports, PIDs and log files (`.tickpane-test\*.log`; the copy's stderr is
+  `copy.err.log`). `-NoCopy` starts the mocks only.
+- `cdp.mjs` reads the DevTools port from `rig.json` when `CDP_PORT` is not
+  set; the other tools pick this checkout's copy by its path.
+- `tools\rig.ps1 identity` (or `src-tauri\target\debug\tickpane.exe
+  --test-identity`, on a build that knows the switch) prints the identity,
+  its folders and its entry names.
+- **Never two copies of the same identity at once.** `start` refuses when
+  this checkout's copy runs already.
+- A build with `TICKPANE_TEST_IDENTITY=off` has no identity: it is the user's
+  Tickpane as far as Windows can tell (same identifier, so single instance
+  with theirs, the old `com.bostan7.tickpane\mock` folders and
+  `Tickpane (mock API)` names). Only `screenshots.ps1` and `gifs.ps1` need
+  one (the reminder picture needs the installed app ID); they refuse
+  otherwise, and need the user's copy closed with
+  `src-tauri\target\release\tickpane.exe --quit` (tell the user it is
+  stopped; never start it again from the shell). Rebuild normally afterwards.
+- Installer tests (`tools\installer-tests.ps1`) build their own identity
+  (`com.bostan7.tickpane.installer-test`) and run in one checkout at a time
+  (the script holds a lock). Their `-Build` leaves `target\debug` with the
+  test program's name, so run `tools\rig.ps1 build` afterwards.
+- `rig.ps1 stop` stops the mocks too, which forgets their state. To restart
+  only the copy (for example to test a restart while offline), quit it with
+  `src-tauri\target\debug\tickpane.exe --quit` run with the three mock
+  addresses from `rig.ps1 env` in its own environment; `rig.ps1 start` then
+  reuses the mocks that still run.
+- Offline in a test: each mock has `/control/offline?on=1|0` (every request
+  but the controls is dropped), and `/control/fail?mode=lost` (Google:
+  `api=tasks&mode=lost`) carries out an add and drops its answer.
+- Check whether the user is at the PC (`GetLastInputInfo`) before anything
+  that injects input, opens windows on their screen or toggles Show desktop.
+
+## 2. The mocks and a debug build, by hand
+
+`tools\rig.ps1` does all of this; this is what it does, for when you need a
+piece of it. Use this checkout's ports from `rig.json`, not the old fixed
+8787–8789 and 9222, which another checkout may hold.
+
+- Three mocks, all three every time, each on a port given as its first
+  argument (each explains itself at the top):
   - `node tools/mock-todoist.mjs 8787` (token `test-token`; controls `add`,
     `complete`, `fail`, `echo`, `slow`, `refuse`, `overdue`, `state`, `log`,
     `reset`, …);
@@ -60,16 +108,17 @@ behave.
   run touches. `get_ui_state` gives `tokenEntry` and `mockApi`;
   `get_autostart` gives `entry`. Both must name the mock entries.
 
-A mock run uses its own entries:
-- the credentials "Tickpane (mock API): Todoist API token", "Tickpane (mock
-  API): Notion integration token", "Tickpane (mock API): Google OAuth client"
-  and "Tickpane (mock API): Google refresh token" (`get_ui_state` gives
-  `sources[].tokenEntry`, `google.clientEntry` and `google.tokenEntry`: check
-  them before Connect, Sign in, Disconnect or Sign out)
-- the Run value "Tickpane (mock API)"
+A mock run uses its identity's own entries (names from `rig.ps1 identity`):
+- the credentials "Tickpane test <name> (mock API): Todoist API token", "…:
+  Notion integration token", "…: Google OAuth client" and "…: Google refresh
+  token" (`get_ui_state` gives `sources[].tokenEntry`, `google.clientEntry`
+  and `google.tokenEntry`: check them before Connect, Sign in, Disconnect or
+  Sign out)
+- the Run value "Tickpane test <name> (mock API)"
 - settings and caches (`cache.json`, `cache-notion.json`,
-  `cache-google-tasks.json`, `calendar-google.json`) in `mock` subfolders of
-  the app-data folders
+  `cache-google-tasks.json`, `calendar-google.json`) in the `mock` subfolders
+  of `%APPDATA%\com.bostan7.tickpane.test-<name>` and
+  `%LOCALAPPDATA%\com.bostan7.tickpane.test-<name>`
 
 ## 3. Tools in `tools/`
 
@@ -114,12 +163,13 @@ $a = @{ hDefKey = [uint32]2147483649
 
 ## 5. Cleanup after a run
 
-- Quit the test copy (`--quit`) and stop the mocks.
-- Delete the four mock credentials with `CredDeleteW(target, 1, 0)` through
-  `Add-Type`. `cmdkey /delete` fails on the name. Never touch an entry whose
-  name lacks "(mock API)".
-- Delete the two `mock` folders, and the "Tickpane (mock API)" Run value with
-  its StartupApproved note if the run made them.
+- `pwsh -NoProfile -File tools\rig.ps1 stop -Clean`: quits this checkout's
+  copy (its `--quit` reaches only its own identity), stops its mocks, and
+  deletes its four mock credentials (`CredDeleteW`; `cmdkey /delete` fails on
+  these names), its two `mock` folders and its Run value with its
+  StartupApproved note. It touches only names that start with
+  "Tickpane test " and say "(mock API)". Never touch another checkout's, and
+  never an entry whose name lacks "(mock API)".
 - Run `tools\installer-tests.ps1 -Cleanup` after installer tests.
 - Clear test notifications from the notification history.
 - Check with `GetAsyncKeyState` that no modifier key was left down after

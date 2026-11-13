@@ -49,7 +49,8 @@ Project views list top-level tasks and show how many open subtasks each has;
 open a task to see them (see [Opening a task](#opening-a-task)).
 
 When the source cannot be reached the widget keeps showing the last tasks it
-received, with "offline · last updated HH:MM" at the bottom.
+received, with "offline · last updated HH:MM" at the bottom. You can keep
+working; see [When you are offline](#when-you-are-offline).
 
 ## Working with tasks
 
@@ -60,8 +61,10 @@ the change at once and then corrects itself from the service's answer.
   straight away and an **Undo** bar shows for five seconds. The source is told
   only when that time is up, or when you quit, or when Windows shuts down or
   you sign out. A repeating task moves to its next date instead of
-  disappearing (Todoist only). If the service cannot be reached, the task comes back with a
-  short message.
+  disappearing (Todoist only). If the service cannot be reached, the task
+  stays out of the list and is completed there once it can be (see "When you
+  are offline"); if the service refuses it, the task comes back with a short
+  message.
 - **Add**: press **+** at the top and type the task as you would in Todoist's
   Quick Add, for example `Call dentist tomorrow 9am #Personal p1 @phone`.
   Todoist reads the date, project, priority and labels out of the text, and
@@ -115,6 +118,34 @@ edits the task. One task is open at a time.
   installed, and otherwise in your browser at `app.todoist.com`. With Notion
   the button is **Open in Notion**, which opens the page the same way, in the
   Notion app or at `notion.so`.
+
+## When you are offline
+
+If Todoist, Notion or Google Tasks cannot be reached, you can still tick,
+add, edit, reschedule and move tasks, and restore a task from the done list.
+Each change shows at once, with a small clock mark on the task, and the bottom
+of the widget (and the tray icon's tooltip) says how many are waiting, for
+example "2 waiting to send".
+
+Click that count to see the list in place of your tasks: each change, when you
+made it, and why it is still waiting ("could not reach Todoist", "Tried 3
+times"). **Discard** takes a change out of the queue, and the task goes back to
+what the service has. An add that may have reached the service already, because
+the answer never came back, asks first. Esc or the count again closes the list.
+
+- The changes are sent in the order you made them as soon as the service can be
+  reached again. They are kept on disk, so a restart or a Windows shutdown does
+  not lose them.
+- A task you added offline cannot be ticked, edited or moved until it has been
+  sent; you can discard it from the list.
+- If something was changed elsewhere in the meantime, for example you
+  rescheduled the same task on your phone, Tickpane does not overwrite it. It
+  leaves that part out and a message says which task and why.
+- Changes the service refuses, such as a task that no longer exists, are not
+  kept: the message says why, as before.
+- You cannot switch source (or change the Notion database) while changes are
+  waiting. Wait until they are sent, or discard them. **Disconnect** goes
+  ahead and drops them, and says how many.
 
 ## Done today
 
