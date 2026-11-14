@@ -116,6 +116,30 @@
   --event-accent: #b8a4ff;
   --event-surface: rgba(184, 164, 255, 0.1);
   --event-hover: rgba(184, 164, 255, 0.18);
+
+  /* Find and plan: search matches, dragging a task to another day, the focus
+     task and its timer. */
+  --search-mark: rgba(255, 207, 92, 0.3);
+  --search-mark-text: var(--text);
+  --drop-surface: rgba(125, 183, 255, 0.08);
+  --drop-hover: rgba(125, 183, 255, 0.22);
+  --drop-edge: rgba(125, 183, 255, 0.5);
+  --drag-surface: rgba(46, 46, 52, 0.97);
+  --focus-task-surface: rgba(125, 183, 255, 0.1);
+  --focus-task-accent: var(--accent);
+  --timer-progress: var(--accent);
+  --timer-track: rgba(255, 255, 255, 0.12);
+
+  /* Find and plan, sizes: the focus card's padding (room at the bottom for
+     the timer's line), the Today and Tomorrow strip shown while a task is
+     dragged, the label that follows the pointer, the heading of an empty day
+     while dragging, and the timer's run-down line. */
+  --focus-card-padding: 7px 10px 11px 12px;
+  --drop-strip-height: 46px;
+  --drag-ghost-max-width: 220px;
+  --drag-ghost-padding: 4px 10px;
+  --drop-empty-height: 30px;
+  --timer-line-height: 2px;
 }
 
 *,

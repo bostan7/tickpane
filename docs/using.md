@@ -74,7 +74,8 @@ Tasks the box has a date field (a day only) and a **List** chooser, because ever
 Google task belongs to a list.
 - **Reschedule**: point at a task and press the calendar button, then
   **Today**, **Tomorrow**, **Next week** (the coming Monday), **Pick date** or
-  **No date**. The time of day and any repeat rule are kept.
+  **No date**. The time of day and any repeat rule are kept. Each such move can
+  be undone for five seconds (see [Moving a task to another day](#moving-a-task-to-another-day)).
 - **Move everything overdue to today**: where overdue tasks are listed (the
   Today and Upcoming views), press **Move to today** in the "Overdue" heading.
   It asks first, "Move all 5 to today?", and nothing is sent until you press
@@ -146,6 +147,131 @@ the answer never came back, asks first. Esc or the count again closes the list.
 - You cannot switch source (or change the Notion database) while changes are
   waiting. Wait until they are sent, or discard them. **Disconnect** goes
   ahead and drops them, and says how many.
+
+## Finding a task
+
+Press **Ctrl+F**, or the magnifier button in the header, to search your tasks.
+Ctrl+F works whenever the widget has the keyboard, and while you are peeking.
+The search box opens where the add box is, with the cursor in it; press Ctrl+F
+again to select what you have typed. The list shows what matches as you type,
+in place of the view, and the line under the box says how many tasks match.
+
+The search looks at:
+
+- **Names**, of every open task, subtasks included.
+- **Descriptions**, where the source sends them with the task: Todoist, and
+  Google Tasks (its notes). Notion's page text is not searched, because Notion
+  sends it only when you open a task.
+- **Projects**: Todoist projects, Google Tasks' lists, Notion's project
+  property if you have mapped one, and with Markdown notes the note a task is
+  in.
+- **Labels**: Todoist labels, Notion's tags if you have mapped them, and the
+  #tags of a Markdown task. You can type a label with its sign, `#errand` or
+  `@phone`, or without it.
+
+Calendar events are not searched, and neither are completed tasks or tasks of
+an archived project. Capitals and accents do not matter: "scoala" finds
+"Școală". Every word you type must be found somewhere in the task, in any
+order. The places where the words are found are highlighted in the name, the
+project, the labels and a short piece of the description. The best matches
+come first; at most 50 are listed, and if more match, the line says so
+("Showing 50 of 120. Type more to narrow it.").
+
+The search runs on the copy of your tasks kept on this PC, so it works when
+the internet is down. It finds what the widget had at its last update.
+
+With the search open:
+
+- Type to narrow the list. **Down** goes to the first result, and **Up** from
+  the first result goes back to the box. **Enter** in the box opens the first result.
+- On a result, **Up**, **Down**, **Home** and **End** move, **Space** completes
+  it, and **Right** and **Left** open and close it where it is. **D**,
+  **Alt+Down**, **Alt+Up** and **F** work on it as they do on any task (see
+  [Moving a task to another day](#moving-a-task-to-another-day) and
+  [Focus task and timer](#focus-task-and-timer)).
+- **Enter** on a result closes the search and shows the task: the widget opens
+  a view that lists it (the view on screen if it lists the task, otherwise
+  Today, Upcoming, the task's project or All projects), opens the task there
+  and puts the keyboard on it.
+- **Esc** clears the search and closes it, and the keyboard goes back to the
+  row it was on before. During a peek, Esc does not also put the widget back.
+  If you pressed Ctrl+F while typing a new task in the add box, the add box
+  comes back with what you had typed.
+
+## Moving a task to another day
+
+**Drag** a task by its text, not its circle or its buttons, onto **Today** or
+**Tomorrow**. Those two targets appear at the top of the list while you drag,
+in every view. In **Upcoming**, every day of the week gets a heading while you
+drag, empty days too, and **No date** takes the task and removes its date. The
+drag starts once the mouse (or pen) has moved a few pixels. The list scrolls
+by itself when the pointer is near its top or bottom edge. Press **Esc** to
+cancel, or let go somewhere that is not a target.
+
+The keyboard does the same on a selected task:
+
+- **D** opens the day picker (**Today**, **Tomorrow**, **Next week**, a
+  calendar, **No date**), with the keyboard in it.
+- **Alt+↓** moves the task one day later. A task with no date, or an overdue
+  one, goes to today.
+- **Alt+↑** moves it one day earlier, but never before today, so a task that is
+  due today does not move.
+
+Dragging and these keys work on the tasks of a list, not on the subtasks shown
+under an opened task.
+
+The keyboard stays on the task after it moves. The time of day and the repeat
+rule are kept, as with the reschedule buttons. Google Tasks and Markdown notes
+keep only dates, so no time is ever added to one of their tasks. With Markdown
+notes a move changes only the date on the task's line; the task stays in its
+note.
+
+After any single move (a drag, the keys, the picker or the reschedule buttons)
+the **Undo** bar shows for five seconds: "Moved “Write report” to Tomorrow", or
+"Removed the date of “Write report”" when it had none. **Undo**, or Ctrl+Z,
+puts the old date back. A completion replaces this undo. **Move everything
+overdue to today** has no Undo.
+
+## Focus task and timer
+
+Pick the one task you are working on as your focus. Point at a row and press
+the target button, **Focus on this**, or select the row and press **F**. Press
+them again on the focus task to stop focusing on it. Pinning another task
+replaces the focus.
+
+The focus shows as a card between the header and the list: its circle, its
+name (a click shows the task in the list), its project, and the timer. It is
+kept while you use Todoist, Notion, Google Tasks or Markdown notes, but it shows only while its
+own source is the one in use. In the folded widget, the bar shows the focus
+task and the timer in place of the view's title.
+
+**Start timer** on the card offers 25 / 5 minutes, 50 / 10 minutes, the lengths
+you started last, and **Custom…**, where you type the focus time (1 to 180
+minutes) and the break (0 to 60 minutes; 0 means no break). The timer then
+shows, for example, "Focus 18:42", and runs down under the card. While it runs
+you can:
+
+- **Pause** it, and **Resume** it later; paused, it shows "Paused 18:42".
+- **Stop** it, which clears the timer and keeps the focus task.
+- **Skip the break**, during a break.
+
+When the focus time ends, the break starts by itself; when the break ends, the
+timer stops. The timer keeps going when you pin another task. The card's **✕**
+(Stop focusing) clears the focus and the timer together. A timer can run with no
+focus task, and then the card says "Focus time".
+
+Each end is announced with a quiet notification, with no sound: "Time for a
+break", "Focus time is up" or "Break is over". Clicking it brings the widget in
+front of your windows with the focus task opened. An end that passed while the
+PC was asleep, or Tickpane was not running, more than two minutes before
+Tickpane noticed it, is not announced; the timer just moves on.
+
+Completing the focus task clears the focus at once, and the timer keeps going.
+The **Undo** bar brings the focus task back, as Undo does for a completion.
+
+The focus and the timer are kept on this PC only, in a file described in
+[Where your data is kept](data-and-privacy.md). They are never sent to Todoist,
+Notion or Google.
 
 ## Done today
 
@@ -299,12 +425,18 @@ While it is in front, the keyboard works the list:
   bar shows as usual, and **Ctrl+Z** brings the task back while it does.
 - **Right** opens the task, **Left** closes it, or goes back up to the task a
   subtask belongs to.
+- **D** picks a day for the task, and **Alt+Down** and **Alt+Up** move it a day
+  later or earlier (see [Moving a task to another day](#moving-a-task-to-another-day)).
+- **F** makes the task the focus task, or stops focusing on it (see
+  [Focus task and timer](#focus-task-and-timer)).
+- **Ctrl+F** opens the search. In its results, **Enter** shows the task in its
+  list (see [Finding a task](#finding-a-task)).
 - **Tab** reaches the buttons of the tasks, and everything else in the widget,
   as always.
 
 It goes back behind your windows, and the keyboard back to the window you were
-in, when you press **Esc** (an open editor, add box, menu or question closes
-first), click anywhere else, or press **Ctrl+Alt+W** again. It also goes back
+in, when you press **Esc** (an open editor, add box, menu, search or question
+closes first), click anywhere else, or press **Ctrl+Alt+W** again. It also goes back
 when you press Win+D (it then stays on the desktop, where Win+D shows it),
 lock the screen, open quick add (which then opens over the window you were in),
 open the settings, or when Explorer restarts. It never stays in front of your

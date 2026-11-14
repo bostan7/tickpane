@@ -5,8 +5,9 @@
   import { pendingMarkTitle, rowActions } from "../lib/pending";
   import { shownLevel, showsDescription } from "../lib/source";
   import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task } from "../lib/todoist";
-  import type { Row, SubtaskRow } from "../lib/views";
+  import type { Row, SearchRow, SubtaskRow } from "../lib/views";
   import DuePicker from "./DuePicker.svelte";
+  import Highlight from "./Highlight.svelte";
   import TaskDetails from "./TaskDetails.svelte";
   import TaskEditor from "./TaskEditor.svelte";
   import Tick from "./Tick.svelte";
@@ -30,6 +31,10 @@
     onopenlink,
     onopentask,
     pending = null,
+    found = null,
+    dragging = false,
+    focused = false,
+    ontogglefocus,
   }: {
     /** A change to this task is waiting to be sent: a small mark shows. */
     pending?: PendingMark | null;
@@ -57,6 +62,14 @@
     oncompletesubtask: (task: Task) => void;
     onopenlink: (url: string) => void;
     onopentask: () => void;
+    /** What a search found in the task, as a search result; without it the row shows as in any list. */
+    found?: Pick<SearchRow, "match" | "snippet" | "parent"> | null;
+    /** The task is being dragged to another day. */
+    dragging?: boolean;
+    /** The task is the focus task. */
+    focused?: boolean;
+    /** Makes the task the focus task, or stops focusing on it. */
+    ontogglefocus: () => void;
   } = $props();
 
   const level = $derived(shownLevel(priorityLevel(row.task), caps));
@@ -68,10 +81,11 @@
   const labels = $derived(caps.labels ? row.task.labels : []);
   const subtaskCount = $derived(caps.subtasks ? row.subtasks : 0);
   const repeats = $derived(caps.repeating && (row.due?.recurring ?? false));
-  const hasMeta = $derived(pending !== null || row.due !== null || row.project !== null || labels.length > 0 || subtaskCount > 0 || described);
+  const parent = $derived(found?.parent ?? null);
+  const hasMeta = $derived(pending !== null || row.due !== null || row.project !== null || labels.length > 0 || subtaskCount > 0 || described || parent !== null);
 
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-  // A ticked task folds away rather than blinking out.
+  // A ticked task folds away rather than blinking out. A search result does not: typing changes the results at once.
   const leave = calm ? 0 : 150;
 
   let element = $state<HTMLLIElement>();
@@ -87,12 +101,14 @@
   class="task"
   class:editing={expanded === "edit"}
   class:open={details}
+  class:dragging
+  class:focus-task={focused}
   data-row
   data-depth="0"
   data-task-id={row.task.id}
   tabindex="-1"
   bind:this={element}
-  out:slide={{ duration: leave }}
+  out:slide={{ duration: found ? 0 : leave }}
 >
   {#if expanded === "edit" && allowed.edit}
     <TaskEditor task={row.task} {today} {weekStart} {projects} {caps} {onsave} onclose={() => onexpand("none")} />
@@ -100,9 +116,11 @@
     <div class="line">
       <Tick {level} label={text} {completable} {oncomplete} />
 
+      <!-- A press here that moves becomes a drag to another day (see drag.ts); a double-click edits. -->
       <!-- svelte-ignore a11y_no_static_element_interactions -->
-      <div class="text" ondblclick={() => allowed.edit && onexpand("edit")}>
-        <p class="content" title={details ? undefined : text}>{text}</p>
+      <!-- A task still waiting to be added cannot be dragged to another day, as it cannot be rescheduled. -->
+      <div class="text" data-drag-handle={allowed.edit ? "" : undefined} ondblclick={() => allowed.edit && onexpand("edit")}>
+        <p class="content" title={details ? undefined : text}>{#if found}<Highlight {text} marks={found.match.name} />{:else}{text}{/if}</p>
         {#if hasMeta}
           <p class="meta">
             {#if pending}
@@ -128,11 +146,15 @@
             {/if}
             {#if row.project}
               <span class="project">
-                <span class="dot" style:background={colorOf(row.project.color)}></span>{row.project.name}
+                <!-- A found name is pieces of text and marks: one span keeps them one flex item, without the gap between items. -->
+                <span class="dot" style:background={colorOf(row.project.color)}></span>{#if found}<span class="found"><Highlight text={row.project.name} marks={found.match.project} /></span>{:else}{row.project.name}{/if}
               </span>
             {/if}
-            {#each labels as label (label)}
-              <span class="label">{label}</span>
+            {#if parent !== null}
+              <span class="parent" title="A subtask of “{parent}”">↳ {parent}</span>
+            {/if}
+            {#each labels as label, index (label)}
+              <span class="label">{#if found}<span class="found"><Highlight text={label} marks={found.match.labels[index] ?? []} /></span>{:else}{label}{/if}</span>
             {/each}
             {#if described || subtaskCount > 0}
               <!-- What there is to see when the task is opened. A click opens it, as the Open button and the right arrow do. -->
@@ -161,10 +183,28 @@
             {/if}
           </p>
         {/if}
+        {#if found?.snippet}
+          <!-- Where the description matched. -->
+          <p class="snippet"><Highlight text={found.snippet.text} marks={found.snippet.marks} /></p>
+        {/if}
       </div>
 
       {#if allowed.edit}
       <div class="actions" class:pinned={expanded === "schedule"}>
+        <button
+          class="action"
+          type="button"
+          aria-label="Focus on {text}"
+          aria-pressed={focused}
+          title={focused ? "Stop focusing on this" : "Focus on this"}
+          onclick={ontogglefocus}
+        >
+          <svg width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+            <circle cx="8" cy="8" r="5.3" />
+            <circle cx="8" cy="8" r="2.2" />
+            {#if focused}<circle cx="8" cy="8" r="0.6" fill="currentColor" />{/if}
+          </svg>
+        </button>
         <button
           class="action"
           type="button"
@@ -211,6 +251,7 @@
 
 <style>
   .task {
+    position: relative;
     margin: 0 -8px;
     padding: var(--row-padding-y) 8px;
     min-height: var(--row-min-height);
@@ -227,6 +268,23 @@
     outline: none;
     background: var(--fill-hover);
     box-shadow: inset 0 0 0 1.5px var(--row-focus);
+  }
+
+  /* Left where it was while it is dragged to another day. */
+  .task.dragging {
+    opacity: 0.45;
+  }
+
+  /* The focus task: a short mark at its left edge. */
+  .task.focus-task::before {
+    position: absolute;
+    top: 9px;
+    bottom: 9px;
+    left: 1px;
+    width: 2px;
+    border-radius: 1px;
+    background: var(--focus-task-accent);
+    content: "";
   }
 
   .task.editing,
@@ -295,6 +353,12 @@
     text-overflow: ellipsis;
   }
 
+  .found {
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
   .dot {
     flex: none;
     width: 7px;
@@ -306,6 +370,21 @@
     padding: 0 6px;
     border-radius: 999px;
     background: var(--fill-hover);
+  }
+
+  .parent {
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* A piece of the description, where a search found something in it. */
+  .snippet {
+    margin: 2px 0 0;
+    overflow: hidden;
+    font-size: var(--text-size-smaller);
+    color: var(--text-3);
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .more {
@@ -348,6 +427,16 @@
     pointer-events: auto;
   }
 
+  /* While a task is dragged, the rows it passes over show no buttons. */
+  :global(html.dragging-task) .task:hover .actions:not(.pinned) {
+    opacity: 0;
+    pointer-events: none;
+  }
+
+  :global(html.dragging-task) .task:hover {
+    background: transparent;
+  }
+
   .action {
     display: grid;
     place-items: center;
@@ -368,6 +457,10 @@
 
   .action[aria-expanded="true"] {
     color: var(--accent);
+  }
+
+  .action[aria-pressed="true"] {
+    color: var(--focus-task-accent);
   }
 
   .chevron {

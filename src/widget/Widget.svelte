@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { onMount, tick } from "svelte";
+  import { onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
     addTask,
@@ -9,13 +9,16 @@
     getPending,
     dismissSkinNotice,
     endPeek,
+    focusTimer,
     getCalendarEvents,
     getData,
     getDoneToday,
+    getFocus,
     getUiState,
     onCalendarEvents,
     onDoneToday,
     onFilterResult,
+    onFocusChanged,
     onNotice,
     onRevealTask,
     onSyncStatus,
@@ -29,6 +32,7 @@
     restoreTask,
     setCompact,
     setDueCounts,
+    setFocus,
     setGroupCollapsed,
     setLocked,
     setReminderSchedule,
@@ -42,18 +46,25 @@
     type DoneToday as DoneList,
     type FilterResult,
     type PendingItem,
+    type FocusState,
+    type FocusTask,
     type SyncStatus,
+    type TaskEdit,
+    type TimerAction,
     type UiState,
   } from "../lib/backend";
-  import { dayOf, type Day } from "../lib/dates";
+  import { dayOf, parseDue, type Day } from "../lib/dates";
   import { doneLabel, doneNote, doneRows, type DoneRow } from "../lib/done";
   import { isPendingId, markFor, pendingLabel, pendingRows, queuedAddMessage, rowActions, type PendingRow } from "../lib/pending";
   import { reminderSchedule } from "../lib/reminders";
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
+  import { placeCandidates, sameView, searchStatus, searchTitle } from "../lib/find";
+  import { FOCUS_PRESETS, focusFromTask, focusTaskOf, presetsFor, timerLabel } from "../lib/focus";
   import { hotkeyWarning } from "../lib/hotkeys";
   import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
-  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, readsAddText, effectiveView, sourceNameOf, switchOptions, viewedProjectId, viewOptions } from "../lib/source";
-  import { EMPTY_DATA, isCompletable, isNewerData, type DueInput, type Task, type TaskData } from "../lib/todoist";
+  import { dropDayOf, MOVE_UNDO_MS, moveSummary, nudgeDay, stripDays, undoMoveEdit } from "../lib/moves";
+  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, readsAddText, effectiveView, shownLevel, sourceNameOf, switchOptions, viewedProjectId, viewOptions } from "../lib/source";
+  import { EMPTY_DATA, isCompletable, isNewerData, plainText, priorityLevel, type DueInput, type Task, type TaskData } from "../lib/todoist";
   import {
     addedSummary,
     buildView,
@@ -63,19 +74,28 @@
     moveFailure,
     OVERDUE_GROUP,
     overdueCount,
+    placeTask,
+    searchTasks,
     subtaskRows,
     undoSummary,
     viewTitle,
+    type Row,
+    type SearchRow,
     type View,
   } from "../lib/views";
   import AddBox from "./AddBox.svelte";
   import ConnectPanel from "./ConnectPanel.svelte";
   import DoneToday from "./DoneToday.svelte";
+  import DropStrip from "./DropStrip.svelte";
   import EventRow from "./EventRow.svelte";
+  import FocusCard from "./FocusCard.svelte";
   import MoveOverdue from "./MoveOverdue.svelte";
   import PendingList from "./PendingList.svelte";
+  import SearchBox from "./SearchBox.svelte";
   import TaskRow from "./TaskRow.svelte";
+  import Tick from "./Tick.svelte";
   import ViewSwitcher from "./ViewSwitcher.svelte";
+  import { attachDrag } from "./drag";
 
   let ui = $state<UiState | null>(null);
   let status = $state<SyncStatus | null>(null);
@@ -95,9 +115,23 @@
   let calendar = $state.raw<CalendarData | null>(null);
   /** The event that is opened, showing its details. One at a time. */
   let eventOpen = $state<string | null>(null);
+  /** The focus task and its timer, as the backend keeps them; null until it has said. */
+  let focus = $state.raw<FocusState | null>(null);
+  /** The time the focus timer is read at: moved on once a second while it runs, and whenever the focus changes. */
+  let clockNow = $state(Date.now());
 
   /** The add-task box is showing. */
   let adding = $state(false);
+  /** What the add box holds: kept here, so that the search taking the box's place does not lose it. */
+  let addText = $state("");
+  /** The add box held typed text when the search took its place: it comes back with it when the search closes. */
+  let addBeforeSearch = false;
+  /** The search box is showing, and the list shows what it finds in place of the view. */
+  let searching = $state(false);
+  let query = $state("");
+  let searchBox = $state<ReturnType<typeof SearchBox>>();
+  /** The task the keyboard was on when the search opened, to go back to when it closes. */
+  let beforeSearch: string | null = null;
   /** The one row that has something open under it: the reschedule buttons or the editor. */
   let open = $state<{ id: string; what: "schedule" | "edit" } | null>(null);
   /** The task that is opened, showing its description, subtasks and link. One at a time. */
@@ -111,10 +145,39 @@
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   const NOTICE_MS = 10_000;
 
+  /** The task being dragged to another day; null while none is. */
+  let dragging = $state.raw<{ id: string; name: string } | null>(null);
+  /** The `data-drop-day` of the drop target under the pointer while a task is dragged. */
+  let dropHover = $state<string | null>(null);
+  /** Where the label that follows the pointer is. */
+  let ghostAt = $state.raw({ x: 0, y: 0 });
+
+  /** A move that Undo can take back: the edit that puts the old date back, and what the Undo bar says. */
+  let moveUndo = $state.raw<{ edit: TaskEdit; text: string; serial: number } | null>(null);
+  let moveSerial = 0;
+  let moveUndoTimer: ReturnType<typeof setTimeout> | undefined;
+  /** The focus task that completing it took away, to put back if the completion is undone. */
+  let focusCleared = $state.raw<FocusTask | null>(null);
+  /** Its closing entry has been seen, so once that is gone there is nothing left to undo. */
+  let focusClearedSeen = false;
+
+  /** The last thing the user did was press a key, not the pointer: a move made then is followed by the keyboard. */
+  let keyed = false;
+  /**
+   * The task the keyboard follows for a while after it moves or is shown in
+   * the list: its row is focused whenever the list changes. A task that moved
+   * out of the list sends the keyboard on to the row that took its place
+   * (`fallback`, for a move). The user's next key or press ends it.
+   */
+  let follow = $state.raw<{ id: string; moved: boolean; fallback: string | null; until: number } | null>(null);
+  const FOLLOW_MS = 5000;
+
   /** What the footer says during a peek; the whole of it is in its tooltip. */
-  const PEEK_HINT = "↑↓ Space → · Esc puts it back";
+  const PEEK_HINT = "↑↓ Space → D F Alt+↓↑ Ctrl+F · Esc puts it back";
   const PEEK_KEYS =
     "Up and Down move between the tasks, Space or Enter completes one, Right opens it and Left closes it, Ctrl+Z undoes. " +
+    "D picks a day for it, Alt+Down and Alt+Up move it a day later or earlier, and F makes it the focus task. " +
+    "Ctrl+F searches; in the results Enter shows the task in its list. " +
     "Esc, a click elsewhere or the peek hotkey puts the widget back behind your windows.";
 
   const clockFormat = new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" });
@@ -143,10 +206,25 @@
   const undoText = $derived(undoSummary(data));
   /** Changes with each newly ticked task, which restarts the countdown line. */
   const undoKey = $derived(data.closing.filter((each) => each.undoable).at(-1)?.id ?? "");
+  /**
+   * What the Undo bar offers: the newest of a move and a completion, since a
+   * completion takes away a move's Undo. A completion's countdown is the
+   * stylesheet's own; a move's is MOVE_UNDO_MS.
+   */
+  const undoBar = $derived(
+    moveUndo
+      ? { text: moveUndo.text, key: `move:${moveUndo.serial}`, length: `${MOVE_UNDO_MS}ms` }
+      : undoText
+        ? { text: undoText, key: `done:${undoKey}`, length: null }
+        : null,
+  );
 
   /** The filter answer on hand belongs to the filter being shown. */
   const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
-  const model = $derived(buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, options, calendar?.events ?? []));
+  // While a task is dragged, Upcoming lists all its days, empty ones too, so that each can take it.
+  const model = $derived(
+    buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, dragging ? { ...options, allDays: view.kind === "upcoming" } : options, calendar?.events ?? []),
+  );
   /** Events are showing in this view, whether or not there are tasks. */
   const hasEvents = $derived(model.groups.some((each) => each.events.length > 0));
   /** What the footer says about the calendar, only when the user has to know; the cached events stay shown. */
@@ -155,6 +233,28 @@
     if (calendar?.state === "error") return calendar.message ?? "Google Calendar could not be read.";
     return null;
   });
+
+  /** The tasks can be searched: the source is connected and set up, and has sent its tasks. */
+  const canSearch = $derived(connected && (status?.hasSnapshot ?? false) && !status?.setup);
+  /** What a search looks in besides the names, as the source has it. */
+  const searchFields = $derived({ descriptions: caps.descriptions === "inline", projects: caps.projects, labels: caps.labels });
+  /** The list shows what the search finds, in place of the view. */
+  const showingResults = $derived(searching && canSearch);
+  const results = $derived(showingResults ? searchTasks(data, query, now, options, searchFields) : { rows: [] as SearchRow[], total: 0 });
+  const searchLine = $derived(searchStatus(query, results.rows.length, results.total));
+
+  /** The focus task, while it belongs to the source in use and is in the list of tasks. */
+  const focusTask = $derived(connected && status?.hasSnapshot && ui ? focusTaskOf(focus, data, ui.source.kind) : null);
+  const focusName = $derived(focusTask ? plainText(focusTask.content) : "Focus time");
+  const focusProject = $derived.by(() => {
+    const projectId = caps.projects ? (focusTask?.project_id ?? null) : null;
+    return projectId === null ? null : (data.projects.find((each) => each.id === projectId) ?? null);
+  });
+  /** The focus timer, running or paused; null while there is none. */
+  const timerState = $derived(focus?.timer ?? null);
+  const timerRunning = $derived(timerState !== null && timerState.endsAt !== null);
+  /** The focus card shows: there is a focus task to show, or a timer. */
+  const focusShown = $derived(focusTask !== null || timerState !== null);
 
   type Body = "starting" | "connect" | "setup" | "loading" | "unreachable" | "filter-loading" | "filter-error" | "empty" | "list";
 
@@ -223,6 +323,11 @@
 
   /** Something the folded widget would otherwise keep to itself; shown as a dot with the text behind it. */
   const foldedAlert = $derived(notice ?? ui?.settingsProblem ?? ui?.skinNotice ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? hotkeyProblem?.detail ?? null);
+
+  /** The folded bar shows the focus task, or the timer, in place of the view's title. */
+  const barFocus = $derived(focusShown);
+  /** The folded bar offers Undo: while it shows the focus, or just after the focus task was completed. */
+  const barUndo = $derived(undoBar !== null && (barFocus || focusCleared !== null));
 
   /** Today's completions, the same today as the Today view's. */
   const doneToday = $derived(connected && caps.completedToday ? doneRows(done, now) : []);
@@ -311,6 +416,14 @@
         if (!heardCalendar) calendar = initial;
       })
       .catch((error) => console.error("could not read the calendar events", error));
+    // So has the focus task, kept on this PC by the backend.
+    let heardFocus = false;
+    keep(onFocusChanged((next) => ((heardFocus = true), applyFocus(next))));
+    getFocus()
+      .then((initial) => {
+        if (!heardFocus) applyFocus(initial);
+      })
+      .catch((error) => console.error("could not read the focus task", error));
     keep(onRevealTask((id) => revealTask(id)));
     // A ticked task that could not be completed is back in the list; say why.
     keep(onNotice((next) => say(closeFailure(next.tasks, next.reason))));
@@ -335,6 +448,7 @@
       stops.forEach((stop) => stop());
       clearInterval(clock);
       clearTimeout(noticeTimer);
+      clearTimeout(moveUndoTimer);
     };
   });
 
@@ -346,6 +460,10 @@
   }
 
   const messageOf = (reason: unknown) => (typeof reason === "string" ? reason : "Something went wrong. Try again.");
+  const sayFailure = (reason: unknown) => say(messageOf(reason));
+
+  /** The widget has the keyboard: it is peeking, or its window is the one being typed in. */
+  const hasKeyboard = () => peeking || document.hasFocus();
 
   function chooseView(next: View) {
     open = null;
@@ -353,6 +471,7 @@
     eventOpen = null;
     showDone = false;
     showPending = false;
+    endSearch();
     void setView(next);
   }
 
@@ -363,6 +482,7 @@
     showPending = false;
     open = null;
     adding = false;
+    endSearch();
     void refreshDoneToday();
   }
 
@@ -373,6 +493,7 @@
     showDone = false;
     open = null;
     adding = false;
+    endSearch();
   }
 
   async function discard(row: PendingRow): Promise<void> {
@@ -385,72 +506,274 @@
   }
 
   function restore(row: DoneRow) {
-    restoreTask(row.key).catch((reason) => say(messageOf(reason)));
+    restoreTask(row.key).catch(sayFailure);
   }
 
-  /** The task a reminder opened, for the keyboard to go to once its row is in the list. */
-  let pendingFocus: string | null = null;
+  // The search. It finds in the tasks the widget already has (src/lib/views.ts),
+  // so it works offline too; the list shows what it finds in place of the view.
+
+  /** Opens the search box with the keyboard in it; when it is open already, the keyboard goes back to it with what is typed selected. */
+  function openSearch() {
+    // A task being edited keeps the editor: closing it would lose what was typed.
+    if (!canSearch || compact || open?.what === "edit") return;
+    if (searching) {
+      searchBox?.focusField(true);
+      return;
+    }
+    const active = document.activeElement instanceof Element ? document.activeElement.closest<HTMLElement>("[data-row]") : null;
+    beforeSearch = active?.dataset.taskId ?? null;
+    // The search box sits where the add box does, and stands in for the other
+    // lists. What is typed in the add box waits for it (Ctrl+F works there too).
+    addBeforeSearch = adding && addText.trim() !== "";
+    adding = false;
+    showDone = false;
+    showPending = false;
+    open = null;
+    eventOpen = null;
+    // The box takes the keyboard as it shows.
+    searching = true;
+  }
+
+  /** Forgets the search, and what is opened under one of its results. */
+  function endSearch() {
+    if (!untrack(() => searching)) return;
+    searching = false;
+    query = "";
+    open = null;
+    addBeforeSearch = false;
+  }
 
   /**
-   * A reminder was clicked, and the widget is coming to the front: the task
-   * opens, in a view that lists it. The view stays unless it does not list
-   * the task; then Today, or failing that Upcoming, which list every task due
-   * in the coming week.
+   * Closes the search, and the keyboard goes back to the row it was on before
+   * (during a peek, to a row in any case), or to the add box, with what was
+   * typed in it, when the search took its place.
    */
+  function closeSearch() {
+    const back = beforeSearch;
+    const backToAdding = addBeforeSearch;
+    endSearch();
+    if (backToAdding) {
+      // The box takes the keyboard as it shows.
+      adding = true;
+      return;
+    }
+    if (!hasKeyboard()) return;
+    void tick().then(() => {
+      const all = rows();
+      const row = all.find((each) => each.dataset.taskId === back) ?? (peeking ? (all.find((each) => each.dataset.taskId === keyboardTask) ?? all[0]) : undefined);
+      focusRow(row);
+    });
+  }
+
+  function toggleSearch() {
+    if (searching) closeSearch();
+    else openSearch();
+  }
+
+  function toggleAdding() {
+    adding = !adding;
+    if (adding) endSearch();
+  }
+
+  // Folded away, the search box is gone, and so is the search.
+  $effect(() => {
+    if (compact) untrack(endSearch);
+  });
+
+  // The add box's text lasts while the box shows, or while the search stands
+  // in for it; closed any other way, the box lets its text go, as it did before.
+  $effect(() => {
+    if (!adding && !searching) untrack(() => (addText = ""));
+  });
+
+  /**
+   * Shows a task in the widget: in the view on screen if it lists it, else in
+   * Today, Upcoming, its project or All projects, whichever lists it first (or
+   * the task it is under), unfolding its group if need be. The row opens and
+   * the keyboard goes to the task's own row, which may be a subtask's under it.
+   * Used by a search result, the focus card and a clicked reminder.
+   */
+  function showInList(id: string): boolean {
+    const task = data.tasks.find((each) => each.id === id);
+    const place = placeTask(id, data, placeCandidates(view, task, data.projects, caps.projects), collapsed, new Date(), options, filterAnswer?.tasks ?? null);
+    if (!place) {
+      say(task ? `“${plainText(task.content)}” is not in any of the widget's lists.` : "That task is not in the widget's lists any more.");
+      return false;
+    }
+    endSearch();
+    showDone = false;
+    showPending = false;
+    adding = false;
+    open = null;
+    if (!sameView(place.view, view)) chooseView(place.view);
+    if (place.expand) void setGroupCollapsed(place.expand, false);
+    detailsFor = place.rowId;
+    keyboardTask = id;
+    follow = { id, moved: false, fallback: null, until: Date.now() + FOLLOW_MS };
+    return true;
+  }
+
+  /** A reminder or the focus timer's notification was clicked, and the widget is coming to the front: the task opens, in a view that lists it. */
   function revealTask(id: string) {
     showDone = false;
     showPending = false;
     adding = false;
     open = null;
-    const lists = (candidate: View) =>
-      buildView(candidate, data, candidate.kind === "filter" ? (filterAnswer?.tasks ?? null) : null, collapsed, new Date(), options).groups.some(
-        (group) => !group.collapsed && group.rows.some((row) => row.task.id === id),
-      );
-    if (!lists(view)) {
-      const instead = ([{ kind: "today" }, { kind: "upcoming" }] as View[]).find(lists);
-      if (instead) chooseView(instead);
-    }
-    detailsFor = id;
-    keyboardTask = id;
-    pendingFocus = id;
+    showInList(id);
   }
 
-  // Once the row of the task a reminder opened is in the list and the widget
-  // has the keyboard, the keyboard goes to it.
+  // While the keyboard follows a task (see `follow`), each change of the list
+  // puts it back on the task's row, which a move may have made anew. Only
+  // while the widget has the keyboard; a peek that starts later picks it up.
   $effect(() => {
     void model;
-    if (!peeking || pendingFocus === null) return;
-    const id = pendingFocus;
+    void results;
+    const target = follow;
+    if (target === null || !hasKeyboard()) return;
     void tick().then(() => {
-      const row = rows().find((each) => each.dataset.taskId === id);
-      if (!row) return;
-      pendingFocus = null;
-      focusRow(row);
+      if (follow !== target) return;
+      if (Date.now() > target.until) {
+        follow = null;
+        return;
+      }
+      // A row sliding out of the list (the task's old place, after a move) is
+      // inert while it does, as Svelte makes it, and cannot take the keyboard:
+      // the task's row is its new one, if the list still has it.
+      const all = rows().filter((each) => !each.closest("[inert]"));
+      const row = all.find((each) => each.dataset.taskId === target.id);
+      if (row) {
+        if (document.activeElement !== row) focusRow(row);
+        return;
+      }
+      // A task that was shown waits for its view; one that moved out of the list hands the keyboard on.
+      if (!target.moved) return;
+      follow = null;
+      focusRow(all.find((each) => each.dataset.taskId === target.fallback));
     });
   });
 
+  /** Follows a task the keyboard moved; if it leaves the list, the keyboard goes on to the row after it (or before it, at the end). */
+  function followMoved(id: string) {
+    const all = rows();
+    const at = all.findIndex((each) => each.dataset.taskId === id);
+    const next = at < 0 ? undefined : all[afterCompleting(all.map((each) => Number(each.dataset.depth ?? 0)), at)];
+    follow = { id, moved: true, fallback: next?.dataset.taskId ?? null, until: Date.now() + FOLLOW_MS };
+  }
+
   // The backend hides the task at once and tells Todoist a few seconds later,
   // which is what makes Undo possible. `row` is the row the keyboard left it
-  // from, which takes part in the list again if the task stays.
+  // from, which takes part in the list again if the task stays. Completing the
+  // focus task takes the focus away at once; Undo puts it back.
   function complete(task: Task, row?: HTMLElement) {
     if (open?.id === task.id) open = null;
+    const pinned = focusTask?.id === task.id ? (focus?.task ?? null) : null;
+    if (pinned) {
+      focusCleared = pinned;
+      focusClearedSeen = false;
+      setFocus(null).then(applyFocus, sayFailure);
+    }
     completeTask(task.id).catch((reason) => {
       if (row) delete row.dataset.leaving;
+      if (pinned && focusCleared === pinned) putFocusBack();
       say(messageOf(reason));
     });
   }
+
+  // A focus task taken away by completing it is kept for Undo until its
+  // completion can no longer be undone: once its closing entry has come and gone.
+  $effect(() => {
+    const cleared = focusCleared;
+    if (cleared === null) return;
+    if (data.closing.some((each) => each.id === cleared.id)) focusClearedSeen = true;
+    else if (focusClearedSeen) focusCleared = null;
+  });
+
+  function putFocusBack() {
+    const cleared = focusCleared;
+    focusCleared = null;
+    if (cleared) setFocus(cleared).then(applyFocus, sayFailure);
+  }
+
+  /**
+   * Takes back what the Undo bar offers: a move, by sending the old date back,
+   * or else the completions, with the focus task if completing it took it away.
+   */
+  function undo() {
+    const move = moveUndo;
+    if (move) {
+      clearMoveUndo();
+      if (keyed && hasKeyboard() && activeTaskId() === move.edit.id) followMoved(move.edit.id);
+      updateTask(move.edit).catch(sayFailure);
+      return;
+    }
+    if (!undoText) return;
+    const cleared = focusCleared;
+    if (cleared && data.closing.some((each) => each.id === cleared.id && each.undoable)) putFocusBack();
+    void undoComplete();
+  }
+
+  function clearMoveUndo() {
+    clearTimeout(moveUndoTimer);
+    moveUndo = null;
+  }
+
+  // A completion takes away a move's Undo: the bar offers the newest.
+  let lastUndoKey = "";
+  $effect(() => {
+    const key = undoKey;
+    if (key !== "" && key !== lastUndoKey) clearMoveUndo();
+    lastUndoKey = key;
+  });
 
   function toggleDetails(task: Task) {
     detailsFor = detailsFor === task.id ? null : task.id;
   }
 
   function openInSource(task: Task) {
-    openTask(task.id).catch((reason) => say(messageOf(reason)));
+    openTask(task.id).catch(sayFailure);
   }
 
   function openAddress(url: string) {
-    openLink(url).catch((reason) => say(messageOf(reason)));
+    openLink(url).catch(sayFailure);
   }
+
+  // The focus task and its timer. The backend keeps both, and the time.
+
+  function applyFocus(next: FocusState) {
+    focus = next;
+    clockNow = Date.now();
+  }
+
+  /** Makes the task the focus task, or stops focusing on it if it is. */
+  function toggleFocus(task: Task) {
+    // A task still waiting to be added has an id of its own making until it is sent.
+    if (!ui || !rowActions(task.id).edit) return;
+    focusCleared = null;
+    setFocus(focusTask?.id === task.id ? null : focusFromTask(task, ui.source.kind)).then(applyFocus, sayFailure);
+  }
+
+  function timerAction(action: TimerAction) {
+    focusTimer(action).then(applyFocus, sayFailure);
+  }
+
+  /** The card's ✕: no focus task (of the source in use) and no timer. One after the other, so that the last answer is the newest. */
+  async function stopFocusing() {
+    focusCleared = null;
+    try {
+      if (focus?.task && ui && focus.task.source === ui.source.kind) applyFocus(await setFocus(null));
+      if (focus?.timer) applyFocus(await focusTimer({ kind: "stop" }));
+    } catch (reason) {
+      say(messageOf(reason));
+    }
+  }
+
+  // The timer's clock moves once a second while it runs, always read from when the phase ends.
+  $effect(() => {
+    if (!timerRunning) return;
+    clockNow = Date.now();
+    const second = setInterval(() => (clockNow = Date.now()), 1000);
+    return () => clearInterval(second);
+  });
 
   // The keyboard in the list. The rules are in src/lib/keys.ts; this finds the rows.
 
@@ -478,18 +801,41 @@
     return id ? data.tasks.find((each) => each.id === id) : undefined;
   }
 
+  /** The task of the row the keyboard is on, if it is on one. */
+  function activeTaskId(): string | null {
+    const active = document.activeElement;
+    return active instanceof Element ? (active.closest<HTMLElement>("[data-row]")?.dataset.taskId ?? null) : null;
+  }
+
+  /** What the user did last, for whether the keyboard follows a move; either also ends following a task. */
+  function noteKey() {
+    keyed = true;
+    follow = null;
+  }
+
+  function notePointer() {
+    keyed = false;
+    follow = null;
+  }
+
   function onKey(event: KeyboardEvent) {
     if (event.key === "Escape") {
       escape(event);
       return;
     }
-    if (body !== "list") return;
-    const action = listKey(event, placeOf(event.target), peeking);
+    const action = listKey(event, placeOf(event.target), peeking, showingResults ? "search" : "list");
+    if (action.kind === "search") {
+      // Always taken, so that the web view's own find bar never opens.
+      event.preventDefault();
+      openSearch();
+      return;
+    }
+    if (body !== "list" && !showingResults) return;
     if (action.kind === "none") return;
     if (action.kind === "undo") {
-      if (!undoText) return;
+      if (!undoBar) return;
       event.preventDefault();
-      void undoComplete();
+      undo();
       return;
     }
     // Arrows and Space would otherwise scroll the list as well.
@@ -497,12 +843,35 @@
     const all = rows();
     const current = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-row]") : null;
     const at = current ? all.indexOf(current) : -1;
-    if (action.kind === "move") {
-      focusRow(all[nextRow(at, all.length, action.to)]);
-    } else if (action.kind === "complete") {
-      completeRow(all, at);
-    } else {
-      openOrClose(all[at], action.kind);
+    switch (action.kind) {
+      case "move":
+        // Up from the first result goes back to the search field.
+        if (showingResults && action.to === "previous" && at === 0) searchBox?.focusField(false);
+        else focusRow(all[nextRow(at, all.length, action.to)]);
+        break;
+      case "complete":
+        completeRow(all, at);
+        break;
+      case "open":
+      case "close":
+        openOrClose(all[at], action.kind);
+        break;
+      case "openInView": {
+        const task = taskOf(all[at]);
+        if (task) showInList(task.id);
+        break;
+      }
+      case "pickDay":
+        pickDay(all[at]);
+        break;
+      case "nudge":
+        nudge(all[at], action.by);
+        break;
+      case "focus": {
+        const task = taskOf(all[at]);
+        if (task) toggleFocus(task);
+        break;
+      }
     }
   }
 
@@ -530,6 +899,26 @@
     }
   }
 
+  /** D: the row's reschedule buttons open, with the keyboard on the first. Esc closes them and comes back to the row. */
+  function pickDay(row: HTMLElement | undefined) {
+    const task = taskOf(row);
+    if (!row || !task || row.dataset.depth !== "0" || !rowActions(task.id).edit) return;
+    open = { id: task.id, what: "schedule" };
+    void tick().then(() => row.querySelector<HTMLElement>("[data-keys='own'] button")?.focus());
+  }
+
+  /**
+   * Alt+Down and Alt+Up: a day later (an overdue or undated task to today) or
+   * a day earlier, never before today. Like D and a drag, not for a subtask
+   * shown under an opened task.
+   */
+  function nudge(row: HTMLElement | undefined, by: 1 | -1) {
+    const task = taskOf(row);
+    if (!row || !task || row.dataset.depth !== "0") return;
+    const day = nudgeDay(parseDue(task.due)?.day ?? null, today, by);
+    if (day !== null) reschedule(task, day, true);
+  }
+
   /** The task the keyboard is on, so that the next peek comes back to it. */
   function rememberRow(event: FocusEvent) {
     const row = event.target instanceof Element ? event.target.closest<HTMLElement>("[data-row]") : null;
@@ -537,18 +926,30 @@
   }
 
   /**
-   * Esc closes what is open first: the calendar here, the editor, the add
-   * box, the view menu and the question before moving overdue tasks in their
-   * own components, which say they have dealt with the key. Once they have
-   * all had it, a peek ends with an Esc nothing else wanted.
+   * Esc closes what is open first: the reschedule buttons here; the editor,
+   * the add box, the search box, the timer menu, the view menu and the
+   * question before moving overdue tasks in their own components, which say
+   * they have dealt with the key. Then the search, then the list of what was
+   * done today or an event. Once they have all had it, a peek ends with an
+   * Esc nothing else wanted.
    */
   function escape(event: KeyboardEvent) {
     if (open?.what === "schedule") {
       event.preventDefault();
+      const id = open.id;
+      const fromPicker = activeTaskId() === id;
       open = null;
+      if (fromPicker) void tick().then(() => focusRow(rows().find((each) => each.dataset.taskId === id)));
       return;
     }
-    if (showDone) {
+    if (searching) {
+      // The view menu has its own use for Esc and says so after this has run; the search stays then. Either way the peek does.
+      setTimeout(() => {
+        if (!event.defaultPrevented && searching) closeSearch();
+      }, 0);
+      return;
+    }
+    if (showDone && !event.defaultPrevented) {
       event.preventDefault();
       showDone = false;
       return;
@@ -592,10 +993,29 @@
     }
   });
 
-  function reschedule(task: Task, day: Day | null) {
+  /**
+   * Moves a task to a day, or takes its date away (null): from a drag, the
+   * keyboard, the reschedule buttons or the calendar. Its time of day, repeat
+   * rule and time zone are kept. The Undo bar offers to put it back for a
+   * while; a move made from the keyboard keeps the keyboard on the task.
+   */
+  function reschedule(task: Task, day: Day | null, fromKeyboard = keyed) {
     open = null;
+    // A task still waiting to be added cannot be moved until it is sent (src/lib/pending.ts).
+    if (!rowActions(task.id).edit) return;
     const edit = rescheduleEdit(task, day);
-    if (edit) updateTask(edit).catch((reason) => say(messageOf(reason)));
+    if (!edit) return;
+    const serial = ++moveSerial;
+    clearTimeout(moveUndoTimer);
+    moveUndo = { edit: undoMoveEdit(task), text: moveSummary(task, day, today), serial };
+    moveUndoTimer = setTimeout(() => {
+      if (moveUndo?.serial === serial) moveUndo = null;
+    }, MOVE_UNDO_MS);
+    if (fromKeyboard && hasKeyboard()) followMoved(task.id);
+    updateTask(edit).catch((reason) => {
+      if (moveUndo?.serial === serial) clearMoveUndo();
+      say(messageOf(reason));
+    });
   }
 
   /**
@@ -616,6 +1036,38 @@
     }
   }
 
+  // Dragging a task to another day (see drag.ts). While it lasts, the list
+  // shows where it can go; a drop moves it the way the reschedule buttons do.
+  $effect(() => {
+    const element = list;
+    if (!element) return;
+    return attachDrag(element, {
+      pick: (row) => {
+        const id = taskOf(row)?.id ?? null;
+        return id !== null && rowActions(id).edit ? id : null;
+      },
+      begin: (id, x, y) => {
+        const task = data.tasks.find((each) => each.id === id);
+        dragging = { id, name: task ? plainText(task.content) : "" };
+        dropHover = null;
+        ghostAt = { x, y };
+      },
+      move: (x, y, target) => {
+        ghostAt = { x, y };
+        if (target !== dropHover) dropHover = target;
+      },
+      drop: (id, target) => {
+        const day = dropDayOf(target);
+        const task = data.tasks.find((each) => each.id === id);
+        if (day !== undefined && task) reschedule(task, day, false);
+      },
+      end: () => {
+        dragging = null;
+        dropHover = null;
+      },
+    });
+  });
+
   async function add(text: string, due: DueInput | null, chosen: string | null, extra?: AddExtra): Promise<string> {
     // Todoist reads the text and ignores both; a source that does not read it takes the date, and the list chosen in the add box (Google Tasks) or else the project being viewed.
     const added = await addTask(text, due, chosen ?? addProjectId(view, caps), extra);
@@ -627,6 +1079,7 @@
   function fold() {
     adding = false;
     open = null;
+    endSearch();
     void setCompact(true);
     // Folding it is done looking: a peek ends, and the widget goes back folded.
     if (peeking) void endPeek();
@@ -662,7 +1115,35 @@
   }
 </script>
 
-<svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={onKey} />
+<svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={onKey} onkeydowncapture={noteKey} onpointerdowncapture={notePointer} />
+
+<!-- A task row, as a view lists it, or as a search result with what was found in it. -->
+{#snippet taskRow(row: Row, found: SearchRow | null)}
+  <TaskRow
+    {row}
+    {found}
+    {today}
+    weekStart={ui?.firstWeekday ?? 1}
+    projects={data.projects}
+    {caps}
+    {sourceName}
+    pending={markFor(data.pending, row.task.id)}
+    expanded={open?.id === row.task.id ? open.what : "none"}
+    details={detailsFor === row.task.id}
+    subtasks={detailsFor === row.task.id ? caps.subtasks ? subtaskRows(data, row.task.id, now, options) : [] : []}
+    dragging={dragging?.id === row.task.id}
+    focused={focusTask?.id === row.task.id}
+    oncomplete={() => complete(row.task)}
+    onexpand={(what) => expand(row.task, what)}
+    onreschedule={(day) => reschedule(row.task, day)}
+    onsave={updateTask}
+    ontoggledetails={() => toggleDetails(row.task)}
+    ontogglefocus={() => toggleFocus(row.task)}
+    oncompletesubtask={(task) => complete(task)}
+    onopenlink={openAddress}
+    onopentask={() => openInSource(row.task)}
+  />
+{/snippet}
 
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <main
@@ -677,8 +1158,22 @@
   {#if compact}
     <!-- The button opens the widget from the keyboard; the click on the bar is the same thing for the mouse. -->
     <!-- svelte-ignore a11y_no_static_element_interactions, a11y_click_events_have_key_events -->
-    <header class="bar" onmousedown={beginDrag} onclick={unfoldFromBar}>
-      <h1>{connected ? title : "Tickpane"}</h1>
+    <header class="bar" class:focusing={barFocus || barUndo} onmousedown={beginDrag} onclick={unfoldFromBar}>
+      {#if barUndo && undoBar}
+        <!-- What can still be taken back, in place of the focus task's name. -->
+        <span class="bar-name" title={undoBar.text}>{undoBar.text}</span>
+        <button class="toast-button" type="button" onclick={undo}>Undo</button>
+      {:else if barFocus}
+        {#if focusTask}
+          <Tick level={shownLevel(priorityLevel(focusTask), caps)} label={focusName} completable={isCompletable(focusTask)} oncomplete={() => focusTask && complete(focusTask)} />
+        {/if}
+        <span class="bar-name" class:plain={!focusTask} title={focusName}>{focusName}</span>
+      {:else}
+        <h1>{connected ? title : "Tickpane"}</h1>
+      {/if}
+      {#if barFocus && timerState}
+        <span class="bar-timer" class:paused={!timerRunning} role="timer">{timerLabel(timerState, clockNow)}</span>
+      {/if}
       <p class="bar-count" class:warn={summary.warn} aria-live="polite">
         {summary.text}{#if summary.overdue > 0}<span class="bar-overdue">&nbsp;· {summary.overdue} overdue</span>{/if}{#if doneCount}<span class="bar-done">&nbsp;· {doneCount} done</span>{/if}{#if pendingCount}<span class="bar-pending">&nbsp;· {pendingCount} waiting</span>{/if}
       </p>
@@ -703,7 +1198,22 @@
 
     <div class="actions">
       {#if connected}
-        <button class="icon-button" class:active={adding} type="button" title="Add a task" aria-label="Add a task" aria-expanded={adding} onclick={() => (adding = !adding)}>
+        <button
+          class="icon-button"
+          class:active={searching}
+          type="button"
+          title="Search tasks (Ctrl+F)"
+          aria-label="Search tasks"
+          aria-expanded={searching}
+          disabled={!canSearch && !searching}
+          onclick={toggleSearch}
+        >
+          <svg width="15" height="15" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
+            <circle cx="7" cy="7" r="4.4" />
+            <path d="M10.3 10.3 13.5 13.5" />
+          </svg>
+        </button>
+        <button class="icon-button" class:active={adding} type="button" title="Add a task" aria-label="Add a task" aria-expanded={adding} onclick={toggleAdding}>
           <svg width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" aria-hidden="true">
             <path d="M8 3.2v9.6M3.2 8h9.6" />
           </svg>
@@ -741,8 +1251,25 @@
     </div>
   </header>
 
+  {#if focusShown}
+    <FocusCard
+      task={focusTask}
+      project={focusProject}
+      {caps}
+      timer={timerState}
+      now={clockNow}
+      presets={focus ? presetsFor(focus) : FOCUS_PRESETS}
+      custom={{ work: focus?.workMinutes ?? 25, break: focus?.breakMinutes ?? 5 }}
+      oncomplete={() => focusTask && complete(focusTask)}
+      onopen={() => focusTask && showInList(focusTask.id)}
+      onstop={stopFocusing}
+      ontimer={timerAction}
+    />
+  {/if}
+
   {#if connected && adding}
     <AddBox
+      bind:text={addText}
       onadd={add}
       onclose={() => (adding = false)}
       plainDate={!caps.naturalLanguageAdd}
@@ -756,25 +1283,52 @@
       placeholder={addPlaceholder(caps, parses)}
       reading={parses ? { caps, kind: ui?.source.kind ?? "todoist", name: sourceName } : null}
     />
+  {:else if connected && searching}
+    <SearchBox
+      bind:this={searchBox}
+      bind:query
+      status={searchLine}
+      title={searchTitle(ui?.source.kind ?? "todoist", searchFields)}
+      onclose={closeSearch}
+      ondown={() => focusRow(rows()[0])}
+      onenter={() => results.rows[0] && showInList(results.rows[0].task.id)}
+    />
   {/if}
 
   <section class="body" aria-live="polite" bind:this={list} onfocusin={rememberRow}>
+    {#if dragging}
+      <DropStrip days={stripDays(today)} hover={dropHover} name={dragging.name} />
+    {/if}
     {#if showPending && connected}
       <PendingList rows={pendingListRows} {sourceName} ondiscard={discard} onclose={() => (showPending = false)} />
+    {:else if showingResults}
+      {#if results.rows.length > 0}
+        <ul class="rows results" aria-label="Search results">
+          {#each results.rows as row (row.task.id)}
+            {@render taskRow(row, row)}
+          {/each}
+        </ul>
+      {/if}
     {:else if showDone && connected && caps.completedToday}
       <DoneToday rows={doneToday} projects={data.projects} note={doneText} {sourceName} onrestore={restore} onclose={() => (showDone = false)} />
     {:else if body === "connect"}
       <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} pending={status?.pending ?? 0} />
     {:else if body === "list"}
       {#each model.groups as group (group.id)}
+        <!-- While a task is dragged, a day's heading takes it (No date's takes its date away). -->
+        {@const target = dragging && group.dropDay !== null ? group.dropDay : null}
         <section class="group" class:overdue={group.tone === "overdue"} class:muted={group.tone === "muted"}>
           {#if group.title !== null}
             {#if group.collapsible}
               <button
                 class="group-head"
+                class:drop-target={target !== null}
+                class:drop-hover={target !== null && dropHover === target}
+                class:roomy={target !== null && group.count === 0 && group.events.length === 0}
+                data-drop-day={target ?? undefined}
                 type="button"
                 aria-expanded={!group.collapsed}
-                style:padding-left="{group.depth * 12}px"
+                style:padding-left={target !== null ? null : `${group.depth * 12}px`}
                 onclick={() => void setGroupCollapsed(group.id, !group.collapsed)}
               >
                 <svg class="fold" class:folded={group.collapsed} width="10" height="10" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -785,7 +1339,14 @@
                 <span class="count">{group.count}</span>
               </button>
             {:else}
-              <h2 class="group-head" class:with-action={group.id === OVERDUE_GROUP}>
+              <h2
+                class="group-head"
+                class:with-action={group.id === OVERDUE_GROUP}
+                class:drop-target={target !== null}
+                class:drop-hover={target !== null && dropHover === target}
+                class:roomy={target !== null && group.count === 0 && group.events.length === 0}
+                data-drop-day={target ?? undefined}
+              >
                 <span class="group-title">{group.title}</span>
                 <!-- A day that only has events has no tasks to count. -->
                 <span class="count">{group.count > 0 || group.events.length === 0 ? group.count : ""}</span>
@@ -812,26 +1373,7 @@
           {#if !group.collapsed && group.rows.length > 0}
             <ul class="rows">
               {#each group.rows as row (row.task.id)}
-                <TaskRow
-                  {row}
-                  {today}
-                  weekStart={ui?.firstWeekday ?? 1}
-                  projects={data.projects}
-                  {caps}
-                  {sourceName}
-                  pending={markFor(data.pending, row.task.id)}
-                  expanded={open?.id === row.task.id ? open.what : "none"}
-                  details={detailsFor === row.task.id}
-                  subtasks={detailsFor === row.task.id ? caps.subtasks ? subtaskRows(data, row.task.id, now, options) : [] : []}
-                  oncomplete={() => complete(row.task)}
-                  onexpand={(what) => expand(row.task, what)}
-                  onreschedule={(day) => reschedule(row.task, day)}
-                  onsave={updateTask}
-                  ontoggledetails={() => toggleDetails(row.task)}
-                  oncompletesubtask={(task) => complete(task)}
-                  onopenlink={openAddress}
-                  onopentask={() => openInSource(row.task)}
-                />
+                {@render taskRow(row, null)}
               {/each}
             </ul>
           {/if}
@@ -868,12 +1410,12 @@
     {/if}
   </section>
 
-  {#if undoText}
+  {#if undoBar}
     <div class="toast" role="status">
-      <span class="toast-text" title={undoText}>{undoText}</span>
-      <button class="toast-button" type="button" onclick={() => void undoComplete()}>Undo</button>
-      {#key undoKey}
-        <span class="countdown"></span>
+      <span class="toast-text" title={undoBar.text}>{undoBar.text}</span>
+      <button class="toast-button" type="button" onclick={undo}>Undo</button>
+      {#key undoBar.key}
+        <span class="countdown" style:--countdown-length={undoBar.length}></span>
       {/key}
     </div>
   {/if}
@@ -936,6 +1478,11 @@
       </svg>
     </button>
   </footer>
+
+  {#if dragging}
+    <!-- The task's name follows the pointer while it is dragged. -->
+    <div class="ghost" aria-hidden="true" style:transform="translate({ghostAt.x + 14}px, {ghostAt.y + 10}px)">{dragging.name}</div>
+  {/if}
   {/if}
 </main>
 
@@ -1001,6 +1548,39 @@
   }
   .bar-pending {
     color: var(--pending-count);
+  }
+
+  /* With a focus task or a timer, the bar shows them in place of the view's title: the name gives way first. */
+  .bar-name {
+    flex: 0 1000 auto;
+    min-width: 2em;
+    overflow: hidden;
+    font-weight: 600;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .bar-name.plain {
+    color: var(--text-2);
+  }
+
+  .bar-timer {
+    flex: none;
+    font-size: var(--text-size-small);
+    font-variant-numeric: tabular-nums;
+    color: var(--focus-task-accent);
+  }
+
+  .bar-timer.paused {
+    color: var(--text-2);
+  }
+
+  .bar.focusing {
+    gap: 8px;
+  }
+
+  .bar.focusing .bar-count {
+    flex: 1 1 auto;
   }
 
   .unlocked .bar {
@@ -1091,6 +1671,11 @@
     color: var(--accent);
   }
 
+  .icon-button:disabled {
+    opacity: 0.4;
+    pointer-events: none;
+  }
+
   .icon-button:focus-visible,
   .group-head:focus-visible,
   .text-button:focus-visible,
@@ -1145,6 +1730,27 @@
 
   .overdue > .group-head {
     color: var(--overdue);
+  }
+
+  /* While a task is dragged: a heading it can be dropped on, and the one under the pointer. */
+  .group-head.drop-target {
+    margin: 0 -6px 4px;
+    padding-right: 6px;
+    padding-left: 6px;
+    border-bottom-color: transparent;
+    border-radius: var(--radius-control);
+    background: var(--drop-surface);
+    outline: 1px dashed var(--drop-edge);
+    outline-offset: -1px;
+  }
+
+  .group-head.drop-hover {
+    background: var(--drop-hover);
+  }
+
+  /* An empty day, listed only while a task is dragged, is big enough to hit. */
+  .group-head.roomy {
+    min-height: var(--drop-empty-height);
   }
 
   /* A heading with a control at its end: on a narrow widget the control goes to a line of its own. */
@@ -1332,7 +1938,9 @@
     outline-offset: -1px;
   }
 
-  /* Runs out as the time to undo does. Kept in step with UNDO_WINDOW in src-tauri/src/sync/actions.rs. */
+  /* Runs out as the time to undo does: for a completion 5 s, kept in step with
+     UNDO_WINDOW in src-tauri/src/sync/actions.rs; for a move the page sets
+     --countdown-length from MOVE_UNDO_MS in src/lib/moves.ts. */
   .countdown {
     position: absolute;
     bottom: 0;
@@ -1342,7 +1950,7 @@
     background: var(--accent);
     opacity: 0.75;
     transform-origin: left;
-    animation: countdown 5s linear forwards;
+    animation: countdown var(--countdown-length, 5s) linear forwards;
   }
 
   @keyframes countdown {
@@ -1473,6 +2081,31 @@
 
   .toast.settings-problem {
     box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
+  }
+
+  /* The name of the task being dragged, following the pointer. */
+  .ghost {
+    position: fixed;
+    z-index: 10;
+    top: 0;
+    left: 0;
+    max-width: var(--drag-ghost-max-width);
+    padding: var(--drag-ghost-padding);
+    overflow: hidden;
+    border-radius: var(--radius-control);
+    background: var(--drag-surface);
+    box-shadow:
+      0 0 0 1px var(--hairline-strong),
+      0 4px 14px var(--shadow-strong);
+    font-size: var(--text-size-small);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+    pointer-events: none;
+  }
+
+  :global(html.dragging-task),
+  :global(html.dragging-task *) {
+    cursor: grabbing !important;
   }
 
   @media (prefers-reduced-motion: reduce) {

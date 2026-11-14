@@ -12,12 +12,12 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.14.0 and
-#                                        0.14.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.15.0 and
+#                                        0.15.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.12.0, commit
-#                                        b7595ca) in a detached git worktree with
+#                                        the user has installed (0.14.0, commit
+#                                        00e2ded) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
@@ -56,12 +56,12 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.14.0',
-    [string]$Second = '0.14.1',
+    [string]$First = '0.15.0',
+    [string]$Second = '0.15.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.12.0',
-    [string]$PreviousCommit = 'b7595ca',
+    [string]$Previous = '0.14.0',
+    [string]$PreviousCommit = '00e2ded',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
@@ -1031,8 +1031,16 @@ if ($BuildPrevious) {
     try {
         $treeVersion = (Get-Content -LiteralPath (Join-Path $tree 'src-tauri\tauri.conf.json') -Raw | ConvertFrom-Json).version
         if ($treeVersion -ne $Previous) { throw "Commit $PreviousCommit is version $treeVersion, not $Previous." }
-        # The same packages as this tree's, which only changed versions since.
-        New-Item -ItemType Junction -Path $link -Target (Join-Path $root 'node_modules') | Out-Null
+        # The same packages as this tree's, which only changed versions since:
+        # its own, or, for a worktree inside the main checkout (whose own
+        # node_modules may be empty), the first folder above it that has them.
+        $packages = $null
+        for ($dir = $root; $dir; $dir = Split-Path -Parent $dir) {
+            $candidate = Join-Path $dir 'node_modules'
+            if (Test-Path -LiteralPath (Join-Path $candidate '.bin\tauri.cmd')) { $packages = $candidate; break }
+        }
+        if (-not $packages) { throw "No node_modules with the Tauri CLI in $root or a folder above it; run npm install." }
+        New-Item -ItemType Junction -Path $link -Target $packages | Out-Null
         $log = Join-Path $logDir "build-previous-$Previous.txt"
         $env:TICKPANE_BUILT_IN_API_BASE = $mockBase
         $env:CARGO_TARGET_DIR = $previousTarget

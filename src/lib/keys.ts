@@ -1,7 +1,8 @@
 // What a key does in the widget's list: the arrow keys move between the
 // tasks, Space or Enter completes the one the keyboard is on, the right and
 // left arrows open and close its details, and Ctrl+Z brings back what was
-// just completed. Pure, so the rules can be tested; Widget.svelte does the rest.
+// just completed; Ctrl+F searches, D picks a day, Alt+Up and Alt+Down move a
+// task a day, and F makes it the focus task. Pure, so the rules can be tested; Widget.svelte does the rest.
 
 /** The parts of a keyboard event that matter here. */
 export interface Press {
@@ -29,6 +30,16 @@ export type ListAction =
   | { kind: "open" }
   | { kind: "close" }
   | { kind: "undo" }
+  /** Ctrl+F: open the search box. */
+  | { kind: "search" }
+  /** Enter on a search result: show the task in the widget's views. */
+  | { kind: "openInView" }
+  /** D: open the reschedule picker. */
+  | { kind: "pickDay" }
+  /** Alt+Down (1) or Alt+Up (-1): move the task one day later or earlier. */
+  | { kind: "nudge"; by: 1 | -1 }
+  /** F: make this task the focus task, or stop focusing on it. */
+  | { kind: "focus" }
   | { kind: "none" };
 
 const NONE: ListAction = { kind: "none" };
@@ -39,14 +50,27 @@ const NONE: ListAction = { kind: "none" };
  * Otherwise they work once the keyboard is in the list, because the widget
  * may then be behind other windows, where nothing should happen unseen.
  */
-export function listKey(press: Press, place: KeyPlace, peeking: boolean): ListAction {
+export function listKey(press: Press, place: KeyPlace, peeking: boolean, mode: "list" | "search" = "list"): ListAction {
+  // Ctrl+F opens the search from anywhere, even a text field, which has no use for it.
+  if (press.ctrlKey && !press.altKey && !press.metaKey && !press.shiftKey && press.key.toLowerCase() === "f") {
+    return { kind: "search" };
+  }
   if (place === "own") return NONE;
+  // Ctrl+Z takes back what the Undo bar offers, from anywhere on the page but
+  // a text field (which has its own Undo): after a drag or a click on the
+  // focus card the keyboard is on no row. Keys reach the page only while the
+  // widget has the keyboard, and the bar shows only for a few seconds after
+  // something was done in the widget, so this is not a change made unseen.
+  if (press.ctrlKey && !press.altKey && !press.metaKey && !press.shiftKey && press.key.toLowerCase() === "z") {
+    return { kind: "undo" };
+  }
   const reached = place !== "elsewhere" || peeking;
   if (!reached) return NONE;
 
   const plain = !press.ctrlKey && !press.altKey && !press.metaKey && !press.shiftKey;
-  if (press.ctrlKey && !press.altKey && !press.metaKey && !press.shiftKey && press.key.toLowerCase() === "z") {
-    return { kind: "undo" };
+  if (place === "row" && press.altKey && !press.ctrlKey && !press.metaKey && !press.shiftKey) {
+    if (press.key === "ArrowDown") return { kind: "nudge", by: 1 };
+    if (press.key === "ArrowUp") return { kind: "nudge", by: -1 };
   }
   if (!plain) return NONE;
 
@@ -61,8 +85,16 @@ export function listKey(press: Press, place: KeyPlace, peeking: boolean): ListAc
       return { kind: "move", to: "last" };
     // On a button, these keys press the button, as they always do.
     case " ":
-    case "Enter":
       return place === "row" ? { kind: "complete" } : NONE;
+    case "Enter":
+      if (place !== "row") return NONE;
+      return mode === "search" ? { kind: "openInView" } : { kind: "complete" };
+    case "d":
+    case "D":
+      return place === "row" ? { kind: "pickDay" } : NONE;
+    case "f":
+    case "F":
+      return place === "row" ? { kind: "focus" } : NONE;
     case "ArrowRight":
       return place === "row" ? { kind: "open" } : NONE;
     case "ArrowLeft":

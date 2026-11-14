@@ -377,7 +377,8 @@ fn set_aside(path: &Path, why: &str) -> Loaded {
 
 /// Renames the file to the first name of this kind that is free:
 /// `settings.unreadable.json`, `settings.unreadable-2.json`, and so on.
-fn keep_aside(path: &Path) -> io::Result<PathBuf> {
+/// Also used for `focus.json` (src-tauri/src/focus.rs).
+pub(crate) fn keep_aside(path: &Path) -> io::Result<PathBuf> {
     let stem = path.file_stem().unwrap_or_default().to_string_lossy();
     for number in 1..=99 {
         let suffix = if number == 1 { String::new() } else { format!("-{number}") };
@@ -387,7 +388,7 @@ fn keep_aside(path: &Path) -> io::Result<PathBuf> {
             return Ok(aside);
         }
     }
-    Err(io::Error::other("too many unreadable settings files have been kept already"))
+    Err(io::Error::other("too many unreadable files of this name have been kept already"))
 }
 
 /// Writes the settings through a temporary file, so a crash cannot leave half a file behind.

@@ -85,6 +85,16 @@ skin, use hex. For example, `rgba(255, 255, 255, 0.92)` is `#ffffffeb`, because
 | `eventAccent`    | The dot of an event whose calendar has no colour of its own. | `#b8a4ff`                                          |
 | `eventBackground` | The fill behind an event row.                             | `rgba(184, 164, 255, 0.1)`                           |
 | `eventHover`     | The fill behind an event row under the pointer, and behind its opened details. | `rgba(184, 164, 255, 0.18)`     |
+| `searchMark` | The fill behind matched text in search results. | `rgba(255, 207, 92, 0.3)` |
+| `searchMarkText` | Matched text in search results, on top of that fill. | `var(--text)`, that is `text` |
+| `dropTarget` | The fill of a drop target (Today, Tomorrow, a day) while a task is dragged. | `rgba(125, 183, 255, 0.08)` |
+| `dropTargetHover` | The fill of the drop target under the pointer. | `rgba(125, 183, 255, 0.22)` |
+| `dropTargetBorder` | The dashed edge of drop targets. | `rgba(125, 183, 255, 0.5)` |
+| `dragGhost` | The label that follows the pointer while a task is dragged. | `rgba(46, 46, 52, 0.97)` |
+| `focusTaskBackground` | The fill of the focus card. | `rgba(125, 183, 255, 0.1)` |
+| `focusTaskAccent` | The edge and the mark of the focus card. | `var(--accent)`, that is `accent` |
+| `timerProgress` | The run-down line of the focus timer. | `var(--accent)`, that is `accent` |
+| `timerTrack` | The line behind the timer's run-down line. | `rgba(255, 255, 255, 0.12)` |
 | `track`          | The track of a switch or a slider.                         | `rgba(255, 255, 255, 0.18)`                          |
 | `thumb`          | The knob of a switch or a slider.                          | `#f2f4f8`                                            |
 | `thumbBorder`    | The edge of the knob.                                      | `rgba(0, 0, 0, 0.35)`                                |

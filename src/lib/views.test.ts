@@ -25,11 +25,15 @@ import {
   hiddenIds,
   moveFailure,
   overdueCount,
+  placeTask,
   projectTree,
+  SEARCH_LIMIT,
+  searchTasks,
   subtaskRows,
   timedTasks,
   undoSummary,
   viewTitle,
+  type SearchFields,
 } from "./views";
 
 // Monday 9 November 2026, noon, in whatever zone the tests run in.
@@ -606,5 +610,240 @@ describe("calendar events in the views", () => {
     expect(countLabel(empty.total)).toBe("No tasks");
     expect(empty.groups[0].events).toHaveLength(3);
     expect(buildView({ kind: "upcoming" }, dataset([]), null, NONE, NOW, {}, events).total).toBe(0);
+  });
+});
+
+describe("drop days and allDays", () => {
+  const tomorrow = addDays(TODAY, 1);
+
+  it("gives the Today group today and every other group no drop day", () => {
+    const data = dataset([task({ on: "2026-11-01" }), task({ on: TODAY })]);
+    const groups = buildView({ kind: "today" }, data, null, NONE, NOW).groups;
+    expect(groups.map((each) => [each.id, each.dropDay])).toEqual([
+      ["overdue", null],
+      ["today", TODAY],
+    ]);
+    for (const view of [{ kind: "projects" }, { kind: "project", projectId: "inbox" }] as const) {
+      for (const each of buildView(view, data, null, NONE, NOW).groups) expect(each.dropDay).toBeNull();
+    }
+    for (const each of buildView({ kind: "filter", query: "x" }, data, [data.tasks[0]], NONE, NOW).groups) expect(each.dropDay).toBeNull();
+  });
+
+  it("gives each Upcoming day its day and No date none", () => {
+    const data = dataset([task({ on: "2026-11-01" }), task({ on: tomorrow }), task()]);
+    const groups = buildView({ kind: "upcoming" }, data, null, NONE, NOW).groups;
+    expect(groups.map((each) => [each.id, each.dropDay])).toEqual([
+      ["overdue", null],
+      [`day:${tomorrow}`, tomorrow],
+      ["undated", "none"],
+    ]);
+  });
+
+  it("lists all seven days and an empty No date group with allDays, as targets", () => {
+    const data = dataset([task({ on: tomorrow })]);
+    const view = buildView({ kind: "upcoming" }, data, null, NONE, NOW, { allDays: true });
+    expect(view.groups.map((each) => each.id)).toEqual([...Array.from({ length: 7 }, (_, offset) => `day:${addDays(TODAY, offset)}`), "undated"]);
+    const empty = view.groups.find((each) => each.id === `day:${TODAY}`)!;
+    expect(empty.count).toBe(0);
+    expect(empty.rows).toEqual([]);
+    expect(empty.dropDay).toBe(TODAY);
+    const undated = view.groups.at(-1)!;
+    expect([undated.count, undated.dropDay]).toEqual([0, "none"]);
+    expect(view.total).toBe(1);
+    // Without allDays only the day with a task is listed.
+    expect(buildView({ kind: "upcoming" }, data, null, NONE, NOW).groups.map((each) => each.id)).toEqual([`day:${tomorrow}`]);
+  });
+});
+
+describe("searchTasks", () => {
+  const all: SearchFields = { descriptions: true, projects: true, labels: true };
+  const search = (data: TaskData, query: string, fields: SearchFields = all, options = {}) => searchTasks(data, query, NOW, options, fields);
+  const names = (data: TaskData, query: string, fields: SearchFields = all) => search(data, query, fields).rows.map((each) => each.task.content);
+
+  it("finds nothing for an empty query", () => {
+    expect(search(dataset([task({ content: "Anything" })]), "   ")).toEqual({ rows: [], total: 0 });
+  });
+
+  it("ignores case and accents and marks the original letters", () => {
+    const data = dataset([task({ content: "Mergi la școală" }), task({ content: "ŞCOALĂ nouă" }), task({ content: "Alt lucru" })]);
+    const found = search(data, "scoala");
+    expect(found.total).toBe(2);
+    const first = found.rows.find((each) => each.task.content === "Mergi la școală")!;
+    expect(first.match.name).toEqual([{ start: 9, end: 15 }]);
+    expect(names(data, "ȘCOALA NOUA")).toEqual(["ŞCOALĂ nouă"]);
+  });
+
+  it("needs every word, found in any field", () => {
+    const data = dataset(
+      [task({ content: "Pay rent", description: "for the flat", labels: ["home"] }), task({ content: "Pay bills", description: "electricity" })],
+      [project("inbox", { name: "Personal", inbox_project: true })],
+    );
+    expect(names(data, "pay flat home personal")).toEqual(["Pay rent"]);
+    expect(names(data, "pay nowhere")).toEqual([]);
+    expect(names(data, "pay").sort()).toEqual(["Pay bills", "Pay rent"]);
+  });
+
+  it("leaves out tasks being completed and tasks of archived projects", () => {
+    const done = task({ content: "Report done" });
+    const archived = task({ content: "Report archived", project_id: "gone" });
+    const open = task({ content: "Report open" });
+    const data = ticking(dataset([done, archived, open]), [done]);
+    expect(names(data, "report")).toEqual(["Report open"]);
+  });
+
+  it("finds subtasks, with the plain name of the task they are under", () => {
+    const parent = task({ content: "**Trip** to Brașov" });
+    const child = task({ content: "Book hotel", parent_id: parent.id });
+    const found = search(dataset([parent, child]), "hotel");
+    expect(found.rows).toHaveLength(1);
+    expect(found.rows[0].task).toBe(child);
+    expect(found.rows[0].parent).toBe("Trip to Brașov");
+    expect(search(dataset([parent, child]), "trip").rows[0].parent).toBeNull();
+  });
+
+  it("matches the plain name of a task written in Markdown", () => {
+    const data = dataset([task({ content: "[Docs](https://example.com/hidden) review" })]);
+    expect(names(data, "docs")).toHaveLength(1);
+    expect(names(data, "hidden")).toHaveLength(0);
+    expect(search(data, "docs").rows[0].match.name).toEqual([{ start: 0, end: 4 }]);
+  });
+
+  it("gives a snippet only for a description match, with shifted marks", () => {
+    const long = `${"intro ".repeat(40)}the tax form is due\n\n  soon ${"outro ".repeat(40)}`;
+    const data = dataset([task({ content: "Taxes", description: long }), task({ content: "Form", description: "short" })]);
+    const found = search(data, "tax form");
+    expect(found.rows).toHaveLength(1);
+    const piece = found.rows[0].snippet!;
+    expect(piece.text.startsWith("…")).toBe(true);
+    expect(piece.text).toContain("the tax form is due soon");
+    expect(piece.marks.map((mark) => piece.text.slice(mark.start, mark.end))).toEqual(["tax", "form"]);
+    // A match in the name only has no snippet.
+    expect(search(data, "taxes").rows[0].snippet).toBeNull();
+  });
+
+  it("reads a description written in Markdown as the opened task shows it", () => {
+    const data = dataset([task({ content: "Launch", description: "Send the **press kit**, see [the brief](https://example.com/secret-plan).\n- call the printer" })]);
+    const piece = search(data, "press kit").rows[0].snippet!;
+    expect(piece.text).toBe("Send the press kit, see the brief. • call the printer");
+    expect(piece.marks.map((mark) => piece.text.slice(mark.start, mark.end))).toEqual(["press", "kit"]);
+    // A Markdown link is searched by its text, not by where it leads.
+    expect(names(data, "brief")).toEqual(["Launch"]);
+    expect(names(data, "secret")).toEqual([]);
+  });
+
+  it("does not search descriptions unless asked to", () => {
+    const data = dataset([task({ content: "Taxes", description: "the secret word" })]);
+    expect(names(data, "secret")).toEqual(["Taxes"]);
+    expect(names(data, "secret", { ...all, descriptions: false })).toEqual([]);
+    expect(search(data, "taxes secret", { ...all, descriptions: false }).total).toBe(0);
+    expect(search(data, "taxes", { ...all, descriptions: false }).rows[0].snippet).toBeNull();
+  });
+
+  it("searches project names and labels only where the source has them", () => {
+    const data = dataset([task({ content: "Plain", labels: ["urgent"] })], [project("inbox", { name: "Casa", inbox_project: true })]);
+    expect(names(data, "casa")).toEqual(["Plain"]);
+    expect(names(data, "casa", { ...all, projects: false })).toEqual([]);
+    expect(names(data, "urgent")).toEqual(["Plain"]);
+    expect(names(data, "urgent", { ...all, labels: false })).toEqual([]);
+  });
+
+  it("builds rows as the lists do, with the due chip and project", () => {
+    const data = dataset([task({ content: "Pay", on: TODAY })], [project("inbox", { name: "Home", inbox_project: true })]);
+    const row = search(data, "pay").rows[0];
+    expect(row.due?.text).toBe("Today");
+    expect(row.project?.name).toBe("Home");
+    expect(row.subtasks).toBe(0);
+    expect(search(data, "pay", all, { projects: false }).rows[0].project).toBeNull();
+  });
+
+  it("orders by score, then due date, then list order", () => {
+    const data = dataset([
+      task({ content: "xreport", on: "2026-11-10" }),
+      task({ content: "Report late", on: "2026-11-20" }),
+      task({ content: "Report soon", on: "2026-11-11" }),
+      task({ content: "Report undated", child_order: 5 }),
+      task({ content: "Report undated first", child_order: 2 }),
+      task({ content: "Other", description: "report" }),
+    ]);
+    expect(names(data, "report")).toEqual(["Report soon", "Report late", "Report undated first", "Report undated", "xreport", "Other"]);
+  });
+
+  it("lists at most SEARCH_LIMIT and counts them all", () => {
+    expect(SEARCH_LIMIT).toBe(50);
+    const many = Array.from({ length: 70 }, (_, index) => task({ content: `Item ${index}`, child_order: index }));
+    const found = search(dataset(many), "item");
+    expect(found.rows).toHaveLength(50);
+    expect(found.total).toBe(70);
+    expect(found.rows[0].task.content).toBe("Item 0");
+  });
+});
+
+describe("placeTask", () => {
+  const today = { kind: "today" } as const;
+  const upcoming = { kind: "upcoming" } as const;
+  const projects = { kind: "projects" } as const;
+  const filter = { kind: "filter", query: "x" } as const;
+  const place = (id: string, data: TaskData, candidates: Parameters<typeof placeTask>[2], collapsed: ReadonlySet<string> = NONE, tasks: Task[] | null = null) =>
+    placeTask(id, data, candidates, collapsed, NOW, {}, tasks);
+
+  it("keeps the current view when it lists the task, else takes the next that does", () => {
+    const here = task({ content: "Due today", on: TODAY });
+    const there = task({ content: "Other" });
+    const data = dataset([here, there]);
+    expect(place(here.id, data, [today, upcoming, projects])).toEqual({ view: today, rowId: here.id, expand: null });
+    // Upcoming lists an undated task in No date, which is folded by default only when the page folds it.
+    expect(place(there.id, data, [today, upcoming, projects])).toEqual({ view: upcoming, rowId: there.id, expand: null });
+  });
+
+  it("prefers a view that lists the task in a group that is not folded", () => {
+    const undated = task({ content: "Undated" });
+    const data = dataset([undated]);
+    expect(place(undated.id, data, [upcoming, projects], new Set(["undated"]))).toEqual({ view: projects, rowId: undated.id, expand: null });
+  });
+
+  it("names the folded group to unfold when only a folded group lists the task", () => {
+    const undated = task({ content: "Undated" });
+    const data = dataset([undated]);
+    expect(place(undated.id, data, [upcoming], new Set(["undated"]))).toEqual({ view: upcoming, rowId: undated.id, expand: "undated" });
+    expect(place(undated.id, data, [upcoming])).toEqual({ view: upcoming, rowId: undated.id, expand: null });
+  });
+
+  it("takes a view that lists the task itself over an earlier one that lists only its parent", () => {
+    const parent = task({ content: "Parent", on: TODAY });
+    const child = task({ content: "Child" });
+    child.parent_id = parent.id;
+    const data = dataset([parent, child]);
+    // Today lists only the parent, so the child is listed nowhere there but is under a listed task.
+    expect(place(child.id, data, [today])).toEqual({ view: today, rowId: parent.id, expand: null });
+    // Upcoming lists the undated child itself, which beats Today's listing of its parent.
+    expect(place(child.id, data, [today, upcoming])).toEqual({ view: upcoming, rowId: child.id, expand: null });
+    // The filter view lists the child itself.
+    expect(place(child.id, data, [today, filter], NONE, [child])).toEqual({ view: filter, rowId: child.id, expand: null });
+  });
+
+  it("falls back to the nearest listed task above a subtask that no view lists", () => {
+    const top = task({ content: "Top", on: TODAY });
+    const middle = task({ content: "Middle", parent_id: top.id });
+    const leaf = task({ content: "Leaf", parent_id: middle.id });
+    const data = dataset([top, middle, leaf]);
+    expect(place(leaf.id, data, [today])).toEqual({ view: today, rowId: top.id, expand: null });
+    // The filter view lists the middle task but not the top one: that is nearer.
+    expect(place(leaf.id, data, [filter], NONE, [middle])?.rowId).toBe(middle.id);
+  });
+
+  it("is null when no view lists the task or anything above it", () => {
+    const closing = task({ content: "Being completed" });
+    const data = ticking(dataset([closing, task({ on: TODAY })]), [closing]);
+    expect(place(closing.id, data, [today, upcoming, projects])).toBeNull();
+    expect(place("missing", data, [today])).toBeNull();
+    const dated = task({ on: TODAY });
+    expect(place(dated.id, dataset([dated]), [{ kind: "project", projectId: "other" }])).toBeNull();
+  });
+
+  it("is not fooled by a loop in the parents", () => {
+    const a = task({ content: "A" });
+    const b = task({ content: "B", parent_id: a.id });
+    a.parent_id = b.id;
+    expect(place(a.id, dataset([a, b]), [filter])).toBeNull();
   });
 });

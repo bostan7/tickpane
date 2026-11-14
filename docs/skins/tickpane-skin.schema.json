@@ -224,6 +224,46 @@
           "$ref": "#/$defs/color",
           "description": "Sets --event-hover."
         },
+        "searchMark": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --search-mark."
+        },
+        "searchMarkText": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --search-mark-text."
+        },
+        "dropTarget": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --drop-surface."
+        },
+        "dropTargetHover": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --drop-hover."
+        },
+        "dropTargetBorder": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --drop-edge."
+        },
+        "dragGhost": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --drag-surface."
+        },
+        "focusTaskBackground": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --focus-task-surface."
+        },
+        "focusTaskAccent": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --focus-task-accent."
+        },
+        "timerProgress": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --timer-progress."
+        },
+        "timerTrack": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --timer-track."
+        },
         "track": {
           "$ref": "#/$defs/color",
           "description": "Sets --track."

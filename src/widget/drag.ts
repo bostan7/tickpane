@@ -1,0 +1,230 @@
+// Dragging a task to another day, with pointer events rather than HTML drag
+// and drop: the widget window keeps Tauri's own file-drop handler, which on
+// Windows stops HTML drag and drop inside the web view. A press with the left
+// mouse button or a pen on the text of a task row becomes a drag once the
+// pointer has moved a few pixels; touch keeps scrolling. While it lasts, the
+// list has the pointer, scrolls by itself near its edges, and tells the widget
+// which drop target (an element with `data-drop-day`) is under the pointer.
+// Esc, losing the pointer or the window losing the keyboard cancels it. The
+// rules (how far, how fast) are in src/lib/moves.ts.
+
+import { autoScrollStep, dragBegins } from "../lib/moves";
+
+/** On `<html>` while a task is dragged: the cursor, and no hover bars on the rows. */
+export const DRAGGING_CLASS = "dragging-task";
+
+export interface DragHandlers {
+  /** The task a press on this row would drag, or null when it may not be dragged. */
+  pick(row: HTMLElement): string | null;
+  /** The press has become a drag, at (x, y) in the window. */
+  begin(taskId: string, x: number, y: number): void;
+  /** The pointer is at (x, y), over the drop target `target` (its `data-drop-day`), or over none. */
+  move(x: number, y: number, target: string | null): void;
+  /** The task was let go over a drop target. Called before `end`. */
+  drop(taskId: string, target: string): void;
+  /** The drag is over, dropped or not. */
+  end(): void;
+}
+
+interface Press {
+  pointerId: number;
+  taskId: string;
+  startX: number;
+  startY: number;
+  x: number;
+  y: number;
+  /** It has moved far enough to be a drag. */
+  dragging: boolean;
+  frame: number;
+}
+
+/** What a press must not start on: the row's buttons and tick, a field, the editor, the calendar. */
+const NOT_A_HANDLE = "button, input, textarea, select, a, form, [role='menu'], [data-keys='own']";
+
+/** Follows presses in `list`. Returns what stops it, which also cancels a drag under way. */
+export function attachDrag(list: HTMLElement, handlers: DragHandlers): () => void {
+  let press: Press | null = null;
+  /** Takes away the listener that swallows the click after a drag, while there is one. */
+  let swallowing: (() => void) | null = null;
+  /** Takes away the wait for the release of a button whose drag was cancelled, while there is one. */
+  let waiting: (() => void) | null = null;
+
+  const targetAt = (x: number, y: number): string | null =>
+    document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-drop-day]")?.dataset.dropDay ?? null;
+
+  function onPointerDown(event: PointerEvent) {
+    // A press whose release never came (let go outside the window, say) is over.
+    if (press?.dragging) cancel();
+    else release();
+    if (event.button !== 0 || event.pointerType === "touch" || !event.isPrimary) return;
+    if (!(event.target instanceof Element)) return;
+    const handle = event.target.closest("[data-drag-handle]");
+    if (!handle || !list.contains(handle) || event.target.closest(NOT_A_HANDLE)) return;
+    const row = handle.closest<HTMLElement>("[data-row]");
+    if (!row || row.dataset.depth !== "0" || row.closest("[data-leaving]")) return;
+    const taskId = handlers.pick(row);
+    if (taskId === null) return;
+    press = { pointerId: event.pointerId, taskId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, dragging: false, frame: 0 };
+    window.addEventListener("pointermove", onPointerMove, true);
+    window.addEventListener("pointerup", onPointerUp, true);
+    window.addEventListener("pointercancel", onPointerCancel, true);
+  }
+
+  function onPointerMove(event: PointerEvent) {
+    if (!press || event.pointerId !== press.pointerId) return;
+    press.x = event.clientX;
+    press.y = event.clientY;
+    if (!press.dragging) {
+      // The button was let go where its release was not seen: it was only a press.
+      if ((event.buttons & 1) === 0) {
+        release();
+        return;
+      }
+      if (!dragBegins(press.x - press.startX, press.y - press.startY)) return;
+      begin(press);
+      return;
+    }
+    event.preventDefault();
+    handlers.move(press.x, press.y, targetAt(press.x, press.y));
+  }
+
+  function begin(current: Press) {
+    try {
+      list.setPointerCapture(current.pointerId);
+    } catch {
+      // The pointer is gone already: there is nothing to drag.
+      release();
+      return;
+    }
+    current.dragging = true;
+    list.addEventListener("lostpointercapture", onLostCapture);
+    window.addEventListener("keydown", onKeyDown, true);
+    window.addEventListener("blur", cancel);
+    document.documentElement.classList.add(DRAGGING_CLASS);
+    handlers.begin(current.taskId, current.x, current.y);
+    handlers.move(current.x, current.y, targetAt(current.x, current.y));
+    current.frame = requestAnimationFrame(scroll);
+  }
+
+  // Near the top or the bottom of the list, the list scrolls a little every
+  // frame, and what is under the pointer is looked at again. Over the strip of
+  // targets at the top it stays still, so that a target there can be reached.
+  function scroll() {
+    if (!press?.dragging) return;
+    const box = list.getBoundingClientRect();
+    const strip = list.querySelector("[data-drop-strip]")?.getBoundingClientRect();
+    const top = strip ? strip.bottom : box.top;
+    const overStrip = strip !== undefined && press.y >= box.top && press.y < strip.bottom;
+    const step = overStrip ? 0 : autoScrollStep(press.y, top, box.bottom);
+    if (step !== 0) {
+      const before = list.scrollTop;
+      list.scrollTop += step;
+      if (list.scrollTop !== before) handlers.move(press.x, press.y, targetAt(press.x, press.y));
+    }
+    press.frame = requestAnimationFrame(scroll);
+  }
+
+  function onPointerUp(event: PointerEvent) {
+    if (!press || event.pointerId !== press.pointerId) return;
+    const { dragging, taskId } = press;
+    const target = dragging ? targetAt(event.clientX, event.clientY) : null;
+    release();
+    if (!dragging) return;
+    swallowClick();
+    if (target !== null) handlers.drop(taskId, target);
+    handlers.end();
+  }
+
+  function onPointerCancel(event: PointerEvent) {
+    if (press && event.pointerId === press.pointerId) cancel();
+  }
+
+  function onLostCapture(event: PointerEvent) {
+    if (press && event.pointerId === press.pointerId) cancel();
+  }
+
+  function onKeyDown(event: KeyboardEvent) {
+    if (event.key !== "Escape") return;
+    // The Esc is the drag's alone: it does not also close the search or end a peek.
+    event.preventDefault();
+    event.stopPropagation();
+    cancel();
+  }
+
+  /** Ends a drag without a drop. The button may still be down: its release then clicks nothing. */
+  function cancel() {
+    if (!press) return;
+    const { dragging, pointerId } = press;
+    release();
+    if (!dragging) return;
+    stopWaiting();
+    const afterRelease = (event: PointerEvent) => {
+      if (event.pointerId !== pointerId) return;
+      stopWaiting();
+      swallowClick();
+    };
+    window.addEventListener("pointerup", afterRelease, true);
+    // A pointer that was lost has no release to wait for.
+    const timer = setTimeout(stopWaiting, 10_000);
+    waiting = () => {
+      window.removeEventListener("pointerup", afterRelease, true);
+      clearTimeout(timer);
+    };
+    handlers.end();
+  }
+
+  function stopWaiting() {
+    waiting?.();
+    waiting = null;
+  }
+
+  /** Forgets the press and undoes everything a drag set up. */
+  function release() {
+    if (!press) return;
+    const { pointerId, frame } = press;
+    press = null;
+    cancelAnimationFrame(frame);
+    window.removeEventListener("pointermove", onPointerMove, true);
+    window.removeEventListener("pointerup", onPointerUp, true);
+    window.removeEventListener("pointercancel", onPointerCancel, true);
+    window.removeEventListener("keydown", onKeyDown, true);
+    window.removeEventListener("blur", cancel);
+    // Taken off first, so that letting the pointer go here is not taken for losing it.
+    list.removeEventListener("lostpointercapture", onLostCapture);
+    if (list.hasPointerCapture(pointerId)) list.releasePointerCapture(pointerId);
+    document.documentElement.classList.remove(DRAGGING_CLASS);
+  }
+
+  // The release that ends a drag is followed by a click, on whatever the
+  // press and the release have in common: it must not open, edit or tick
+  // anything. A release with no click after it leaves nothing waiting.
+  function swallowClick() {
+    stopSwallowing();
+    const swallow = (event: MouseEvent) => {
+      event.preventDefault();
+      event.stopPropagation();
+      stopSwallowing();
+    };
+    window.addEventListener("click", swallow, true);
+    const timer = setTimeout(stopSwallowing, 100);
+    swallowing = () => {
+      window.removeEventListener("click", swallow, true);
+      clearTimeout(timer);
+    };
+  }
+
+  function stopSwallowing() {
+    swallowing?.();
+    swallowing = null;
+  }
+
+  list.addEventListener("pointerdown", onPointerDown);
+  return () => {
+    list.removeEventListener("pointerdown", onPointerDown);
+    const dragging = press?.dragging ?? false;
+    release();
+    stopWaiting();
+    stopSwallowing();
+    if (dragging) handlers.end();
+  };
+}

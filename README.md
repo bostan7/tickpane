@@ -11,7 +11,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.14.0" src="https://img.shields.io/badge/version-0.14.0-2F7BFF">
+  <img alt="Version 0.15.0" src="https://img.shields.io/badge/version-0.15.0-2F7BFF">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E">
   <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
@@ -82,8 +82,10 @@
 </table>
 
 Also: five views (Today, Upcoming, All projects, a project, a Todoist filter),
-reschedule and edit in place, move everything overdue to today in one go, full
-keyboard control while peeking, and an offline copy when the internet drops.
+reschedule and edit in place, drag a task to another day, move everything
+overdue to today in one go, search every task (offline too), a focus task with
+a timer, full keyboard control while peeking, and an offline copy when the
+internet drops.
 
 - **Changes made offline are kept.** Tick, add or edit a task with no internet
   and it shows at once, with a small clock and "2 waiting to send" at the
@@ -100,7 +102,7 @@ keyboard control while peeking, and an offline copy when the internet drops.
 
 ## Install
 
-1. Download `Tickpane_0.14.0_x64-setup.exe` from
+1. Download `Tickpane_0.15.0_x64-setup.exe` from
    [Releases](https://github.com/bostan7/tickpane/releases/latest).
 2. Run it. It installs for your Windows account only, with no administrator
    rights, and can start Tickpane with Windows.
@@ -115,7 +117,7 @@ keyboard control while peeking, and an offline copy when the internet drops.
 
 The setup file is not code-signed yet, so Windows SmartScreen may stop a
 downloaded copy. Click **More info**, check that the app is
-`Tickpane_0.14.0_x64-setup.exe` from "Unknown publisher", and click **Run
+`Tickpane_0.15.0_x64-setup.exe` from "Unknown publisher", and click **Run
 anyway**. If Smart App Control is on, Windows blocks unsigned programs entirely.
 See the [install guide](docs/install.md#windows-protected-your-pc) for details.
 
@@ -161,6 +163,9 @@ install it. **[How to make a skin →](docs/skins.md)**
 | <kbd>↑</kbd> <kbd>↓</kbd> | Move through tasks while peeking |
 | <kbd>Space</kbd> / <kbd>Enter</kbd> | Complete the task, with <kbd>Ctrl</kbd>+<kbd>Z</kbd> to undo |
 | <kbd>→</kbd> <kbd>←</kbd> | Open or close a task |
+| <kbd>Ctrl</kbd>+<kbd>F</kbd> | Search your tasks |
+| <kbd>D</kbd>, <kbd>Alt</kbd>+<kbd>↓</kbd> <kbd>↑</kbd> | Move the task to another day |
+| <kbd>F</kbd> | Make the task the focus task, with a timer |
 
 Both hotkeys can be changed or switched off in Settings.
 
@@ -169,8 +174,8 @@ Both hotkeys can be changed or switched off in Settings.
 - [Installing, updating and uninstalling](docs/install.md)
 - [Sources: Todoist, Notion and Google](docs/sources.md)
 - [Markdown notes and Obsidian](docs/markdown.md)
-- [Using Tickpane](docs/using.md): the widget, views, tasks, done today, quick
-  add, peeking, reminders
+- [Using Tickpane](docs/using.md): the widget, views, tasks, moving tasks, search,
+  focus and timer, done today, quick add, peeking, reminders
 - [Settings and hotkeys](docs/settings.md)
 - [Making a skin](docs/skins.md)
 - [Where your data is kept](docs/data-and-privacy.md)

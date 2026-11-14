@@ -713,6 +713,57 @@ export const getCalendarEvents = () => invoke<CalendarData>("get_calendar_events
 /** Opens an event in Google Calendar in the browser. Rejects with a message for the user. */
 export const openEvent = (key: string) => invoke<void>("open_event", { key });
 
+// The focus task and its timer: kept on this PC only, never in the service.
+// Mirrors src-tauri/src/focus.rs.
+
+/** Focus time, or the break after it. */
+export type TimerPhase = "work" | "break";
+
+/** The task pinned as the focus, as the page pinned it. */
+export interface FocusTask {
+  /** The source it belongs to: it shows only while that source is in use. */
+  source: SourceKind;
+  id: string;
+  /** Its name as plain text when it was pinned, for the notification. */
+  title: string;
+}
+
+export interface FocusTimer {
+  phase: TimerPhase;
+  /** When this phase ends, in Unix milliseconds, while it runs; null while paused. */
+  endsAt: number | null;
+  /** How much of this phase is left, in milliseconds, while paused; null while it runs. */
+  remaining: number | null;
+  /** How long this phase is, in milliseconds, for the line that runs down. */
+  length: number;
+  workMinutes: number;
+  /** 0 for no break. */
+  breakMinutes: number;
+}
+
+export interface FocusState {
+  task: FocusTask | null;
+  /** Null while no timer runs or waits paused. */
+  timer: FocusTimer | null;
+  /** The lengths last started with, offered first: 25 and 5 until then. */
+  workMinutes: number;
+  breakMinutes: number;
+}
+
+/** What the timer is asked to do. Lengths are whole minutes: focus 1 to 180, break 0 to 60. */
+export type TimerAction =
+  | { kind: "start"; workMinutes: number; breakMinutes: number }
+  | { kind: "pause" }
+  | { kind: "resume" }
+  | { kind: "stop" }
+  | { kind: "skipBreak" };
+
+export const getFocus = () => invoke<FocusState>("get_focus");
+/** Pins a task as the focus, or none; the timer is left as it is. Rejects with a message for the user. */
+export const setFocus = (task: FocusTask | null) => invoke<FocusState>("set_focus", { task });
+/** Starts, pauses, resumes or stops the timer, or skips the break. Rejects with a message for the user. */
+export const focusTimer = (action: TimerAction) => invoke<FocusState>("focus_timer", { action });
+
 // The settings window.
 export const openSettings = () => invoke<void>("open_settings");
 /** Tells the backend the settings page has drawn, so it can show the window. */
@@ -746,6 +797,8 @@ export const onRevealTask = on<string>("reveal-task");
 export const onGoogleSignIn = on<GoogleSignIn>("google-sign-in");
 /** The calendar events or how reading them goes have changed. */
 export const onCalendarEvents = on<CalendarData>("calendar-events");
+/** The focus task or its timer has changed: from a command, or because a phase ended. */
+export const onFocusChanged = on<FocusState>("focus-changed");
 /**
  * The quick-add popup is on screen. `focused` is false when it does not have
  * the keyboard: Windows would not hand it over, or the popup came back by

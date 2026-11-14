@@ -1,5 +1,6 @@
-//! Windows notifications ("toasts"), through Windows' own WinRT API. Only
-//! `reminders` uses this, from its own thread.
+//! Windows notifications ("toasts"), through Windows' own WinRT API.
+//! `reminders` and `focus` use this, each from its own thread and in its own
+//! group.
 //!
 //! Windows shows a notification under the name and icon of the Start menu
 //! shortcut that carries the same app ID (AppUserModelID). Tickpane's setup
@@ -19,6 +20,8 @@ use windows::Foundation::TypedEventHandler;
 use windows::UI::Notifications::{
     NotificationSetting, ToastActivatedEventArgs, ToastFailedEventArgs, ToastNotification, ToastNotificationManager, ToastNotifier,
 };
+
+use crate::source;
 
 /// "Element not found": what Windows says about an app ID it holds no
 /// notification settings for, which is also the case until the app's first
@@ -65,6 +68,39 @@ pub enum Status {
     Unregistered,
     /// Windows did not say; notifications are tried anyway.
     Unknown(String),
+}
+
+/// How a test run's notifications differ from a release build's.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Look {
+    /// "[Test]" before the title, and a line saying where it comes from.
+    pub(crate) labelled: bool,
+    /// No sound.
+    pub(crate) quiet: bool,
+}
+
+impl Look {
+    /// A test run against the mock API is quiet, and labelled unless
+    /// `TICKPANE_PLAIN_TOASTS=1` asks for a release build's look, for the
+    /// README's pictures (tools/screenshots.ps1). Release builds never use
+    /// the mock, so they are neither.
+    pub(crate) fn of_this_run() -> Look {
+        let test_run = source::mock_mode();
+        let plain = std::env::var("TICKPANE_PLAIN_TOASTS").is_ok_and(|value| value == "1");
+        Look { labelled: test_run && !plain, quiet: test_run }
+    }
+
+    pub(crate) fn title(&self, title: String) -> String {
+        if self.labelled {
+            format!("[Test] {title}")
+        } else {
+            title
+        }
+    }
+
+    pub(crate) fn attribution(&self) -> Option<String> {
+        self.labelled.then(|| "Test run against the mock API".to_string())
+    }
 }
 
 /// Makes the calling thread able to use WinRT. Harmless if it already can.

@@ -26,9 +26,8 @@ use tauri::{AppHandle, Manager};
 
 use crate::app;
 use crate::diagnostics;
-use crate::source;
 use crate::sync::{Occurrence, SyncEngine};
-use crate::toasts::{self, Status, Toast, ToastEvent, Toaster};
+use crate::toasts::{self, Look, Status, Toast, ToastEvent, Toaster};
 use crate::todoist;
 
 const MINUTE: u64 = 60_000;
@@ -57,7 +56,8 @@ const SEEN_KEPT: u64 = 3 * 24 * 60 * MINUTE;
 const ALIVE_EVERY: u64 = 5 * MINUTE;
 /// The most tasks taken from the page.
 const MAX_ENTRIES: usize = 1_000;
-/// Every notification of Tickpane's is in this group.
+/// Every reminder notification is in this group; the focus timer's have
+/// one of their own (`focus`).
 const GROUP: &str = "reminders";
 /// The tag of the notification that names what was missed. A reminder's tag
 /// is its task's id, which never has a "~" (`todoist::is_id`).
@@ -273,39 +273,6 @@ fn while_away(away: Away) -> &'static str {
     match away {
         Away::NotRunning => "while Tickpane was not running",
         Away::Asleep => "while your PC was asleep",
-    }
-}
-
-/// How a test run's notifications differ from a release build's.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Look {
-    /// "[Test]" before the title, and a line saying where it comes from.
-    labelled: bool,
-    /// No sound.
-    quiet: bool,
-}
-
-impl Look {
-    /// A test run against the mock API is quiet, and labelled unless
-    /// `TICKPANE_PLAIN_TOASTS=1` asks for a release build's look, for the
-    /// README's pictures (tools/screenshots.ps1). Release builds never use
-    /// the mock, so they are neither.
-    fn of_this_run() -> Look {
-        let test_run = source::mock_mode();
-        let plain = std::env::var("TICKPANE_PLAIN_TOASTS").is_ok_and(|value| value == "1");
-        Look { labelled: test_run && !plain, quiet: test_run }
-    }
-
-    fn title(&self, title: String) -> String {
-        if self.labelled {
-            format!("[Test] {title}")
-        } else {
-            title
-        }
-    }
-
-    fn attribution(&self) -> Option<String> {
-        self.labelled.then(|| "Test run against the mock API".to_string())
     }
 }
 

@@ -12,6 +12,7 @@ mod credentials;
 mod desktop_pin;
 mod diagnostics;
 mod effects;
+mod focus;
 mod geometry;
 mod google;
 mod hotkey;
@@ -778,7 +779,10 @@ fn main() {
             backup::export_backup,
             backup::pick_backup,
             backup::preview_backup,
-            backup::apply_backup
+            backup::apply_backup,
+            focus::get_focus,
+            focus::set_focus,
+            focus::focus_timer
         ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {
@@ -945,6 +949,8 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // Windows shows notifications under the app ID of the Start menu shortcut
     // that setup makes, which is the identifier (Tauri's template sets it).
     let app_id = app.config().identifier.clone();
+    // The focus task and its timer, kept beside the reminders: a mock run has its own.
+    app.manage(focus::Focus::start(app, cache_dir.join("focus.json"), app_id.clone()));
     app.manage(Reminders::start(app, cache_dir.join("reminders.json"), app_id, reminders_on, reminder_lead));
 
     // Created hidden; `desktop_pin` shows it once it is styled, placed and painted.

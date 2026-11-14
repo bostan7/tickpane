@@ -4,7 +4,9 @@
 
 import { addDays, dayOf, formatDay, formatDayHeading, formatTime, parseDue, type Day, type DueMoment } from "./dates";
 import type { CalendarEvent } from "./backend";
+import { descriptionText } from "./description";
 import { eventsOnDay, type EventRow } from "./events";
+import { matchTask, snippet, terms, type Match, type Snippet } from "./search";
 import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task, type TaskData } from "./todoist";
 
 export type View =
@@ -46,6 +48,8 @@ export interface Group {
   rows: Row[];
   /** Calendar events of the day, listed above the rows; empty except in the Today and Upcoming day groups. */
   events: EventRow[];
+  /** Where a task dropped on this heading goes; "none" removes the date; null takes no drop. */
+  dropDay: Day | "none" | null;
 }
 
 export interface ViewModel {
@@ -66,6 +70,8 @@ export interface ViewOptions {
   unfiled?: boolean;
   /** What the service is called, for the messages that name it. */
   sourceName?: string;
+  /** Upcoming lists all seven days, even empty ones, and its "No date" group even when empty (while a task is dragged, so each can take a drop). */
+  allDays?: boolean;
 }
 
 /** Today plus the six days after it. */
@@ -226,7 +232,7 @@ function group(
   title: string | null,
   rows: Row[],
   collapsed: ReadonlySet<string>,
-  options: Partial<Pick<Group, "tone" | "color" | "depth" | "collapsible">> = {},
+  options: Partial<Pick<Group, "tone" | "color" | "depth" | "collapsible" | "dropDay">> = {},
   events: EventRow[] = [],
 ): Group {
   const collapsible = options.collapsible ?? false;
@@ -241,6 +247,7 @@ function group(
     count: rows.length,
     rows,
     events,
+    dropDay: options.dropDay ?? null,
   };
 }
 
@@ -349,12 +356,19 @@ function todayView(context: Context, collapsed: ReadonlySet<string>, events: rea
   }
   if (dueToday.length > 0 || todaysEvents.length > 0) {
     // "Today" only needs saying when there is an Overdue list above it.
-    groups.push(group("today", overdue.length > 0 ? "Today" : null, dueToday.map((task) => row(context, task, "time", true)), collapsed, {}, todaysEvents));
+    groups.push(group("today", overdue.length > 0 ? "Today" : null, dueToday.map((task) => row(context, task, "time", true)), collapsed, { dropDay: context.today }, todaysEvents));
   }
   return model(groups, "Nothing due today");
 }
 
-function upcomingView(context: Context, data: TaskData, collapsed: ReadonlySet<string>, events: readonly CalendarEvent[], now: Date): ViewModel {
+function upcomingView(
+  context: Context,
+  data: TaskData,
+  collapsed: ReadonlySet<string>,
+  events: readonly CalendarEvent[],
+  now: Date,
+  allDays: boolean,
+): ViewModel {
   const dated = context.visible.filter((task) => dueOf(context, task) !== null).sort(byDue(context));
   const groups: Group[] = [];
 
@@ -366,8 +380,8 @@ function upcomingView(context: Context, data: TaskData, collapsed: ReadonlySet<s
     const day = addDays(context.today, offset);
     const tasks = dated.filter((task) => dueOf(context, task)!.day === day);
     const onDay = eventsOnDay(events, day, now);
-    if (tasks.length === 0 && onDay.length === 0) continue;
-    groups.push(group(`day:${day}`, formatDayHeading(day, context.today), tasks.map((task) => row(context, task, "time", true)), collapsed, {}, onDay));
+    if (tasks.length === 0 && onDay.length === 0 && !allDays) continue;
+    groups.push(group(`day:${day}`, formatDayHeading(day, context.today), tasks.map((task) => row(context, task, "time", true)), collapsed, { dropDay: day }, onDay));
   }
 
   const projectOrder = new Map(projectTree(data.projects).map(({ project }, index) => [project.id, index]));
@@ -375,8 +389,8 @@ function upcomingView(context: Context, data: TaskData, collapsed: ReadonlySet<s
   const undated = context.visible
     .filter((task) => dueOf(context, task) === null)
     .sort((a, b) => position(a) - position(b) || a.child_order - b.child_order);
-  if (undated.length > 0) {
-    groups.push(group("undated", "No date", undated.map((task) => row(context, task, "none", true)), collapsed, { tone: "muted", collapsible: true }));
+  if (undated.length > 0 || allDays) {
+    groups.push(group("undated", "No date", undated.map((task) => row(context, task, "none", true)), collapsed, { tone: "muted", collapsible: true, dropDay: "none" }));
   }
   return model(groups, "Nothing scheduled, and no undated tasks");
 }
@@ -465,7 +479,7 @@ export function buildView(
     case "today":
       return todayView(context, collapsed, events, now);
     case "upcoming":
-      return upcomingView(context, data, collapsed, events, now);
+      return upcomingView(context, data, collapsed, events, now, options.allDays ?? false);
     case "projects":
       return context.showProjects ? allProjectsView(context, data, collapsed) : allTasksView(context, collapsed);
     case "project":
@@ -555,4 +569,122 @@ export function viewTitle(view: View, data: TaskData, options: ViewOptions = {})
     case "filter":
       return view.name || view.query;
   }
+}
+
+/** The most matches a search lists; `total` still says how many there were. */
+export const SEARCH_LIMIT = 50;
+
+/** Which parts of a task a search looks in besides its name, as the source allows. */
+export interface SearchFields {
+  descriptions: boolean;
+  projects: boolean;
+  labels: boolean;
+}
+
+export interface SearchRow extends Row {
+  match: Match;
+  /** A piece of the description around the first match, when the description matched. */
+  snippet: Snippet | null;
+  /** The plain name of the task it is under, for a subtask. */
+  parent: string | null;
+}
+
+export interface SearchModel {
+  rows: SearchRow[];
+  /** How many matched, before the limit. */
+  total: number;
+}
+
+/**
+ * The open tasks that match `query`, subtasks too, best match first. Only
+ * tasks the lists can show are searched: not those being completed, nor those
+ * of archived projects. An empty query finds nothing.
+ */
+export function searchTasks(data: TaskData, query: string, now: Date, options: ViewOptions, fields: SearchFields): SearchModel {
+  const wanted = terms(query);
+  if (wanted.length === 0) return { rows: [], total: 0 };
+
+  const context = createContext(data, now, options);
+  const found: SearchRow[] = [];
+  for (const task of context.visible) {
+    // Line breaks and runs of spaces are collapsed, so that the snippet's offsets are those of the text it shows.
+    // As the opened task reads it: Markdown marks off, a Markdown link by its text (its target is not searched).
+    const description = fields.descriptions ? descriptionText(task.description ?? "").replace(/\s+/g, " ").trim() : "";
+    const projectName = fields.projects && task.project_id ? (context.projects.get(task.project_id)?.name ?? null) : null;
+    const match = matchTask(
+      {
+        name: plainText(task.content),
+        description: description !== "" ? description : null,
+        project: projectName,
+        labels: fields.labels ? task.labels : [],
+      },
+      wanted,
+    );
+    if (!match) continue;
+    const parent = task.parent_id ? context.byId.get(task.parent_id) : undefined;
+    found.push({
+      ...row(context, task, "full", true),
+      match,
+      snippet: match.description.length > 0 ? snippet(description, match.description) : null,
+      parent: parent ? plainText(parent.content) : null,
+    });
+  }
+
+  const dueOrder = byDue(context);
+  found.sort((a, b) => b.match.score - a.match.score || dueOrder(a.task, b.task) || a.task.child_order - b.task.child_order);
+  return { rows: found.slice(0, SEARCH_LIMIT), total: found.length };
+}
+
+/** Where to show a task: a view that lists it (or the task it is under), the row to put the keyboard on, and a folded group to open first. */
+export interface Placement {
+  view: View;
+  /** The row to open and put the keyboard on: the task, or the nearest listed task it is under. */
+  rowId: string;
+  /** A folded group to unfold first, or null. */
+  expand: string | null;
+}
+
+/**
+ * The first of `candidates` that lists the task, so that a found task can be
+ * shown in the widget. Three passes, each over the candidates in order: a view
+ * listing the task in a group that is not folded; one listing the nearest
+ * task above it that it lists, in a group that is not folded; then the same
+ * two with folded groups allowed, which then say which group to unfold. Null
+ * when no candidate lists the task or any task above it.
+ */
+export function placeTask(
+  taskId: string,
+  data: TaskData,
+  candidates: View[],
+  collapsed: ReadonlySet<string>,
+  now: Date,
+  options: ViewOptions = {},
+  filterTasks: Task[] | null = null,
+): Placement | null {
+  const byId = new Map(data.tasks.map((task) => [task.id, task]));
+  // The tasks above it, nearest first. The length limit and the check only guard against a loop in bad data.
+  const above: string[] = [];
+  for (let parent = byId.get(taskId)?.parent_id ?? null; parent && above.length < 20 && parent !== taskId && !above.includes(parent); parent = byId.get(parent)?.parent_id ?? null) {
+    above.push(parent);
+  }
+
+  const listings = candidates.map((view) => {
+    const built = buildView(view, data, filterTasks, collapsed, now, options);
+    const groupOf = new Map<string, Group>();
+    for (const each of built.groups) for (const listed of each.rows) groupOf.set(listed.task.id, each);
+    return { view, groupOf };
+  });
+
+  const find = (ids: string[], allowFolded: boolean): Placement | null => {
+    for (const { view, groupOf } of listings) {
+      for (const id of ids) {
+        const where = groupOf.get(id);
+        if (!where || (where.collapsed && !allowFolded)) continue;
+        return { view, rowId: id, expand: where.collapsed ? where.id : null };
+      }
+    }
+    return null;
+  };
+
+  return find([taskId], false) ?? find(above, false) ?? find([taskId], true) ?? find(above, true);
 }
