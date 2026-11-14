@@ -5,6 +5,8 @@ import {
   addPlaceholder,
   addProjectId,
   addTitle,
+  openTargetName,
+  readsAddText,
   capabilitiesOf,
   chosenAddProject,
   effectiveView,
@@ -35,6 +37,7 @@ const NOTION: Capabilities = {
   filters: false,
   editDescriptions: false,
   chooseProjectOnAdd: false,
+  moveTasks: true,
 };
 
 const notion =(caps: Partial<Capabilities> = {}): SourceInfo => ({
@@ -184,6 +187,36 @@ describe("what rows and details show", () => {
   });
 });
 
+describe("the add box with the page reading the text", () => {
+  it("reads the text only for a source that does not, and only while the setting is on", () => {
+    expect(readsAddText(TODOIST_CAPABILITIES, true)).toBe(false);
+    expect(readsAddText(NOTION, true)).toBe(true);
+    expect(readsAddText(NOTION, false)).toBe(false);
+  });
+
+  it("words the field for that mode, with no time where the source has none", () => {
+    expect(addPlaceholder(NOTION, true)).toBe("Add a task, e.g. Dentist tomorrow 9am p1");
+    expect(addPlaceholder({ ...NOTION, timesOfDay: false }, true)).toBe("Add a task, e.g. Dentist tomorrow p1");
+    expect(addTitle({ ...NOTION, timesOfDay: false }, "Notion", true)).toContain("quotes");
+    expect(addTitle({ ...NOTION, timesOfDay: false }, "Notion", true)).not.toContain("time");
+    expect(quickAddHint(NOTION, "Notion", true)).toBe("Enter adds it · Esc closes");
+  });
+
+  it("leaves the parser-off wording as it was", () => {
+    expect(addPlaceholder(NOTION, false)).toBe("Add a task");
+    expect(addTitle(NOTION, "Notion", false)).toBe("Choose a day, and a time if you like, under the text.");
+  });
+
+  it("names Obsidian for the open button of Markdown notes", () => {
+    expect(openTargetName("Markdown notes")).toBe("Obsidian");
+    expect(openTargetName("Todoist")).toBe("Todoist");
+  });
+
+  it("lets Todoist move tasks", () => {
+    expect(TODOIST_CAPABILITIES.moveTasks).toBe(true);
+  });
+});
+
 describe("the add box", () => {
   it("says what Todoist reads, as it always did", () => {
     expect(addTitle(TODOIST_CAPABILITIES, "Todoist")).toBe("Todoist reads dates, #project, @label and p1 to p4 from the text.");
@@ -295,6 +328,12 @@ describe("the sources the connect screen switches to", () => {
     const all = [info("todoist", { active: true }), info("notion"), info("googletasks", { connected: true })];
     expect(switchOptions(all, "todoist").map((each) => each.kind)).toEqual(["notion", "googletasks"]);
     expect(switchOptions(all, "notion").map((each) => each.kind)).toEqual(["googletasks"]);
+  });
+
+  it("offers Markdown notes like Notion", () => {
+    const all = [info("todoist", { active: true }), info("notion"), info("googletasks"), info("markdown")];
+    expect(switchOptions(all, "todoist").map((each) => each.kind)).toEqual(["notion", "markdown"]);
+    expect(switchOptions(all, "markdown").map((each) => each.kind)).toEqual(["notion"]);
   });
 
   it("leaves Google Tasks out until it is signed in and needs no setup", () => {

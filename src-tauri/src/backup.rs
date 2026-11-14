@@ -33,6 +33,7 @@ use crate::hotkey;
 use crate::settings::{self, GoogleSettings, Settings, View};
 use crate::settings_window;
 use crate::skins;
+use crate::source::markdown::{self, MarkdownOptions};
 use crate::source::notion::NotionMapping;
 use crate::source::SourceKind;
 use crate::sync::SyncEngine;
@@ -141,8 +142,10 @@ pub struct Checked {
 /// The settings a backup restores, with the key each has in the file and the
 /// label the preview calls it. `source`, `visible` and `collapsedGroups` are
 /// not here: the source is never changed, whether the widget is shown is the
-/// tray's business, and folded groups are ids of the service's projects.
-const FIELDS: [(&str, &str); 14] = [
+/// tray's business, and folded groups are ids of the service's projects. The
+/// Markdown notes' folder is not in the settings at all (it is the source's
+/// secret); their options are.
+const FIELDS: [(&str, &str); 16] = [
     ("locked", "Locked"),
     ("geometry", "Place on screen"),
     ("placements", "Places for other monitors"),
@@ -157,6 +160,8 @@ const FIELDS: [(&str, &str); 14] = [
     ("skin", "Skin"),
     ("notion", "Notion mapping"),
     ("google", "Calendars shown"),
+    ("markdown", "Markdown notes options"),
+    ("parseAddText", "Reading the add text"),
 ];
 /// Keys the file may hold that are read but never restored, without a word.
 const QUIET_KEYS: [&str; 3] = ["source", "visible", "collapsedGroups"];
@@ -327,7 +332,13 @@ fn rounded(value: &Value) -> Option<f64> {
 fn field_ok(key: &str, value: &Value) -> bool {
     let within = |lowest: f64, highest: f64| rounded(value).is_some_and(|number| (lowest..=highest).contains(&number));
     match key {
-        "locked" | "compact" | "reminders" => value.is_boolean(),
+        "locked" | "compact" | "reminders" | "parseAddText" => value.is_boolean(),
+        // Every field there is of its kind, and the whole passes the checks Settings makes.
+        "markdown" => value.as_object().is_some_and(|object| {
+            let texts = ["inbox", "heading", "tagFilter"].iter().all(|key| object.get(*key).is_none_or(|text| text.as_str().is_some_and(|text| text.len() <= 500)));
+            let patterns = object.get("ignore").is_none_or(|list| list.as_array().is_some_and(|items| items.iter().all(Value::is_string)));
+            texts && patterns && serde_json::from_value::<MarkdownOptions>(value.clone()).is_ok_and(|options| markdown::checked_options(options).is_ok())
+        }),
         "opacity" => within(f64::from(settings::MIN_OPACITY), f64::from(settings::MAX_OPACITY)),
         "textSize" => within(f64::from(settings::MIN_TEXT_SIZE), f64::from(settings::MAX_TEXT_SIZE)),
         // Only a lead time on offer.
@@ -458,6 +469,14 @@ impl Checked {
         if has("google") && patch.google != GoogleSettings::default() {
             next.google.calendars = patch.google.calendars.clone();
         }
+        if has("markdown") {
+            if let Ok(options) = markdown::checked_options(patch.markdown.clone()) {
+                next.markdown = options;
+            }
+        }
+        if has("parseAddText") {
+            next.parse_add_text = patch.parse_add_text;
+        }
         if let NotionIn::Valid(mapping) = &self.notion {
             next.notion.mapping = Some(mapping.clone());
         }
@@ -502,6 +521,8 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
     let (calendars_from, calendars_to) = calendars_pair(current, &next);
     push("Calendars shown", calendars_from, calendars_to);
     push("Locked", on_off(current.locked), on_off(next.locked));
+    push("Reading the add text", on_off(current.parse_add_text), on_off(next.parse_add_text));
+    push("Markdown notes options", markdown_text(&current.markdown), markdown_text(&next.markdown));
 
     let skins = checked
         .skins
@@ -534,6 +555,24 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
             current.source.name()
         )),
     }
+}
+
+/// The Markdown options in a few words: the inbox, its heading, how many
+/// patterns, the tag filter. Never the folder, which no backup holds.
+fn markdown_text(options: &MarkdownOptions) -> String {
+    let mut parts = vec![format!("inbox {}", clean(&options.inbox, ECHO))];
+    if !options.heading.is_empty() {
+        parts.push(format!("under {}", clean(&options.heading, ECHO)));
+    }
+    match options.ignore.len() {
+        0 => {}
+        1 => parts.push("1 ignore pattern".to_string()),
+        count => parts.push(format!("{count} ignore patterns")),
+    }
+    if !options.tag_filter.is_empty() {
+        parts.push(format!("only {}", clean(&options.tag_filter, ECHO)));
+    }
+    parts.join(", ")
 }
 
 fn percent(value: u16) -> String {

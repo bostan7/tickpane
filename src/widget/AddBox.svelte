@@ -1,7 +1,9 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import type { Day } from "../lib/dates";
-  import type { DueInput, Project } from "../lib/todoist";
+  import { addExtra, idleLines, planAdd } from "../lib/add-preview";
+  import { getLabels, type AddExtra, type Capabilities, type SourceKind } from "../lib/backend";
+  import { dayOf, type Day } from "../lib/dates";
+  import { colorOf, type DueInput, type Project } from "../lib/todoist";
   import { addBoxDue, chosenAddProject } from "../lib/source";
   import DuePicker from "./DuePicker.svelte";
 
@@ -19,12 +21,14 @@
     viewedProject = null,
     title = "Todoist reads dates, #project, @label and p1 to p4 from the text.",
     placeholder = "Add a task, e.g. Dentist tomorrow 9am p1",
+    reading = null,
   }: {
     /**
      * Resolves to a line saying what was added; rejects with a message for the
-     * user. `due` is only given with `plainDate`, `projectId` only with `chooseProject`.
+     * user. `due` is only given with `plainDate`, `projectId` only with `chooseProject`
+     * or when `reading`; `extra` only when `reading` found a priority or labels.
      */
-    onadd: (text: string, due: DueInput | null, projectId: string | null) => Promise<string>;
+    onadd: (text: string, due: DueInput | null, projectId: string | null, extra?: AddExtra) => Promise<string>;
     onclose: () => void;
     /** Shown under the field while there is nothing else to say. */
     hint?: string;
@@ -45,6 +49,12 @@
     /** The tooltip on the field, and what the field says while it is empty. */
     title?: string;
     placeholder?: string;
+    /**
+     * The page reads the typed text (the quick-add parser) for a source that does
+     * not: a live preview shows under the field, and Enter adds what was read.
+     * Null leaves the text as it is typed. Needs `plainDate`.
+     */
+    reading?: { caps: Capabilities; kind: SourceKind; name: string } | null;
   } = $props();
 
   /** The day and the time chosen under the field, with `plainDate`. */
@@ -54,13 +64,54 @@
   let picked = $state<string | null>(null);
   const listId = $derived(chosenAddProject({ chooseProjectOnAdd: chooseProject }, projects, picked, viewedProject));
 
+  /** The label names the source knows, for the parser; Notion takes only these. */
+  let labels = $state<string[]>([]);
+  const wantsLabels = $derived(reading !== null && reading.caps.labels);
+  const plan = $derived(
+    reading
+      ? planAdd({
+          text,
+          now: new Date(),
+          today: today || dayOf(new Date()),
+          weekStart,
+          caps: reading.caps,
+          sourceKind: reading.kind,
+          sourceName: reading.name,
+          projects: reading.caps.projects ? projects : [],
+          labels,
+          pickedDay: day,
+          pickedTime: timesOfDay ? time : "",
+          listId,
+        })
+      : null,
+  );
+
+  $effect(() => {
+    if (wantsLabels) loadLabels();
+  });
+
+  /** Reads the label names again, for the popup that opens many times in one run. */
+  export function loadLabels() {
+    if (!wantsLabels) return;
+    getLabels().then(
+      (names) => (labels = names),
+      (reason) => console.error("could not read the labels", reason),
+    );
+  }
+
   /** How long "Added to …" stays up. */
   const CONFIRMATION_MS = 8000;
 
   let busy = $state(false);
-  let note = $state<{ tone: "ok" | "error"; text: string } | null>(null);
+  /** `typed`: for a failure, the text it was about. */
+  let note = $state<{ tone: "ok" | "error"; text: string; typed?: string } | null>(null);
   let field = $state<HTMLInputElement>();
   let noteTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * The note ("Added to …" or a failure) shows in place of the preview. "Added"
+   * gives way to the next task being typed; a failure, to any change to the text it was about.
+   */
+  const showNote = $derived(note !== null && (note.tone === "error" ? text === note.typed : plan === null || text.trim() === ""));
 
   onMount(() => {
     field?.focus();
@@ -98,17 +149,22 @@
     note = null;
     clearTimeout(noteTimer);
     let due: DueInput | null = null;
-    if (plainDate) {
+    if (plan) {
+      if (plan.problem) {
+        note = { tone: "error", text: plan.problem, typed: text };
+        return;
+      }
+    } else if (plainDate) {
       const chosen = addBoxDue(day, time, today, timesOfDay);
       if (chosen.problem) {
-        note = { tone: "error", text: chosen.problem };
+        note = { tone: "error", text: chosen.problem, typed: text };
         return;
       }
       due = chosen.due;
     }
     busy = true;
     try {
-      const added = await onadd(typed, due, listId);
+      const added = plan ? await onadd(plan.title, plan.due, plan.projectId, addExtra(plan)) : await onadd(typed, due, listId);
       // Ready for the next one; the text stays if adding failed.
       text = "";
       day = null;
@@ -116,7 +172,7 @@
       note = { tone: "ok", text: added };
       noteTimer = setTimeout(() => (note = null), CONFIRMATION_MS);
     } catch (reason) {
-      note = { tone: "error", text: typeof reason === "string" ? reason : "Something went wrong. Try again." };
+      note = { tone: "error", text: typeof reason === "string" ? reason : "Something went wrong. Try again.", typed: text };
     } finally {
       busy = false;
       // Back to the field, wherever the press came from, ready for the next task or another try.
@@ -145,6 +201,7 @@
       autocomplete="off"
       spellcheck="false"
       readonly={busy}
+      aria-describedby={plan && !showNote ? "add-preview" : undefined}
     />
     <button class="go" type="submit" aria-label="Add" title="Add task (Enter)" aria-busy={busy} disabled={text.trim() === ""}>
       <svg class:busy width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
@@ -168,8 +225,28 @@
       {/if}
     </div>
   {/if}
-  {#if note}
+  {#if note && showNote}
     <p class="note {note.tone}" role={note.tone === "error" ? "alert" : "status"}>{note.text}</p>
+  {:else if plan}
+    <div class="preview" id="add-preview">
+      {#if plan.idle}
+        {#each idleLines(hint) as line (line)}
+          <p class="note hint">{line}</p>
+        {/each}
+      {:else}
+        {#if plan.chips.length > 0}
+          <ul class="chips" aria-label="Read from the text">
+            {#each plan.chips as chip, index (index)}
+              <li class="chip {chip.kind}" class:p1={chip.level === 1} class:p2={chip.level === 2} class:p3={chip.level === 3} class:p4={chip.level === 4} title={chip.title}>
+                {#if chip.project}<span class="dot" style:background={colorOf(chip.project.color)}></span>{/if}{chip.text}
+              </li>
+            {/each}
+          </ul>
+        {/if}
+        {#if plan.summary}<p class="note summary">{plan.summary}</p>{/if}
+        {#if plan.hints.length > 0}<p class="note hint wrap" title={plan.hints.join(" ")}>{plan.hints.join(" ")}</p>{/if}
+      {/if}
+    </div>
   {:else if hint}
     <p class="note hint">{hint}</p>
   {/if}
@@ -278,6 +355,70 @@
 
   .note.hint {
     color: var(--text-3);
+  }
+
+  /* What the parser read, under the field: chips, what the name will be, then what was left alone. */
+  .preview {
+    display: flex;
+    flex-direction: column;
+  }
+
+  .chips {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--preview-chip-gap);
+    margin: 5px 0 0;
+    padding: 0;
+    list-style: none;
+  }
+
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    max-width: 100%;
+    overflow: hidden;
+    padding: 0 7px;
+    border-radius: 999px;
+    background: var(--preview-chip-bg);
+    font-size: var(--add-note-size, var(--text-size-smaller));
+    color: var(--preview-chip-text);
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .chip.priority {
+    --priority: var(--text-3);
+    background: color-mix(in srgb, var(--priority) 18%, transparent);
+    color: var(--priority);
+    font-weight: 600;
+  }
+
+  .chip.p1 {
+    --priority: var(--p1);
+  }
+
+  .chip.p2 {
+    --priority: var(--p2);
+  }
+
+  .chip.p3 {
+    --priority: var(--p3);
+  }
+
+  .dot {
+    flex: none;
+    width: 8px;
+    height: 8px;
+    border-radius: 50%;
+  }
+
+  .note.wrap {
+    display: -webkit-box;
+    -webkit-box-orient: vertical;
+    -webkit-line-clamp: 2;
+    line-clamp: 2;
+    white-space: normal;
   }
 
   .note.ok {

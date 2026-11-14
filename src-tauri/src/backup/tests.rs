@@ -371,7 +371,7 @@ fn an_export_holds_no_token_client_or_secret() {
     // whether it can hold a secret.
     let allowed = [
         "locked", "visible", "geometry", "placements", "view", "collapsedGroups", "hotkey", "peekHotkey", "opacity", "textSize",
-        "compact", "reminders", "reminderLead", "skin", "source", "notion", "google",
+        "compact", "reminders", "reminderLead", "skin", "source", "notion", "google", "markdown", "parseAddText",
     ];
     let document = export_document(&custom(), Vec::new(), SystemTime::now());
     let fields: BTreeSet<&str> = document["settings"].as_object().unwrap().keys().map(String::as_str).collect();
@@ -437,4 +437,40 @@ fn the_file_written_is_whole_or_not_there() {
     let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().collect();
     assert_eq!(leftovers.len(), 1);
     let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn the_markdown_options_and_the_add_text_switch_are_restored_field_by_field_and_never_a_folder() {
+    let current = Settings::default();
+    let options = json!({ "inbox": "Inbox/Tasks.md", "heading": "## Tasks", "ignore": ["Archive/", "Templates/"], "tagFilter": "task" });
+    let checked = read(json!({ "markdown": options, "parseAddText": false }), json!([]));
+    let next = checked.merged(&current);
+    // Kept as Settings keeps them: the heading without its #s, the tag with its #.
+    assert_eq!(next.markdown.inbox, "Inbox/Tasks.md");
+    assert_eq!(next.markdown.heading, "Tasks");
+    assert_eq!(next.markdown.ignore, ["Archive/", "Templates/"]);
+    assert_eq!(next.markdown.tag_filter, "#task");
+    assert!(!next.parse_add_text);
+    let shown = preview_of(&current, &checked);
+    let change_of = |setting: &str| change(&shown, setting).map(|each| (each.from.clone(), each.to.clone()));
+    assert_eq!(change_of("Reading the add text"), Some(("on".into(), "off".into())));
+    assert_eq!(change_of("Markdown notes options"), Some(("inbox Tickpane.md".into(), "inbox Inbox/Tasks.md, under Tasks, 2 ignore patterns, only #task".into())));
+
+    // An inbox outside the folder, a pattern that is not text, a switch that is not one: listed and left as they are.
+    for bad in [json!({ "inbox": r"..\outside.md" }), json!({ "inbox": "C:/x.md" }), json!({ "ignore": [1] }), json!({ "tagFilter": "two words" }), json!("Tickpane.md")] {
+        let checked = read(json!({ "markdown": bad }), json!([]));
+        assert!(checked.ignored.contains(&"Markdown notes options".to_string()), "{bad}");
+        assert_eq!(checked.merged(&current).markdown, current.markdown, "{bad}");
+    }
+    let checked = read(json!({ "parseAddText": "no" }), json!([]));
+    assert_eq!(checked.ignored, ["Reading the add text"]);
+    assert!(checked.merged(&current).parse_add_text);
+
+    // An export writes the options, and no field that could hold the folder.
+    let mut settings = Settings::default();
+    settings.markdown.inbox = "Inbox/Tasks.md".into();
+    let document = export_document(&settings, Vec::new(), SystemTime::now());
+    let keys: BTreeSet<&str> = document["settings"]["markdown"].as_object().unwrap().keys().map(String::as_str).collect();
+    assert_eq!(keys, ["heading", "ignore", "inbox", "tagFilter"].into_iter().collect::<BTreeSet<_>>());
+    assert_eq!(document["settings"]["parseAddText"], true);
 }

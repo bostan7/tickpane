@@ -1,7 +1,20 @@
 import { describe, expect, it } from "vitest";
 import { addDays, dayOf, daysBetween, formatDay, formatTime, parseDue } from "./dates";
 import type { CalendarEvent } from "./backend";
-import { isCompletable, plainText, priorityLevel, storedPriority, type Project, type Section, type Task, type TaskData } from "./todoist";
+import { EMPTY_DATA, isCompletable, isNewerData, plainText, priorityLevel, storedPriority, type Project, type Section, type Task, type TaskData } from "./todoist";
+
+describe("readings of the tasks that arrive out of order", () => {
+  it("keeps the newer one on show, and takes any when one has no number", () => {
+    const at = (seq?: number): TaskData => ({ ...EMPTY_DATA, seq });
+    // The old folder's large reading arrives after the new folder's small one.
+    expect(isNewerData(at(8), at(7))).toBe(false);
+    expect(isNewerData(at(7), at(8))).toBe(true);
+    expect(isNewerData(at(8), at(8))).toBe(true);
+    // An older program, or the empty start, has no number.
+    expect(isNewerData(EMPTY_DATA, at(1))).toBe(true);
+    expect(isNewerData(at(5), at())).toBe(true);
+  });
+});
 import {
   addedSummary,
   buildView,

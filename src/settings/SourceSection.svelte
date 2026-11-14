@@ -3,9 +3,11 @@
   // and one card per service with its token, its state and, for Notion, the
   // database and the mapping. Every action takes effect at once, through the
   // backend, and the state that comes back is what this shows.
-  import { connectSource, disconnectSource, googleSignOut, setSource, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
+  import { connectSource, disconnectSource, googleSignOut, pickMarkdownFolder, setParseAddText, setSource, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
   import { googleTasksCardNote, SIGN_OUT_TEXT } from "../lib/google";
+  import MarkdownSetup from "./MarkdownSetup.svelte";
   import NotionSetup from "./NotionSetup.svelte";
+  import Toggle from "./Toggle.svelte";
 
   let { ui, status }: { ui: UiState; status: SyncStatus | null } = $props();
 
@@ -63,6 +65,34 @@
     }
   }
 
+  /** The folder dialog, then the connection: for Markdown notes the folder is what a token is for the others. */
+  async function chooseFolder(source: SourceInfo) {
+    if (connecting) return;
+    connecting = source.kind;
+    connectErrors[source.kind] = null;
+    notes[source.kind] = null;
+    try {
+      const folder = await pickMarkdownFolder();
+      // Cancelled: nothing changes.
+      if (folder !== null) await connectSource(source.kind, folder);
+    } catch (reason) {
+      connectErrors[source.kind] = messageOf(reason);
+    } finally {
+      connecting = null;
+    }
+  }
+
+  let parseError = $state<string | null>(null);
+
+  async function switchParse(on: boolean) {
+    parseError = null;
+    try {
+      await setParseAddText(on);
+    } catch (reason) {
+      parseError = messageOf(reason);
+    }
+  }
+
   async function disconnect(source: SourceInfo) {
     if (disconnecting) return;
     disconnecting = true;
@@ -104,6 +134,7 @@
   {#each cards as source (source.kind)}
     {@const others = ui.sources.filter((each) => each.kind !== source.kind).map((each) => each.name)}
     {@const google = source.kind === "googletasks"}
+    {@const markdown = source.kind === "markdown"}
     {@const signInNote = googleTasksCardNote(source, ui.google)}
     <div class="card" class:active={source.active}>
       <div class="head">
@@ -117,6 +148,8 @@
           <p class="note" id="confirm-text-{source.kind}">
             {#if google}
               {SIGN_OUT_TEXT}
+            {:else if markdown}
+              Only the copy of the task lines kept on this PC is removed. Your notes are not touched{others.length > 0 ? `, and ${others.join(" and ")} ${others.length > 1 ? "stay" : "stays"} as ${others.length > 1 ? "they are" : "it is"}` : ""}.
             {:else}
               Only {source.name}’s token and the copy of its tasks kept on this PC are removed. Nothing changes in {source.name}{others.length > 0 ? `, and ${others.join(" and ")} ${others.length > 1 ? "stay" : "stays"} as ${others.length > 1 ? "they are" : "it is"}` : ""}.
             {/if}
@@ -133,6 +166,8 @@
         {#if source.connected}
           <p class="note">
             {#if google && rejected(source)}{ui.google.problem ?? "Google no longer accepts the saved sign-in. Sign in with Google again in the Google section below."}
+            {:else if markdown && rejected(source)}Tickpane cannot read the notes folder{ui.markdown.folder ? ` ${ui.markdown.folder}` : ""}. Choose it again below.
+            {:else if markdown}Connected. Folder: {ui.markdown.folder ?? "unknown"}
             {:else if rejected(source)}{source.name} no longer accepts the saved token. Paste a new one below.
             {:else}Connected. The {google ? "sign-in" : "token"} is kept in Windows Credential Manager as “{source.tokenEntry}”.{/if}
           </p>
@@ -145,6 +180,17 @@
         {#if google}
           <!-- No token to paste: the sign-in is in the Google section. -->
           {#if signInNote}<p class="note">{signInNote}</p>{/if}
+        {:else if markdown}
+          {#if !source.connected || rejected(source)}
+            <p class="note quiet">
+              Tickpane reads the <code>- [ ]</code> task lines in the .md files of the folder and its subfolders, and changes only the lines you change. Try it on a copy of your notes first.
+            </p>
+          {/if}
+          <button class="button" type="button" disabled={connecting !== null} onclick={() => void chooseFolder(source)}>
+            {connecting === source.kind ? "Connecting…" : source.connected && !rejected(source) ? "Change folder…" : "Choose your notes folder…"}
+          </button>
+          {#if ui.markdown.testRoot}<p class="note quiet">This test run only opens folders inside {ui.markdown.testRoot}.</p>{/if}
+          {#if connectErrors[source.kind]}<p class="note error" role="alert">{connectErrors[source.kind]}</p>{/if}
         {:else if !source.connected || rejected(source)}
           <form class="token" onsubmit={(event) => void connect(event, source)}>
             <input
@@ -179,6 +225,9 @@
         {#if source.kind === "notion" && source.connected && !rejected(source)}
           <NotionSetup {source} />
         {/if}
+        {#if markdown && source.connected && !rejected(source)}
+          <MarkdownSetup {ui} />
+        {/if}
       {/if}
 
       {#if notes[source.kind]}
@@ -186,6 +235,15 @@
       {/if}
     </div>
   {/each}
+
+  <div class="row switch">
+    <div>
+      <p class="name">Read the text of a new task</p>
+      <p class="note">Tickpane reads a day, p1 to p4, #project and @label from what you type, in English, for Notion, Google Tasks and Markdown notes. Todoist reads the text itself. Turn it off to add each task exactly as typed.</p>
+    </div>
+    <Toggle checked={ui.parseAddText} label="Read the text of a new task" onchange={(next) => void switchParse(next)} />
+  </div>
+  {#if parseError}<p class="note error" role="alert">{parseError}</p>{/if}
 </section>
 
 <style>
@@ -216,6 +274,22 @@
     align-items: center;
     gap: 12px;
     min-height: 34px;
+  }
+
+  /* A label with its explanation on the left, a switch on the right. */
+  .row.switch {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: start;
+    margin-top: 14px;
+    padding: 6px 0;
+  }
+
+  .row.switch > :global(:last-child) {
+    margin-top: 1px;
+  }
+
+  code {
+    font-family: Consolas, ui-monospace, monospace;
   }
 
   .label {

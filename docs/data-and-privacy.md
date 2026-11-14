@@ -30,6 +30,31 @@ the settings leaves them out too. Tickpane has no telemetry: it sends no
 usage data, no crash report and no log anywhere. A backup file never holds a
 token, a sign-in or the Google client ID and secret.
 
+### Markdown notes
+
+With [Markdown notes](markdown.md) as the source there is no account and no
+token. Tickpane reads and writes only inside the folder you chose, and nothing
+leaves your PC.
+
+| What | Where |
+| --- | --- |
+| The folder you chose (a path, not secret) | `%APPDATA%\com.bostan7.tickpane\local-sources.json`, beside `settings.json`. It is not in Credential Manager |
+| The note options (inbox note, heading, skip patterns, tag) | `settings.json` |
+| A copy of the task lines last read, for offline use and for "done today" | `%LOCALAPPDATA%\com.bostan7.tickpane\cache-markdown.json` |
+| The index of the notes: for each note its size and modification time, its tasks with their ids, line numbers and line text, and the latest changes applied | `%LOCALAPPDATA%\com.bostan7.tickpane\markdown-index.json` |
+| Changes waiting while a note was locked | `%LOCALAPPDATA%\com.bostan7.tickpane\queue-markdown.json` |
+
+The copy and the index hold the text of your task lines, in plain text, so they
+are as private as your notes are. They are never put in the log, the
+diagnostics report or a backup. **Disconnect…** on the Markdown notes card
+removes the copy, that folder's part of the index and the saved folder; your
+notes are not touched. The only files Tickpane writes in your folder are the
+notes whose task lines you change in the widget, and the note a new task goes
+to (the inbox note, `Tickpane.md` unless you chose another, or the note of the
+project in view). While it writes a note, a temporary file
+`.<note>.tickpane-….tmp`, and the old note under a `.bak` name, stand beside it
+for a moment; any left by a crash are removed an hour later.
+
 If `settings.json` cannot be read, for example after it was changed by hand,
 Tickpane does not throw it away. It starts with its default settings, moves the
 file aside as `settings.unreadable.json` in the same folder, and tells you so

@@ -8,7 +8,7 @@
   import { onMount } from "svelte";
   import { taskDescription, type Capabilities } from "../lib/backend";
   import { descriptionParts } from "../lib/description";
-  import { repeatRule, shownLevel } from "../lib/source";
+  import { openTargetName, repeatRule, shownLevel } from "../lib/source";
   import { isCompletable, plainText, priorityLevel, type Task } from "../lib/todoist";
   import type { SubtaskRow } from "../lib/views";
   import Tick from "./Tick.svelte";
@@ -124,7 +124,7 @@
   {/if}
 
   <button class="open" type="button" onclick={onopentask}>
-    Open in {sourceName}
+    Open in {openTargetName(sourceName)}
     <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
       <path d="M9.5 2.5h4v4" />
       <path d="M13.5 2.5 7.5 8.5" />

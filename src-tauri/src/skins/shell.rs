@@ -15,8 +15,9 @@ use windows::Win32::Foundation::HWND;
 use windows::Win32::System::Com::{CoCreateInstance, CoTaskMemFree, CLSCTX_INPROC_SERVER};
 use windows::Win32::UI::Shell::Common::COMDLG_FILTERSPEC;
 use windows::Win32::UI::Shell::{
-    FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, FOS_FILEMUSTEXIST,
-    FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, SIGDN_FILESYSPATH,
+    FileOpenDialog, FileSaveDialog, IFileDialog, IFileOpenDialog, IFileSaveDialog, IShellItem, SHCreateItemFromParsingName,
+    FOS_FILEMUSTEXIST, FOS_FORCEFILESYSTEM, FOS_NOCHANGEDIR, FOS_OVERWRITEPROMPT, FOS_PATHMUSTEXIST, FOS_PICKFOLDERS,
+    SIGDN_FILESYSPATH,
 };
 use windows_sys::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
 use windows_sys::Win32::UI::Shell::ShellExecuteW;
@@ -50,6 +51,41 @@ unsafe fn show_dialog(owner: RawHwnd) -> Result<Option<String>, String> {
         let filters = [COMDLG_FILTERSPEC { pszName: w!("Tickpane skins"), pszSpec: w!("*.tickpane-skin.json;*.json") }];
         dialog.SetFileTypes(&filters).map_err(failed)?;
         dialog.SetTitle(w!("Install a skin")).map_err(failed)?;
+        let owner = (owner != 0).then_some(HWND(owner as *mut c_void));
+        if let Err(error) = dialog.Show(owner) {
+            return if error.code().0 as u32 == CANCELLED { Ok(None) } else { Err(failed(error)) };
+        }
+        let item = dialog.GetResult().map_err(failed)?;
+        let name = item.GetDisplayName(SIGDN_FILESYSPATH).map_err(failed)?;
+        let path = name.to_string();
+        CoTaskMemFree(Some(name.0 as *const c_void));
+        path.map(Some).map_err(|_| "the chosen path is not valid text".to_string())
+    }
+}
+
+/// Asks for a folder (the Markdown notes' folder) with the same dialog, set
+/// to pick folders, owned by `owner`, opening at `start` when given (a test
+/// run's test folder). `None` when the user cancels.
+pub async fn pick_folder(owner: RawHwnd, start: Option<String>) -> Result<Option<String>, String> {
+    on_shell_thread(move || unsafe { show_folder_dialog(owner, start.as_deref()) }).await.map_err(|error| {
+        eprintln!("markdown: the folder dialog failed: {error}");
+        format!("The folder dialog could not be shown ({error}).")
+    })
+}
+
+unsafe fn show_folder_dialog(owner: RawHwnd, start: Option<&str>) -> Result<Option<String>, String> {
+    let failed = |error: windows::core::Error| error.message();
+    let dialog: IFileOpenDialog = unsafe { CoCreateInstance(&FileOpenDialog, None, CLSCTX_INPROC_SERVER) }.map_err(failed)?;
+    unsafe {
+        let options = dialog.GetOptions().map_err(failed)?;
+        dialog.SetOptions(options | FOS_PICKFOLDERS | FOS_PATHMUSTEXIST | FOS_FORCEFILESYSTEM | FOS_NOCHANGEDIR).map_err(failed)?;
+        dialog.SetTitle(w!("Choose your notes folder")).map_err(failed)?;
+        if let Some(start) = start {
+            // Only a start: when the folder cannot be opened, the dialog opens where it would anyway.
+            if let Ok(folder) = SHCreateItemFromParsingName::<_, _, IShellItem>(&HSTRING::from(start), None) {
+                let _ = dialog.SetFolder(&folder);
+            }
+        }
         let owner = (owner != 0).then_some(HWND(owner as *mut c_void));
         if let Err(error) = dialog.Show(owner) {
             return if error.code().0 as u32 == CANCELLED { Ok(None) } else { Err(failed(error)) };

@@ -24,6 +24,7 @@ export const TODOIST_CAPABILITIES: Capabilities = {
   filters: true,
   editDescriptions: false,
   chooseProjectOnAdd: false,
+  moveTasks: true,
 };
 
 export function capabilitiesOf(source: Pick<SourceInfo, "capabilities"> | null | undefined): Capabilities {
@@ -77,8 +78,21 @@ export function addProjectId(view: View, caps: Capabilities): string | null {
   return !caps.naturalLanguageAdd && caps.projects && view.kind === "project" ? view.projectId : null;
 }
 
+/**
+ * The page reads the typed text itself (the quick-add parser): for a source
+ * that does not, when the user has not turned it off.
+ */
+export function readsAddText(caps: Pick<Capabilities, "naturalLanguageAdd">, parseAddText: boolean): boolean {
+  return !caps.naturalLanguageAdd && parseAddText;
+}
+
 /** The tooltip on the add field. */
-export function addTitle(caps: Capabilities, name: string): string {
+export function addTitle(caps: Capabilities, name: string, parses = false): string {
+  if (parses) {
+    return caps.timesOfDay
+      ? "Tickpane reads a day, a time, p1 to p4, #project and @label from the text. Put words in \"quotes\" to keep them as typed."
+      : "Tickpane reads a day, p1 to p4, #project and @label from the text. Put words in \"quotes\" to keep them as typed.";
+  }
   return caps.naturalLanguageAdd
     ? `${name} reads dates, #project, @label and p1 to p4 from the text.`
     : caps.timesOfDay
@@ -87,13 +101,20 @@ export function addTitle(caps: Capabilities, name: string): string {
 }
 
 /** The one line of help in the quick-add popup. */
-export function quickAddHint(caps: Capabilities, name: string): string {
+export function quickAddHint(caps: Capabilities, name: string, parses = false): string {
+  if (parses) return "Enter adds it · Esc closes";
   return caps.naturalLanguageAdd ? `Enter adds it · Esc closes · ${name} reads dates, #project, @label and p1 to p4` : "Enter adds it · Esc closes";
 }
 
 /** The text of the add field before anything is typed. */
-export function addPlaceholder(caps: Capabilities): string {
+export function addPlaceholder(caps: Capabilities, parses = false): string {
+  if (parses) return caps.timesOfDay ? "Add a task, e.g. Dentist tomorrow 9am p1" : "Add a task, e.g. Dentist tomorrow p1";
   return caps.naturalLanguageAdd ? "Add a task, e.g. Dentist tomorrow 9am p1" : "Add a task";
+}
+
+/** What the "Open in …" button names: the app that opens the task, which for Markdown notes is Obsidian. */
+export function openTargetName(sourceName: string): string {
+  return sourceName === "Markdown notes" ? "Obsidian" : sourceName;
 }
 
 /**

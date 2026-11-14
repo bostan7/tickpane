@@ -506,6 +506,9 @@ impl SyncEngine {
             // and so does one on its way (it shows in the snapshot).
             let task = queue::shown_task(&inner, &edit.id).ok_or_else(gone)?;
             let changes = changes_for(&task, &edit)?;
+            if let Some(reason) = move_refused(&changes, session.kind) {
+                return Err(format!("Not changed. {reason}"));
+            }
             if changes.is_empty() {
                 return Ok(());
             }
@@ -669,13 +672,29 @@ impl SyncEngine {
     /// `project_id` aside; another takes those as given. Returns the task as
     /// the source made it, when it says, or, when the add waits in the queue,
     /// the temporary task that shows meanwhile (its id starts with
-    /// `queue::TEMP_PREFIX`). The error is a message for the user.
+    /// `queue::TEMP_PREFIX`). The error is a message for the user. (The
+    /// command goes through `add_with`; the tests use this.)
+    #[cfg(test)]
     pub async fn add<R: Runtime>(
         &self,
         app: &AppHandle<R>,
         text: String,
         due: Option<DueInput>,
         project_id: Option<String>,
+    ) -> Result<Option<Task>, String> {
+        self.add_with(app, text, due, project_id, None, Vec::new()).await
+    }
+
+    /// `add`, with the priority (1 to 4) and the labels the quick-add parser
+    /// read, for a source that takes them as given.
+    pub async fn add_with<R: Runtime>(
+        &self,
+        app: &AppHandle<R>,
+        text: String,
+        due: Option<DueInput>,
+        project_id: Option<String>,
+        priority: Option<u8>,
+        labels: Vec<String>,
     ) -> Result<Option<Task>, String> {
         let text = text.trim();
         if text.is_empty() {
@@ -686,7 +705,7 @@ impl SyncEngine {
         if !source.capabilities().natural_language_add && due.as_ref().is_some_and(|due| !looks_like_a_date(&due.date)) {
             return Err("That date could not be read.".to_string());
         }
-        let task = NewTask { text: text.to_string(), due, project_id };
+        let task = NewTask { text: text.to_string(), due, project_id, priority, labels };
         // Made once, and sent with every attempt to add this task.
         let key = Uuid::new_v4().to_string();
         let (seq, known) = {
@@ -1060,7 +1079,10 @@ fn plan(inner: &mut Inner, edit: &TaskEdit, preview: bool) -> Result<Option<Plan
     };
     let changes = match changes_for(&task, edit) {
         Ok(changes) if changes.is_empty() => return Ok(None),
-        Ok(changes) => changes,
+        Ok(changes) => match move_refused(&changes, inner.source) {
+            Some(reason) => return Err(Unchanged { id: task.id, name: task.content, reason: reason.to_string() }),
+            None => changes,
+        },
         Err(reason) => return Err(Unchanged { id: task.id, name: task.content, reason }),
     };
     // Its place in the order, taken now: the moment the user made it.
@@ -1119,6 +1141,14 @@ fn settle_edits(inner: &mut Inner, batch: &[Planned], refused: &Refusals, mentio
         }
     }
     touched
+}
+
+/// Why an edit is not made at all: it moves the task, and the source cannot
+/// move tasks (`SourceKind::move_refusal`). Refused whole, before anything is
+/// sent, since a rename sent beside a refused move would be half the edit.
+fn move_refused(changes: &[Change], kind: SourceKind) -> Option<&'static str> {
+    let moves = changes.iter().any(|change| matches!(change.kind, crate::source::ChangeKind::Move { .. }));
+    kind.move_refusal().filter(|_| moves)
 }
 
 /// The changes that turn `task` into what `edit` asks for; none if it already is.

@@ -1,12 +1,16 @@
 //! Where the tasks come from. The core (the sync engine, the cache, the pages'
 //! payloads) talks to a task service only through the `Source` trait, and
 //! one source is active at a time. Todoist is the first, and sends exactly
-//! the requests it always has; Notion is the second, Google Tasks the third.
+//! the requests it always has; Notion is the second, Google Tasks the third,
+//! and a folder of Markdown notes (an Obsidian vault) the fourth.
 //!
-//! Each source keeps its own secret (in Credential Manager), its own cache
-//! file and, in a test run, its own stand-in address.
+//! Each source keeps its own secret (in Credential Manager; the Markdown
+//! notes' "secret" is the folder's path, which is no secret, and is kept in a
+//! file of the config folder instead), its own cache file and, in a test run,
+//! its own stand-in address (Markdown: its own test folder).
 
 pub mod google_tasks;
+pub mod markdown;
 pub mod model;
 pub mod notion;
 pub mod todoist;
@@ -16,6 +20,7 @@ pub mod fake;
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::{Arc, OnceLock};
 
@@ -23,6 +28,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use self::google_tasks::GoogleTasksSource;
+use self::markdown::MarkdownSource;
 use self::model::{ApiError, CompletedTask, DueInput, Refusals, SyncDelta, Task};
 use self::notion::{NotionMapping, NotionSource};
 use self::todoist::TodoistSource;
@@ -41,17 +47,22 @@ pub enum SourceKind {
     Notion,
     /// Signed in with Google rather than given a token (`google`).
     GoogleTasks,
+    /// A folder of Markdown notes, such as an Obsidian vault; its secret is
+    /// the folder's path (`markdown`).
+    Markdown,
 }
 
 impl SourceKind {
-    /// Every source, in the order the pages list them.
-    pub const ALL: [SourceKind; 3] = [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks];
+    /// Every source, in the order the pages list them. A new one goes last,
+    /// so that the places of the others never move.
+    pub const ALL: [SourceKind; 4] = [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks, SourceKind::Markdown];
 
     pub fn name(self) -> &'static str {
         match self {
             SourceKind::Todoist => "Todoist",
             SourceKind::Notion => "Notion",
             SourceKind::GoogleTasks => "Google Tasks",
+            SourceKind::Markdown => "Markdown notes",
         }
     }
 
@@ -61,6 +72,38 @@ impl SourceKind {
             SourceKind::Todoist => "API token",
             SourceKind::Notion => "integration token",
             SourceKind::GoogleTasks => "sign-in",
+            SourceKind::Markdown => "notes folder",
+        }
+    }
+
+    /// Its secret is not one: the Markdown notes' folder is kept in a file of
+    /// the config folder (`credentials::LocalStore`), not in Credential Manager.
+    pub fn keeps_secret_locally(self) -> bool {
+        self == SourceKind::Markdown
+    }
+
+    /// Why a task cannot be moved to another project from the widget, for a
+    /// source without `move_tasks`; `None` for a source that moves tasks.
+    pub fn move_refusal(self) -> Option<&'static str> {
+        match self {
+            SourceKind::Markdown => Some("Move the line to another note in Obsidian."),
+            _ => None,
+        }
+    }
+
+    /// What connecting says when it is given no secret at all.
+    pub fn missing_secret(self) -> String {
+        match self {
+            SourceKind::Markdown => "Choose your notes folder first.".to_string(),
+            other => format!("Paste your {} first.", other.token_word()),
+        }
+    }
+
+    /// What connecting says when the source cannot be reached to check the secret.
+    pub fn unreachable_on_connect(self) -> String {
+        match self {
+            SourceKind::Markdown => "Tickpane cannot reach that folder. Check that its drive is connected, then try again.".to_string(),
+            other => format!("Could not reach {}. Check your connection and try again.", other.name()),
         }
     }
 
@@ -75,6 +118,8 @@ impl SourceKind {
             SourceKind::Todoist => "Todoist API token",
             SourceKind::Notion => "Notion integration token",
             SourceKind::GoogleTasks => "Google refresh token",
+            // Never in Credential Manager: the key of its entry in local-sources.json.
+            SourceKind::Markdown => "Markdown notes folder",
         };
         crate::identity::credential(mock, what)
     }
@@ -83,6 +128,7 @@ impl SourceKind {
     pub fn credential_user(self) -> &'static str {
         match self {
             SourceKind::GoogleTasks => "Google",
+            SourceKind::Markdown => "Markdown",
             other => other.name(),
         }
     }
@@ -93,6 +139,7 @@ impl SourceKind {
             SourceKind::Todoist => "cache.json",
             SourceKind::Notion => "cache-notion.json",
             SourceKind::GoogleTasks => "cache-google-tasks.json",
+            SourceKind::Markdown => "cache-markdown.json",
         }
     }
 
@@ -102,6 +149,7 @@ impl SourceKind {
             SourceKind::Todoist => "queue-todoist.json",
             SourceKind::Notion => "queue-notion.json",
             SourceKind::GoogleTasks => "queue-google-tasks.json",
+            SourceKind::Markdown => "queue-markdown.json",
         }
     }
 
@@ -111,6 +159,7 @@ impl SourceKind {
             SourceKind::Todoist => "Todoist did not accept that token. Check that you copied all of it.".to_string(),
             SourceKind::Notion => "Notion did not accept the integration token. Check that you copied all of it.".to_string(),
             SourceKind::GoogleTasks => "Google did not accept the sign-in. Sign in with Google again.".to_string(),
+            SourceKind::Markdown => "Tickpane cannot read that folder. Choose the folder that holds your notes.".to_string(),
         }
     }
 }
@@ -123,8 +172,7 @@ pub enum Descriptions {
     Inline,
     /// Read when the task is opened (`task_description`).
     OnDemand,
-    /// No source of this build is without descriptions; the pages know the value.
-    #[allow(dead_code)]
+    /// None at all (Markdown notes: a task is one line).
     #[serde(rename = "none")]
     Absent,
 }
@@ -155,6 +203,9 @@ pub struct Capabilities {
     pub edit_descriptions: bool,
     /// Every task must be in a project, so adding offers a choice of one (Google Tasks' lists).
     pub choose_project_on_add: bool,
+    /// A task can be moved to another project from the widget. Not between
+    /// Markdown notes, where a move would be two writes to two files.
+    pub move_tasks: bool,
 }
 
 /// One change to one task, with an id made when the change is made and used
@@ -255,7 +306,7 @@ mod present_or_null {
 
 /// A task to add. A source that reads the text for dates and projects
 /// (`natural_language_add`) leaves `due` and `project_id` aside.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct NewTask {
     pub text: String,
@@ -263,6 +314,12 @@ pub struct NewTask {
     pub due: Option<DueInput>,
     #[serde(default)]
     pub project_id: Option<String>,
+    /// 1 (normal) to 4 (urgent), as `Task::priority`; given only by the quick-add parser, for a source with `priorities`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u8>,
+    /// Label names without '@' or '#', for a source with `labels`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub labels: Vec<String>,
 }
 
 /// A task service. Every request takes the source's secret; errors are
@@ -332,34 +389,54 @@ pub struct Sources {
     todoist: Arc<dyn Source>,
     notion: Arc<dyn Source>,
     google_tasks: Arc<dyn Source>,
+    markdown: Arc<dyn Source>,
     /// The same Notion source, for what only it does: its databases, their
     /// schemas and the mapping. `None` when tests put a stand-in in its place.
     notion_source: Option<Arc<NotionSource>>,
+    /// The same Markdown source, for its options and what Settings shows of
+    /// it. `None` when tests put a stand-in in its place.
+    markdown_source: Option<Arc<MarkdownSource>>,
 }
 
 impl Sources {
     /// `google` is the Google sign-in, which Google Tasks shares with the calendar.
-    pub fn new(notion_mapping: Option<NotionMapping>, google: Arc<GoogleAuth>) -> Result<Sources, String> {
+    pub fn new(notion_mapping: Option<NotionMapping>, google: Arc<GoogleAuth>, markdown: Arc<MarkdownSource>) -> Result<Sources, String> {
         let notion = Arc::new(NotionSource::new(notion_mapping)?);
         Ok(Sources {
             todoist: Arc::new(TodoistSource::new()?),
             notion: notion.clone(),
             google_tasks: Arc::new(GoogleTasksSource::new(google)),
+            markdown: markdown.clone(),
             notion_source: Some(notion),
+            markdown_source: Some(markdown),
         })
     }
 
     /// Stand-ins for every source.
     #[cfg(test)]
     pub fn of(todoist: Arc<dyn Source>, notion: Arc<dyn Source>, google_tasks: Arc<dyn Source>) -> Sources {
-        Sources { todoist, notion, google_tasks, notion_source: None }
+        let markdown = Arc::new(fake::FakeSource::plain(SourceKind::Markdown, "markdown-test-folder"));
+        Sources::of_all(todoist, notion, google_tasks, markdown)
+    }
+
+    /// Stand-ins for every source, Markdown's given too.
+    #[cfg(test)]
+    pub fn of_all(todoist: Arc<dyn Source>, notion: Arc<dyn Source>, google_tasks: Arc<dyn Source>, markdown: Arc<dyn Source>) -> Sources {
+        Sources { todoist, notion, google_tasks, markdown, notion_source: None, markdown_source: None }
+    }
+
+    /// Stand-ins for the services, and this build's Markdown source.
+    #[cfg(test)]
+    pub fn with_markdown(todoist: Arc<dyn Source>, notion: Arc<dyn Source>, google_tasks: Arc<dyn Source>, markdown: Arc<MarkdownSource>) -> Sources {
+        Sources { todoist, notion, google_tasks, markdown: markdown.clone(), notion_source: None, markdown_source: Some(markdown) }
     }
 
     /// A stand-in for Todoist and Google Tasks, and this build's Notion source.
     #[cfg(test)]
     pub fn with_notion(todoist: Arc<dyn Source>, notion: Arc<NotionSource>) -> Sources {
         let google_tasks = Arc::new(fake::FakeSource::plain(SourceKind::GoogleTasks, "google-test-secret"));
-        Sources { todoist, notion: notion.clone(), google_tasks, notion_source: Some(notion) }
+        let markdown = Arc::new(fake::FakeSource::plain(SourceKind::Markdown, "markdown-test-folder"));
+        Sources { todoist, notion: notion.clone(), google_tasks, markdown, notion_source: Some(notion), markdown_source: None }
     }
 
     pub fn get(&self, kind: SourceKind) -> Arc<dyn Source> {
@@ -367,11 +444,16 @@ impl Sources {
             SourceKind::Todoist => self.todoist.clone(),
             SourceKind::Notion => self.notion.clone(),
             SourceKind::GoogleTasks => self.google_tasks.clone(),
+            SourceKind::Markdown => self.markdown.clone(),
         }
     }
 
     pub fn notion(&self) -> Option<Arc<NotionSource>> {
         self.notion_source.clone()
+    }
+
+    pub fn markdown(&self) -> Option<Arc<MarkdownSource>> {
+        self.markdown_source.clone()
     }
 }
 
@@ -433,6 +515,8 @@ impl MockAddresses {
             SourceKind::Todoist => (&self.todoist, "Todoist"),
             SourceKind::Notion => (&self.notion, "Notion"),
             SourceKind::GoogleTasks => (&self.google, "Google"),
+            // Notes are read from a folder, never over the network.
+            SourceKind::Markdown => return Err("notes are not read over the network".to_string()),
         };
         own.clone().ok_or_else(|| format!("this test run has no mock address for {service}"))
     }
@@ -462,6 +546,28 @@ pub fn mock_mode() -> bool {
     mock_addresses().any()
 }
 
+/// The folder a test run's Markdown notes must be inside: what
+/// `TICKPANE_MARKDOWN_ROOT` held when the program started (debug builds only;
+/// tools\rig.ps1 sets it to the checkout's `.tickpane-test\vaults`).
+pub fn markdown_test_root() -> Option<&'static Path> {
+    static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
+    ROOT.get_or_init(|| {
+        if !cfg!(debug_assertions) {
+            return None;
+        }
+        std::env::var_os("TICKPANE_MARKDOWN_ROOT").map(PathBuf::from).filter(|root| !root.as_os_str().is_empty())
+    })
+    .as_deref()
+}
+
+/// Whether this run may open only folders inside `markdown_test_root`: a
+/// test run against stand-ins, or a debug build given a test folder. Without
+/// a test folder such a run opens no notes folder at all. Release builds have
+/// no such limit.
+pub fn markdown_folders_limited() -> bool {
+    cfg!(debug_assertions) && (mock_mode() || markdown_test_root().is_some())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -474,7 +580,7 @@ mod tests {
         assert_eq!(SourceKind::Notion.credential_target(true), "Tickpane (mock API): Notion integration token");
         assert_eq!((SourceKind::Todoist.credential_user(), SourceKind::Notion.credential_user()), ("Todoist", "Notion"));
         assert_eq!((SourceKind::Todoist.cache_file(), SourceKind::Notion.cache_file()), ("cache.json", "cache-notion.json"));
-        assert_eq!(SourceKind::ALL, [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks]);
+        assert_eq!(SourceKind::ALL, [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks, SourceKind::Markdown]);
     }
 
     #[test]
@@ -487,6 +593,31 @@ mod tests {
         assert_eq!(google.rejected_on_connect(), "Google did not accept the sign-in. Sign in with Google again.");
         assert_eq!(serde_json::to_value(google).unwrap(), "googletasks");
         assert_eq!(serde_json::from_str::<SourceKind>(r#""googletasks""#).unwrap(), google);
+    }
+
+    #[test]
+    fn markdown_notes_keep_their_folder_out_of_credential_manager_and_have_files_of_their_own() {
+        let markdown = SourceKind::Markdown;
+        assert_eq!((markdown.name(), markdown.token_word(), markdown.credential_user()), ("Markdown notes", "notes folder", "Markdown"));
+        assert_eq!((markdown.cache_file(), markdown.queue_file()), ("cache-markdown.json", "queue-markdown.json"));
+        assert_eq!(markdown.rejected_on_connect(), "Tickpane cannot read that folder. Choose the folder that holds your notes.");
+        assert_eq!(serde_json::to_value(markdown).unwrap(), "markdown");
+        assert_eq!(serde_json::from_str::<SourceKind>(r#""markdown""#).unwrap(), markdown);
+        // Only Markdown keeps its secret (the folder) out of Credential Manager.
+        let local: Vec<SourceKind> = SourceKind::ALL.into_iter().filter(|kind| kind.keeps_secret_locally()).collect();
+        assert_eq!(local, [SourceKind::Markdown]);
+        assert_eq!(markdown.missing_secret(), "Choose your notes folder first.");
+        // The engine's refusal of a move agrees with what each source says it can do.
+        assert_eq!(markdown.move_refusal(), Some("Move the line to another note in Obsidian."));
+        assert!(!markdown::capabilities().move_tasks);
+        assert_eq!(SourceKind::ALL.into_iter().filter(|kind| kind.move_refusal().is_some()).collect::<Vec<_>>(), [SourceKind::Markdown]);
+        assert!(todoist::capabilities().move_tasks && google_tasks::capabilities().move_tasks && notion::capabilities_of(None).move_tasks);
+        assert_eq!(SourceKind::Todoist.missing_secret(), "Paste your API token first.");
+        assert!(markdown.unreachable_on_connect().starts_with("Tickpane cannot reach that folder."));
+        assert_eq!(SourceKind::Notion.unreachable_on_connect(), "Could not reach Notion. Check your connection and try again.");
+        // Notes are never fetched over the network, not even from a stand-in.
+        let all = MockAddresses { todoist: Some("http://127.0.0.1:1".into()), notion: Some("http://127.0.0.1:2".into()), google: Some("http://127.0.0.1:3".into()) };
+        assert!(all.base(markdown, "https://example.com").is_err());
     }
 
     #[test]
@@ -506,13 +637,14 @@ mod tests {
             filters: false,
             edit_descriptions: false,
             choose_project_on_add: false,
+            move_tasks: true,
         };
         assert_eq!(
             serde_json::to_value(&capabilities).unwrap(),
             serde_json::json!({
                 "projects": true, "labels": false, "priorities": true, "timesOfDay": true, "repeating": false,
                 "subtasks": false, "descriptions": "onDemand", "naturalLanguageAdd": false, "completedToday": true, "filters": false,
-                "editDescriptions": false, "chooseProjectOnAdd": false
+                "editDescriptions": false, "chooseProjectOnAdd": false, "moveTasks": true
             })
         );
         assert_eq!(serde_json::to_value(Descriptions::Inline).unwrap(), "inline");
@@ -535,7 +667,7 @@ mod tests {
     #[test]
     fn each_source_keeps_its_waiting_changes_in_a_file_of_its_own() {
         let files: Vec<&str> = SourceKind::ALL.into_iter().map(SourceKind::queue_file).collect();
-        assert_eq!(files, ["queue-todoist.json", "queue-notion.json", "queue-google-tasks.json"]);
+        assert_eq!(files, ["queue-todoist.json", "queue-notion.json", "queue-google-tasks.json", "queue-markdown.json"]);
         assert!(SourceKind::ALL.into_iter().all(|kind| kind.queue_file() != kind.cache_file()));
     }
 
@@ -563,11 +695,33 @@ mod tests {
         assert_eq!(serde_json::to_value(&changes[4]).unwrap()["kind"], serde_json::json!({ "type": "move", "taskId": "t1", "projectId": "p2" }));
         assert_eq!(serde_json::to_value(&changes[6]).unwrap()["kind"]["type"], "uncompleteOccurrence");
 
-        let task = NewTask { text: "Buy milk".into(), due: Some(day), project_id: Some("l2".into()) };
+        let task = NewTask { text: "Buy milk".into(), due: Some(day), project_id: Some("l2".into()), ..NewTask::default() };
         let text = serde_json::to_string(&task).unwrap();
         assert!(text.contains(r#""projectId":"l2""#), "{text}");
         assert_eq!(serde_json::from_str::<NewTask>(&text).unwrap(), task);
-        assert_eq!(serde_json::from_str::<NewTask>(r#"{"text":"x"}"#).unwrap(), NewTask { text: "x".into(), due: None, project_id: None });
+        assert_eq!(serde_json::from_str::<NewTask>(r#"{"text":"x"}"#).unwrap(), NewTask { text: "x".into(), ..NewTask::default() });
+    }
+
+    #[test]
+    fn an_add_reads_and_writes_priority_and_labels_without_changing_the_old_shape() {
+        // Old queue files: no priority, no labels.
+        let old = serde_json::from_str::<NewTask>(r#"{"text":"x","due":null,"projectId":null}"#).unwrap();
+        assert_eq!(old, NewTask { text: "x".into(), ..NewTask::default() });
+        assert_eq!(old.priority, None);
+        assert!(old.labels.is_empty());
+        let full_old = serde_json::from_str::<NewTask>(r#"{"text":"x","due":{"date":"2026-11-14"},"projectId":"l2"}"#).unwrap();
+        assert_eq!(full_old.due.as_ref().unwrap().date, "2026-11-14");
+        assert_eq!(full_old.project_id.as_deref(), Some("l2"));
+        assert_eq!(full_old.priority, None);
+        assert!(full_old.labels.is_empty());
+        // Without them, the JSON is exactly what it was.
+        let plain = NewTask { text: "Buy milk".into(), project_id: Some("l2".into()), ..NewTask::default() };
+        assert_eq!(serde_json::to_string(&plain).unwrap(), r#"{"text":"Buy milk","due":null,"projectId":"l2"}"#);
+        // With them, they round-trip.
+        let rich = NewTask { text: "Buy milk".into(), priority: Some(4), labels: vec!["home".into()], ..NewTask::default() };
+        let text = serde_json::to_string(&rich).unwrap();
+        assert_eq!(text, r#"{"text":"Buy milk","due":null,"projectId":null,"priority":4,"labels":["home"]}"#);
+        assert_eq!(serde_json::from_str::<NewTask>(&text).unwrap(), rich);
     }
 
     #[test]

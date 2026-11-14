@@ -20,7 +20,7 @@ To build the installer:
 npm run tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.12.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.14.0_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
@@ -141,13 +141,46 @@ the top.
   stand-ins' addresses built into its program (`TICKPANE_BUILT_IN_API_BASE`,
   `TICKPANE_BUILT_IN_NOTION_API_BASE` and `TICKPANE_BUILT_IN_GOOGLE_API_BASE`,
   which only debug builds read), so a copy it installs uses the stand-ins
-  however it is started. `-Build` makes two versions (0.12.0 and 0.12.1); without
+  however it is started. `-Build` makes two versions (0.14.0 and 0.14.1); without
   switches it installs into a folder of its own over a copy run from another
   folder, starts the installed copy as Windows would at sign-in, updates it
   without being told the folder, tries the startup entry in each state and
   uninstalls; `-Gui` also clicks through the pages, found with UI Automation. It checks first that it cannot reach the real Tickpane, and
   afterwards that the real entries are as they were, and removes what it made
   (`-Cleanup` does only that).
+
+### Testing the Markdown notes source
+
+Never test it on real notes: Tickpane writes to the notes you point it at.
+Everything is tested on generated vaults inside the checkout's git-ignored
+`.tickpane-test\` folder.
+
+- `node tools/make-test-vault.mjs basic odd recurring huge --pristine` makes the
+  fixture vaults in `.tickpane-test\vaults`: `basic` (an Obsidian-like vault with
+  every field, headings, subtasks and folders that must stay invisible), `odd`
+  (CRLF, a byte order mark, no final newline, a very long line, files that are
+  not UTF-8, a read-only file, a junction out of the vault), `recurring` (one
+  task per supported repeat rule, and unsupported ones) and `huge` (5,000 notes,
+  about 25,000 tasks). Each has a `README-vault.md` saying what is in it.
+  `--pristine` writes an identical copy next to each, as `<name>.pristine`.
+  The script refuses any folder outside the checkout.
+- `tools\rig.ps1 start` passes `TICKPANE_MARKDOWN_ROOT` (the vaults folder) to
+  the debug copy, with the three stand-ins' addresses. In a test run (any
+  stand-in address set) the Markdown source opens only folders inside that
+  folder, and every folder is refused when it is not set. Release builds have no
+  such limit. `stop -Clean` leaves the vaults; add `-CleanVaults` to remove them.
+- `node tools/vault-diff.mjs <pristine> <vault>` compares two folders byte for
+  byte and lists each changed line with its bytes visible (CR, BOM, trailing
+  spaces). It is the proof that a write changed only the intended line: after
+  ticking a task in the widget, it reports "1 files changed, 1 lines changed".
+  It exits with 1 when the folders differ.
+- `tools\lock-file.ps1 -Path <note> -Seconds <n> [-Share None|Read]` holds a note
+  open the way Obsidian or a sync client does, to see the "waiting to send"
+  mark and the retry. It only accepts files inside `.tickpane-test\`.
+- The unit tests of the format and of the repeat rules are in
+  `src-tauri/src/markdown/` (`cargo test markdown`); the parser of the add box is
+  in `src/lib/parse-add.test.ts`.
+<!-- check against tools\rig.ps1 and source/markdown.rs -->
 
 ### The test identity
 

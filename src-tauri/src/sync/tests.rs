@@ -21,6 +21,7 @@ use crate::source::{Change, ChangeKind, NewTask};
 const TODOIST_SECRET: &str = "todoist-secret";
 const NOTION_SECRET: &str = "notion-secret";
 const GOOGLE_SECRET: &str = "google-secret";
+const MARKDOWN_SECRET: &str = r"D:\Notes\Stand-in";
 const NOTICE_EVENT: &str = "task-notice";
 
 struct Rig {
@@ -28,7 +29,10 @@ struct Rig {
     todoist: Arc<FakeSource>,
     notion: Arc<FakeSource>,
     google: Arc<FakeSource>,
+    markdown: Arc<FakeSource>,
     secrets: Arc<MemoryStore>,
+    /// The config folder's file of secrets that are none (`LocalStore`), in memory.
+    local: Arc<MemoryStore>,
     dir: PathBuf,
     events: Arc<Mutex<Vec<(String, Value)>>>,
 }
@@ -44,6 +48,7 @@ fn secret_of(kind: SourceKind) -> &'static str {
         SourceKind::Todoist => TODOIST_SECRET,
         SourceKind::Notion => NOTION_SECRET,
         SourceKind::GoogleTasks => GOOGLE_SECRET,
+        SourceKind::Markdown => MARKDOWN_SECRET,
     }
 }
 
@@ -79,14 +84,17 @@ fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timin
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
     let secrets = Arc::new(MemoryStore::default());
+    let local = Arc::new(MemoryStore::default());
     for kind in saved {
-        secrets.put(entry(*kind), secret_of(*kind));
+        let store = if kind.keeps_secret_locally() { &local } else { &secrets };
+        store.put(entry(*kind), secret_of(*kind));
     }
     let todoist = Arc::new(FakeSource::new(SourceKind::Todoist, TODOIST_SECRET));
     let notion = Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET));
     let google = Arc::new(FakeSource::plain(SourceKind::GoogleTasks, GOOGLE_SECRET));
-    let sources = Sources::of(todoist.clone(), notion.clone(), google.clone());
-    let engine = SyncEngine::with_parts(sources, secrets.clone(), true, dir.clone(), active, None, timings);
+    let markdown = Arc::new(FakeSource::plain(SourceKind::Markdown, MARKDOWN_SECRET));
+    let sources = Sources::of_all(todoist.clone(), notion.clone(), google.clone(), markdown.clone());
+    let engine = SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, dir.clone(), active, None, timings);
 
     let app = mock_app();
     app.manage(engine);
@@ -98,7 +106,7 @@ fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timin
             events.lock().unwrap().push((name.to_string(), payload));
         });
     }
-    Rig { app, todoist, notion, google, secrets, dir, events }
+    Rig { app, todoist, notion, google, markdown, secrets, local, dir, events }
 }
 
 /// An engine connected to `kind`, whose service holds `tasks`, and synced once.
@@ -132,6 +140,7 @@ impl Rig {
             SourceKind::Todoist => &self.todoist,
             SourceKind::Notion => &self.notion,
             SourceKind::GoogleTasks => &self.google,
+            SourceKind::Markdown => &self.markdown,
         }
     }
 
@@ -146,9 +155,9 @@ impl Rig {
     /// A second engine on the same folder, secrets and services: what the
     /// next start of the app finds.
     fn restart(&self, active: SourceKind, timings: Timings) -> App<MockRuntime> {
-        let sources = Sources::of(self.todoist.clone(), self.notion.clone(), self.google.clone());
+        let sources = Sources::of_all(self.todoist.clone(), self.notion.clone(), self.google.clone(), self.markdown.clone());
         let app = mock_app();
-        app.manage(SyncEngine::with_parts(sources, self.secrets.clone(), true, self.dir.clone(), active, None, timings));
+        app.manage(SyncEngine::with_parts(sources, self.secrets.clone(), self.local.clone(), true, self.dir.clone(), active, None, timings));
         app
     }
 
@@ -417,7 +426,7 @@ fn a_source_that_reads_no_add_text_gets_the_date_and_project_as_given() {
         let added = engine.add(app, " Buy milk ".into(), Some(due.clone()), Some("work".into())).await.unwrap().unwrap();
         assert_eq!(added.content, "Buy milk");
         let asked = rig.notion.calls().into_iter().find_map(|call| match call { Call::Add(task, _) => Some(task), _ => None }).unwrap();
-        assert_eq!(asked, NewTask { text: "Buy milk".into(), due: Some(due), project_id: Some("work".into()) });
+        assert_eq!(asked, NewTask { text: "Buy milk".into(), due: Some(due), project_id: Some("work".into()), ..NewTask::default() });
         // It shows at once.
         assert_eq!(rig.shown(), ["Buy milk", "Existing page"]);
 
@@ -438,7 +447,7 @@ fn todoist_gets_the_add_text_as_typed_and_the_core_does_not_read_the_date() {
         // What an older page sends: no date, no project.
         engine.add(app, "Call dentist tomorrow 9am #Personal".into(), None, None).await.unwrap();
         let asked = rig.todoist.calls().into_iter().find_map(|call| match call { Call::Add(task, _) => Some(task), _ => None }).unwrap();
-        assert_eq!(asked, NewTask { text: "Call dentist tomorrow 9am #Personal".into(), due: None, project_id: None });
+        assert_eq!(asked, NewTask { text: "Call dentist tomorrow 9am #Personal".into(), due: None, project_id: None, ..NewTask::default() });
     });
 }
 
@@ -487,7 +496,7 @@ fn switching_sends_the_ticks_and_leaves_the_other_source_alone_and_back_again_sh
         let infos = engine.source_infos();
         assert_eq!(
             infos.iter().map(|info| (info.kind, info.connected, info.active)).collect::<Vec<_>>(),
-            [(SourceKind::Todoist, true, true), (SourceKind::Notion, true, false), (SourceKind::GoogleTasks, false, false)]
+            [(SourceKind::Todoist, true, true), (SourceKind::Notion, true, false), (SourceKind::GoogleTasks, false, false), (SourceKind::Markdown, false, false)]
         );
         assert_eq!(infos[1].token_entry, "Tickpane (mock API): Notion integration token");
         assert_eq!(engine.token_entry(), "Tickpane (mock API): Todoist API token");
@@ -747,7 +756,7 @@ fn a_notion_mapping_is_put_in_use_and_the_copy_of_another_database_goes() {
     store::save(&dir.join(SourceKind::Notion.cache_file()), &copy).unwrap();
 
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets.clone(), true, dir.clone(), SourceKind::Notion, None, quick()));
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), SourceKind::Notion, None, quick()));
     let (engine, handle) = (app.state::<SyncEngine>(), app.handle());
     run(async {
         // The database is not shared any more: the loop waits for something to change in Settings.
@@ -922,7 +931,7 @@ fn another_notion_database_waits_until_the_ticked_tasks_have_been_sent() {
     store::save(&cache, &copy).unwrap();
 
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets, true, dir.clone(), SourceKind::Notion, None, patient()));
+    app.manage(SyncEngine::with_parts(sources, secrets, Arc::new(MemoryStore::default()), true, dir.clone(), SourceKind::Notion, None, patient()));
     let (engine, handle) = (app.state::<SyncEngine>(), app.handle());
     run(async {
         engine.complete(handle, "p1".into()).unwrap();
@@ -1127,7 +1136,7 @@ fn google_rig(name: &str, active: SourceKind, script: crate::google::http::scrip
     let google = Arc::new(crate::source::google_tasks::GoogleTasksSource::new(auth.clone()));
     let sources = Sources::of(todoist.clone(), Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET)), google);
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets.clone(), true, dir.clone(), active, None, patient()));
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), active, None, patient()));
     GoogleRig { app, secrets, script, auth, todoist, dir }
 }
 
@@ -1898,5 +1907,226 @@ fn a_reminder_goes_by_the_task_as_it_shows_and_counts_a_waiting_completion_as_ti
         engine.complete(app, "1".into()).unwrap();
         until("the tick to join the queue", || engine.bundle().status.pending == 2).await;
         assert_eq!(engine.occurrence("1", "2026-11-12T09:00:00"), Occurrence::Closing);
+    });
+}
+
+// ---------------------------------------------------------------------------
+// The engine with this build's Markdown source, on a vault in the checkout's
+// `.tickpane-test\unit` (never anywhere else).
+
+struct NotesRig {
+    app: App<MockRuntime>,
+    dir: crate::markdown::testdir::TestDir,
+    secrets: Arc<MemoryStore>,
+    local: Arc<MemoryStore>,
+}
+
+impl NotesRig {
+    fn engine(&self) -> State<'_, SyncEngine> {
+        self.app.state::<SyncEngine>()
+    }
+
+    fn handle(&self) -> &AppHandle<MockRuntime> {
+        self.app.handle()
+    }
+
+    fn folder(&self) -> String {
+        self.dir.path().join("vault").display().to_string()
+    }
+
+    fn note(&self, relative: &str) -> PathBuf {
+        self.dir.path().join("vault").join(relative)
+    }
+
+    /// The note's text; empty for the instant `ReplaceFileW` swaps it in (it may be missing or held then).
+    fn text(&self, relative: &str) -> String {
+        fs::read_to_string(self.note(relative)).unwrap_or_default()
+    }
+
+    fn cache(&self) -> PathBuf {
+        self.dir.path().join("cache")
+    }
+
+    fn shown(&self) -> Vec<String> {
+        let data = self.engine().bundle().data;
+        let ticked: HashSet<String> = data.closing.iter().map(|closing| closing.id.clone()).collect();
+        let mut names: Vec<String> = data.snapshot.tasks.iter().filter(|task| !ticked.contains(&task.id)).map(|task| task.content.clone()).collect();
+        names.sort();
+        names
+    }
+
+    fn id_of(&self, content: &str) -> String {
+        self.engine().bundle().data.snapshot.tasks.iter().find(|task| task.content == content).map(|task| task.id.clone()).unwrap_or_else(|| panic!("{content} not shown"))
+    }
+}
+
+fn notes_rig(name: &str, notes: &[(&str, &str)]) -> NotesRig {
+    use crate::source::markdown::{Folders, MarkdownOptions, MarkdownSource};
+    let dir = crate::markdown::testdir::TestDir::new(name);
+    for (relative, text) in notes {
+        dir.write(&format!("vault/{relative}"), text);
+    }
+    fs::create_dir_all(dir.path().join("vault")).unwrap();
+    let cache = dir.path().join("cache");
+    fs::create_dir_all(&cache).unwrap();
+    let secrets = Arc::new(MemoryStore::default());
+    secrets.put(entry(SourceKind::Todoist), TODOIST_SECRET);
+    let local = Arc::new(MemoryStore::default());
+    let todoist = Arc::new(FakeSource::new(SourceKind::Todoist, TODOIST_SECRET));
+    todoist.put(fake::task("t1", "Todoist task"));
+    // A test run: only folders inside the test's own folder.
+    let markdown = Arc::new(MarkdownSource::new(cache.clone(), MarkdownOptions::default(), Folders::inside(Some(dir.path().to_path_buf()))));
+    let notion = Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET));
+    let google = Arc::new(FakeSource::plain(SourceKind::GoogleTasks, GOOGLE_SECRET));
+    let sources = Sources::with_markdown(todoist, notion, google, markdown);
+    let app = mock_app();
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, cache, SourceKind::Markdown, None, quick()));
+    NotesRig { app, dir, secrets, local }
+}
+
+#[test]
+fn the_engine_reads_ticks_switches_and_disconnects_a_notes_folder() {
+    let rig = notes_rig("engine-notes", &[("Tasks.md", "# Today\n- [ ] Call the plumber\n- [ ] Buy bread\n")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // Not connected yet: the connect screen, and the words for the folder.
+        assert_eq!(engine.bundle().status.auth, Auth::Missing);
+        assert_eq!(engine.connect_source(app, SourceKind::Markdown, "  ".into()).await.unwrap_err(), "Choose your notes folder first.");
+        let outside = std::env::temp_dir().display().to_string();
+        assert_eq!(
+            engine.connect_source(app, SourceKind::Markdown, outside).await.unwrap_err(),
+            "This test run opens only folders inside its test folder for Markdown notes."
+        );
+        let missing = rig.dir.path().join("no such folder").display().to_string();
+        assert_eq!(engine.connect_source(app, SourceKind::Markdown, missing).await.unwrap_err(), SourceKind::Markdown.rejected_on_connect());
+
+        // Connected: the tasks show at once, and the folder is kept beside the settings, not in Credential Manager.
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        assert_eq!(rig.shown(), ["Buy bread", "Call the plumber"]);
+        assert_eq!(rig.local.secret(entry(SourceKind::Markdown)), Some(rig.folder()));
+        assert!(rig.secrets.log().iter().all(|each| !each.contains("Markdown")), "{:?}", rig.secrets.log());
+        assert_eq!(engine.local_secret(SourceKind::Markdown), Some(rig.folder()));
+        assert_eq!(engine.local_secret(SourceKind::Todoist), None, "a real secret is never handed out");
+        let info = &engine.source_infos()[3];
+        assert_eq!((info.kind, info.connected, info.active), (SourceKind::Markdown, true, true));
+        assert!(!info.capabilities.move_tasks && info.capabilities.repeating);
+        assert!(engine.source_infos()[..3].iter().all(|info| info.capabilities.move_tasks));
+
+        // Ticked: written to the note once the Undo window has passed.
+        let plumber = rig.id_of("Call the plumber");
+        engine.complete(app, plumber.clone()).unwrap();
+        assert_eq!(rig.text("Tasks.md"), "# Today\n- [ ] Call the plumber\n- [ ] Buy bread\n");
+        until("the tick to reach the note", || rig.text("Tasks.md").contains("- [x] Call the plumber ✅ ")).await;
+        until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
+        assert_eq!(rig.shown(), ["Buy bread"]);
+        assert_eq!(rig.text("Tasks.md"), format!("# Today\n- [x] Call the plumber ✅ {}\n- [ ] Buy bread\n", crate::markdown::clock::today()));
+
+        // An edit made in Obsidian shows at the next read.
+        fs::write(rig.note("Tasks.md"), rig.text("Tasks.md") + "- [ ] Fix the tap 🔼\n").unwrap();
+        engine.cycle(app).await;
+        assert_eq!(rig.shown(), ["Buy bread", "Fix the tap"]);
+        assert_eq!(engine.bundle().data.snapshot.tasks.iter().find(|task| task.content == "Fix the tap").map(|task| task.priority), Some(2));
+
+        // Away to Todoist and back: each shows its own tasks at once.
+        assert!(engine.set_source(app, SourceKind::Todoist).await.unwrap());
+        assert_eq!(engine.bundle().status.auth, Auth::Ok);
+        assert!(engine.set_source(app, SourceKind::Markdown).await.unwrap());
+        assert_eq!(rig.shown(), ["Buy bread", "Fix the tap"]);
+        engine.cycle(app).await;
+        assert_eq!(rig.shown(), ["Buy bread", "Fix the tap"]);
+        assert_eq!(engine.labels(), Vec::<String>::new());
+
+        // Disconnected: the folder, the cache and the index go; the notes stay as they are.
+        let index = rig.cache().join(crate::source::markdown::INDEX_FILE);
+        assert!(index.exists() && rig.cache().join(SourceKind::Markdown.cache_file()).exists());
+        let before = rig.text("Tasks.md");
+        assert_eq!(engine.disconnect_source(app, SourceKind::Markdown).await.unwrap(), (None, true));
+        assert_eq!(rig.local.secret(entry(SourceKind::Markdown)), None);
+        assert!(!index.exists());
+        assert!(!rig.cache().join(SourceKind::Markdown.cache_file()).exists());
+        assert_eq!(engine.bundle().status.auth, Auth::Missing);
+        assert_eq!(rig.text("Tasks.md"), before);
+        assert_eq!(rig.secrets.secret(entry(SourceKind::Todoist)).as_deref(), Some(TODOIST_SECRET));
+    });
+}
+
+#[test]
+fn a_repeating_task_with_only_a_start_date_is_listed_done_today_and_can_be_restored() {
+    let today = crate::markdown::clock::today();
+    let original = format!("- [ ] Water the plants 🔁 every week 🛫 {today}\n");
+    let rig = notes_rig("engine-notes-start-only", &[("Home.md", original.as_str())]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        let plants = rig.id_of("Water the plants");
+        // Its date is the start date, as a repeating task's.
+        let shown = engine.bundle().data.snapshot.tasks.iter().find(|task| task.id == plants).and_then(|task| task.due.clone()).unwrap();
+        assert_eq!((shown.date, shown.is_recurring), (today.to_string(), true));
+        engine.complete(app, plants.clone()).unwrap();
+        until("the tick to reach the note", || rig.text("Home.md").contains('✅')).await;
+        until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
+        engine.refresh_done(app);
+        until("the completion to be listed", || engine.done_today().items.len() == 1).await;
+        let done = engine.done_today().items[0].clone();
+        assert_eq!(done.id, plants);
+        assert!(done.repeats && done.no_restore.is_none(), "{done:?}");
+        // Restored: the added line goes and the ticked one opens again, as it was.
+        engine.restore(app, done.key).await.unwrap();
+        until("the restore to reach the note", || rig.text("Home.md") == original).await;
+    });
+}
+
+#[test]
+fn an_edit_that_moves_a_task_between_notes_is_refused_whole_and_writes_nothing() {
+    let rig = notes_rig("engine-notes-move", &[("Tasks.md", "- [ ] Call the plumber\n"), ("Other.md", "- [ ] Buy bread\n")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        let plumber = rig.id_of("Call the plumber");
+        let other = engine.bundle().data.snapshot.tasks.iter().find(|task| task.content == "Buy bread").and_then(|task| task.project_id.clone()).unwrap();
+        // A rename and a move in one edit: neither is made, rather than the rename alone.
+        let refused = engine.update(app, edit(json!({ "id": plumber, "content": "Call the electrician", "projectId": other }))).await.unwrap_err();
+        assert_eq!(refused, "Not changed. Move the line to another note in Obsidian.");
+        let unchanged = engine.update_many(app, vec![edit(json!({ "id": plumber, "content": "Call the electrician", "projectId": other }))]).await.unwrap();
+        assert_eq!(unchanged.len(), 1);
+        assert_eq!(unchanged[0].reason, "Move the line to another note in Obsidian.");
+        engine.cycle(app).await;
+        assert_eq!(rig.text("Tasks.md"), "- [ ] Call the plumber\n");
+        assert_eq!(rig.text("Other.md"), "- [ ] Buy bread\n");
+        assert_eq!(engine.bundle().status.pending, 0);
+        // A rename alone is made.
+        engine.update(app, edit(json!({ "id": plumber, "content": "Call the electrician" }))).await.unwrap();
+        until("the rename to reach the note", || rig.text("Tasks.md") == "- [ ] Call the electrician\n").await;
+    });
+}
+
+#[test]
+fn a_tick_in_a_note_in_use_waits_in_the_queue_and_goes_in_once_the_note_is_free() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let rig = notes_rig("engine-notes-locked", &[("Daily.md", "- [ ] Take out the bins\n- [ ] Feed the cat\n")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        let bins = rig.id_of("Take out the bins");
+        // Obsidian or OneDrive holds the note while the tick goes out.
+        let held = fs::OpenOptions::new().read(true).share_mode(0).open(rig.note("Daily.md")).unwrap();
+        engine.complete(app, bins).unwrap();
+        until("the tick to wait in the queue", || engine.bundle().status.pending == 1).await;
+        let error = engine.bundle().status.pending_error.unwrap();
+        assert!(error.contains("“Daily.md” is in use by another program"), "{error}");
+        assert_eq!(rig.shown(), ["Feed the cat"]);
+        // A read meanwhile keeps the note's tasks as they were.
+        engine.cycle(app).await;
+        assert_eq!(engine.bundle().status.pending, 1);
+        drop(held);
+        assert_eq!(rig.text("Daily.md"), "- [ ] Take out the bins\n- [ ] Feed the cat\n");
+        // Free again: the next read sends it, once.
+        engine.cycle(app).await;
+        assert_eq!(engine.bundle().status.pending, 0);
+        assert_eq!(rig.text("Daily.md"), format!("- [x] Take out the bins ✅ {}\n- [ ] Feed the cat\n", crate::markdown::clock::today()));
+        assert_eq!(rig.shown(), ["Feed the cat"]);
+        engine.cycle(app).await;
+        assert_eq!(rig.text("Daily.md").matches('✅').count(), 1);
+        assert!(!rig.cache().join(SourceKind::Markdown.queue_file()).exists());
     });
 }

@@ -676,9 +676,9 @@ pub fn temp_task(temp_id: &str, task: &NewTask, tasks: &HashMap<String, Task>, p
         parent_id: None,
         child_order: last.saturating_add(1),
         day_order: 0,
-        priority: 1,
+        priority: task.priority.unwrap_or(1),
         due: task.due.as_ref().map(DueInput::preview),
-        labels: Vec::new(),
+        labels: task.labels.clone(),
         checked: false,
         is_deleted: false,
     }
@@ -1565,6 +1565,16 @@ mod tests {
         list.iter().map(|each| (each.id.clone(), each.clone())).collect()
     }
 
+    #[test]
+    fn a_task_waiting_to_be_added_shows_its_priority_and_labels() {
+        let plain = temp_task("tmp-1", &NewTask { text: "Call mum".into(), ..NewTask::default() }, &HashMap::new(), &projects());
+        assert_eq!(plain.priority, 1);
+        assert!(plain.labels.is_empty());
+        let rich = temp_task("tmp-2", &NewTask { text: " Call mum ".into(), priority: Some(4), labels: vec!["family".into(), "phone".into()], ..NewTask::default() }, &HashMap::new(), &projects());
+        assert_eq!((rich.content.as_str(), rich.priority), ("Call mum", 4));
+        assert_eq!(rich.labels, vec!["family".to_string(), "phone".to_string()]);
+    }
+
     fn projects() -> HashMap<String, Project> {
         let list: Vec<Project> = serde_json::from_value(json!([
             { "id": "home", "name": "Home", "child_order": 2 },
@@ -1591,7 +1601,7 @@ mod tests {
         let dir = dir("round-trip");
         let path = dir.join(SourceKind::Todoist.queue_file());
         let base = named("t1", "Buy milk");
-        let mut uncertain = Queued::add("1c2b4a6e-0000-4a5b-9c8d-123456789abc", NewTask { text: "Call mum".into(), due: Some(day("2026-11-12")), project_id: None }, 20)
+        let mut uncertain = Queued::add("1c2b4a6e-0000-4a5b-9c8d-123456789abc", NewTask { text: "Call mum".into(), due: Some(day("2026-11-12")), project_id: None, ..NewTask::default() }, 20)
             .ordered(4)
             .knowing(vec!["t7".into()]);
         uncertain.failed("Could not reach Todoist: no connection.".into(), 25);
@@ -1763,8 +1773,8 @@ mod tests {
 
         // A task an add made is known to the adds still waiting that have been tried, from then on.
         inner.queue = vec![
-            Queued::add("k1", NewTask { text: "Buy milk".into(), due: None, project_id: None }, 1).ordered(1).knowing(vec!["t1".into()]),
-            Queued::add("k2", NewTask { text: "Buy milk".into(), due: None, project_id: None }, 2).ordered(2),
+            Queued::add("k1", NewTask { text: "Buy milk".into(), due: None, project_id: None, ..NewTask::default() }, 1).ordered(1).knowing(vec!["t1".into()]),
+            Queued::add("k2", NewTask { text: "Buy milk".into(), due: None, project_id: None, ..NewTask::default() }, 2).ordered(2),
         ];
         record_added(&mut inner, "made-now");
         assert!(inner.added.contains("made-now"));
@@ -1898,8 +1908,8 @@ mod tests {
             Queued::change(Change::close("t4"), None, None, 4),
             Queued::change(Change::uncomplete("t9"), None, Some(done_before), 5),
             Queued::change(Change::uncomplete_occurrence("r", &DueInput::from_due(&every_day("2026-11-12"))), None, None, 6),
-            Queued::add("k1", NewTask { text: " Call mum ".into(), due: Some(day("2026-11-15")), project_id: None }, 7),
-            Queued::add("k2", NewTask { text: "Plan".into(), due: None, project_id: Some("work".into()) }, 8),
+            Queued::add("k1", NewTask { text: " Call mum ".into(), due: Some(day("2026-11-15")), project_id: None, ..NewTask::default() }, 7),
+            Queued::add("k2", NewTask { text: "Plan".into(), due: None, project_id: Some("work".into()), ..NewTask::default() }, 8),
         ];
         let shown = overlay(&snapshot, &projects(), &items);
         let t1 = &shown.tasks["t1"];
@@ -1975,7 +1985,7 @@ mod tests {
         assert_eq!(label_of(Change::move_to_project("t1", "gone")), "Move “Buy milk”");
         let restored = Queued::change(Change::uncomplete("t9"), None, Some(named("t9", "Done before")), 1);
         assert_eq!(label(&restored, &snapshot, &projects()), "Restore “Done before”");
-        let added = Queued::add("k", NewTask { text: " Call mum ".into(), due: None, project_id: None }, 1);
+        let added = Queued::add("k", NewTask { text: " Call mum ".into(), due: None, project_id: None, ..NewTask::default() }, 1);
         assert_eq!(label(&added, &snapshot, &projects()), "Add “Call mum”");
     }
 

@@ -16,11 +16,12 @@
     onUiState,
     resizeQuickAdd,
     revealQuickAdd,
+    type AddExtra,
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
-  import { addPlaceholder, addTitle, capabilitiesOf, quickAddHint, sourceNameOf, viewedProjectId } from "../lib/source";
+  import { addPlaceholder, addTitle, capabilitiesOf, quickAddHint, readsAddText, sourceNameOf, viewedProjectId } from "../lib/source";
   import { EMPTY_DATA, type DueInput, type Project } from "../lib/todoist";
   import { addedSummary } from "../lib/views";
   import { isPendingId, queuedAddMessage } from "../lib/pending";
@@ -37,6 +38,8 @@
   const backdrop = $derived(ui?.backdrop ?? "acrylic");
   const caps = $derived(capabilitiesOf(ui?.source));
   const sourceName = $derived(sourceNameOf(ui?.source));
+  /** The page reads the typed text itself (the quick-add parser), for a source that does not. */
+  const parses = $derived(readsAddText(caps, ui?.parseAddText ?? true));
   /** The projects (task lists) of a source that needs one chosen for each task, read again whenever the popup opens. */
   let projects = $state<Project[]>([]);
   const viewed = $derived(ui?.view ? viewedProjectId(ui.view) : null);
@@ -71,6 +74,11 @@
       return status.auth === "invalid"
         ? { title: "Todoist no longer accepts the saved token", text: `Paste a new API token ${where}` }
         : { title: "Connect Tickpane to Todoist first", text: `Paste your API token ${where}` };
+    }
+    if (ui?.source.kind === "markdown") {
+      return status.auth === "invalid"
+        ? { title: "Tickpane cannot read the notes folder", text: `Choose it again ${where}` }
+        : { title: "Choose your notes folder first", text: `Choose it ${where}` };
     }
     return status.auth === "invalid"
       ? { title: `${sourceName} no longer accepts the saved token`, text: `Paste a new token ${where}` }
@@ -123,6 +131,7 @@
     shown = true;
     today = dayOf(new Date());
     loadProjects();
+    box?.loadLabels();
     focused = hasKeyboard;
     if (!hasKeyboard) return;
     // Here to type: not to be closed under their hands, nor shown old news.
@@ -133,11 +142,12 @@
 
   // The source may become known after the popup first opened.
   $effect(() => {
-    if (caps.chooseProjectOnAdd && connected) loadProjects();
+    if ((caps.chooseProjectOnAdd || parses) && connected) loadProjects();
   });
 
   function loadProjects() {
-    if (!caps.chooseProjectOnAdd) return;
+    // The list chooser needs them, and so does the parser, for #project.
+    if (!caps.chooseProjectOnAdd && !(parses && caps.projects)) return;
     getProjects().then(
       (lists) => (projects = lists),
       (error) => console.error("could not read the projects", error),
@@ -162,13 +172,14 @@
     close();
   }
 
-  async function add(typed: string, due: DueInput | null, projectId: string | null): Promise<string> {
+  async function add(typed: string, due: DueInput | null, projectId: string | null, extra?: AddExtra): Promise<string> {
     clearTimeout(closeTimer);
     sending = true;
     try {
       // Todoist reads the text and ignores `due`; a source that does not read it takes the chosen day.
-      // `projectId` is only there for a source that asks for a list (Google Tasks).
-      const added = await addTask(typed, due, projectId);
+      // `projectId` is only there for a source that asks for a list (Google Tasks), or when the parser read #project;
+      // `extra` is what the parser read besides.
+      const added = await addTask(typed, due, projectId, extra);
       const queued = added !== null && isPendingId(added.id);
       // Only for the project's name in "Added to …"; failing to get it is not a failure to add.
       const data = await getData().then(
@@ -215,7 +226,7 @@
 <!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
 <main class="card" class:no-backdrop={backdrop === "none"} bind:this={card} onmousedown={keepCursor} oninput={stayOpen}>
   {#if connected}
-    <AddBox bind:this={box} bind:text onadd={add} onclose={dismiss} hint={focused ? quickAddHint(caps, sourceName) : "Click here to type."}
+    <AddBox bind:this={box} bind:text onadd={add} onclose={dismiss} hint={focused ? quickAddHint(caps, sourceName, parses) : "Click here to type."}
       plainDate={!caps.naturalLanguageAdd}
       timesOfDay={caps.timesOfDay}
       chooseProject={caps.chooseProjectOnAdd}
@@ -223,8 +234,9 @@
       viewedProject={viewed}
       {today}
       weekStart={ui?.firstWeekday ?? 1}
-      title={addTitle(caps, sourceName)}
-      placeholder={addPlaceholder(caps)}
+      title={addTitle(caps, sourceName, parses)}
+      placeholder={addPlaceholder(caps, parses)}
+      reading={parses ? { caps, kind: ui?.source.kind ?? "todoist", name: sourceName } : null}
     />
   {:else}
     <div class="message" role="alert">

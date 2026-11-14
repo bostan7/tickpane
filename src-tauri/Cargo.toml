@@ -1,6 +1,6 @@
 [package]
 name = "tickpane"
-version = "0.12.0"
+version = "0.14.0"
 description = "A desktop-pinned to-do widget for Windows"
 authors = ["Antonie Bostan"]
 license = "MIT"
@@ -51,6 +51,9 @@ windows-sys = { version = "0.59", features = [
     "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Security_Credentials",
+    # Markdown notes: replacing a note whole (ReplaceFileW, MoveFileExW) and
+    # noticing changes in the notes folder (FindFirstChangeNotificationW).
+    "Win32_Storage_FileSystem",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
     "Win32_System_Power",

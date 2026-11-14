@@ -39,6 +39,7 @@ pub fn capabilities() -> Capabilities {
         // The pages edit no description for Todoist, so nothing it is sent changes.
         edit_descriptions: false,
         choose_project_on_add: false,
+        move_tasks: true,
     }
 }
 
@@ -190,6 +191,47 @@ mod tests {
         assert_eq!(source.task_link("6X7rM8997g3RQmvh", true).unwrap(), "todoist://task?id=6X7rM8997g3RQmvh");
     }
 
+    /// Adds `task` against a one-shot local server and returns what it received: request line and body.
+    fn quick_add_as_sent(task: NewTask) -> (String, String) {
+        use std::io::{Read, Write};
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut received = Vec::new();
+            let mut chunk = [0u8; 4096];
+            loop {
+                let read = stream.read(&mut chunk).unwrap();
+                received.extend_from_slice(&chunk[..read]);
+                let text = String::from_utf8_lossy(&received).to_string();
+                if let Some(split) = text.find("\r\n\r\n") {
+                    let length = text[..split].lines().find_map(|line| line.to_ascii_lowercase().strip_prefix("content-length:").map(|value| value.trim().parse::<usize>().unwrap())).unwrap_or(0);
+                    if received.len() >= split + 4 + length || read == 0 {
+                        break;
+                    }
+                } else if read == 0 {
+                    break;
+                }
+            }
+            stream.write_all(b"HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: 2\r\nconnection: close\r\n\r\n{}").unwrap();
+            let text = String::from_utf8_lossy(&received).to_string();
+            let (head, body) = text.split_once("\r\n\r\n").unwrap();
+            (head.lines().next().unwrap().to_string(), body.to_string())
+        });
+        let source = TodoistSource { client: Client::with_base(Ok(base)).unwrap() };
+        let _ = tauri::async_runtime::block_on(source.add("a-token", task, "key-1"));
+        server.join().unwrap()
+    }
+
+    #[test]
+    fn a_priority_and_labels_do_not_change_what_todoist_quick_add_is_sent() {
+        let plain = quick_add_as_sent(NewTask { text: "Buy milk tomorrow p1 @home".into(), ..NewTask::default() });
+        assert_eq!(plain.0, "POST /api/v1/tasks/quick HTTP/1.1");
+        assert_eq!(plain.1, r#"{"text":"Buy milk tomorrow p1 @home"}"#);
+        let rich = quick_add_as_sent(NewTask { text: "Buy milk tomorrow p1 @home".into(), priority: Some(4), labels: vec!["home".into(), "errand".into()], ..NewTask::default() });
+        assert_eq!(rich, plain);
+    }
+
     #[test]
     fn with_only_a_notion_stand_in_todoist_is_never_asked() {
         // A test run that set only TICKPANE_NOTION_API_BASE.
@@ -200,10 +242,10 @@ mod tests {
             Err(ApiError::Network(reason)) => assert_eq!(reason, "this test run has no mock address for Todoist"),
             other => panic!("expected no request at all, got {other:?}"),
         }
-        let added = tauri::async_runtime::block_on(source.add("a-token", NewTask { text: "x".into(), due: None, project_id: None }, "key-1"));
+        let added = tauri::async_runtime::block_on(source.add("a-token", NewTask { text: "x".into(), due: None, project_id: None, ..NewTask::default() }, "key-1"));
         assert!(matches!(added, Err(ApiError::Network(_))));
         // Nothing to look for after a lost answer: the key keeps the add from being made twice.
-        let task = NewTask { text: "x".into(), due: None, project_id: None };
+        let task = NewTask { text: "x".into(), due: None, project_id: None, ..NewTask::default() };
         let found = tauri::async_runtime::block_on(source.find_added("a-token", &task, 0, &std::collections::HashSet::new()));
         assert!(matches!(found, Ok(None)));
         let completed = tauri::async_runtime::block_on(source.completed_between("a-token", 0, 1));

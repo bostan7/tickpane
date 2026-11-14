@@ -19,7 +19,7 @@ mod report;
 mod tests;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -33,9 +33,10 @@ pub use self::done::DoneToday;
 use self::done::{Done, DONE_EVENT};
 pub use self::queue::{PendingItem, PendingMark};
 use self::queue::Queued;
-use crate::credentials::{CredentialManager, SecretStore};
+use crate::credentials::{CredentialManager, LocalStore, SecretStore, LOCAL_FILE};
 use crate::diagnostics;
 use crate::google::GoogleAuth;
+use crate::source::markdown::{Folders, MarkdownOptions, MarkdownSource};
 use crate::source::model::{self, ApiError, Project, SyncDelta, Task, FULL_SYNC_TOKEN};
 use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema, NOT_AVAILABLE};
 use crate::source::{self, Source, SourceInfo, SourceKind, Sources};
@@ -149,7 +150,14 @@ pub struct TaskData {
     pub closing: Vec<ClosingTask>,
     /// The tasks (and temporary tasks) with a change waiting to be sent.
     pub pending: Vec<PendingMark>,
+    /// Counts up with each reading of the tasks, in the order the engine
+    /// held them: a large payload serialised on one thread can reach the page
+    /// after a smaller, newer one sent from another, and the page keeps the newer.
+    pub seq: u64,
 }
+
+/// The last `TaskData::seq` given.
+static DATA_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Everything the page needs when it starts.
 #[derive(Clone, Serialize)]
@@ -186,7 +194,11 @@ pub struct SyncEngine {
     inner: Mutex<Inner>,
     wake: Notify,
     sources: Sources,
+    /// Credential Manager: where the sources' secrets are.
     secrets: Arc<dyn SecretStore>,
+    /// Where a source keeps what it needs as a secret but is none (the
+    /// Markdown notes' folder): a file in the config folder (`store`).
+    local: Arc<dyn SecretStore>,
     /// A test run against stand-ins: their credential entries are used.
     mock: bool,
     /// Each source's cache file is in here (`SourceKind::cache_file`).
@@ -344,28 +356,36 @@ impl Inner {
 }
 
 impl SyncEngine {
-    /// `google` is the Google sign-in, which Google Tasks shares with the calendar.
+    /// `google` is the Google sign-in, which Google Tasks shares with the
+    /// calendar. The Markdown notes' folder is kept in the config folder.
     pub fn new(
         cache_dir: PathBuf,
+        config_dir: &Path,
         active: SourceKind,
         filter_query: Option<String>,
         notion_mapping: Option<NotionMapping>,
+        markdown_options: MarkdownOptions,
         google: Arc<GoogleAuth>,
     ) -> Result<SyncEngine, String> {
-        let sources = Sources::new(notion_mapping, google)?;
-        Ok(SyncEngine::with_parts(sources, Arc::new(CredentialManager), source::mock_mode(), cache_dir, active, filter_query, Timings::default()))
+        let markdown = Arc::new(MarkdownSource::new(cache_dir.clone(), markdown_options, Folders::of_this_run()));
+        let sources = Sources::new(notion_mapping, google, markdown)?;
+        let local = Arc::new(LocalStore::new(config_dir.join(LOCAL_FILE)));
+        Ok(SyncEngine::with_parts(sources, Arc::new(CredentialManager), local, source::mock_mode(), cache_dir, active, filter_query, Timings::default()))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn with_parts(
         sources: Sources,
         secrets: Arc<dyn SecretStore>,
+        local: Arc<dyn SecretStore>,
         mock: bool,
         cache_dir: PathBuf,
         active: SourceKind,
         filter_query: Option<String>,
         timings: Timings,
     ) -> SyncEngine {
-        let token = secrets.load(active.credential_target(mock)).unwrap_or_else(|error| {
+        let store = |kind: SourceKind| -> &dyn SecretStore { if kind.keeps_secret_locally() { &*local } else { &*secrets } };
+        let token = store(active).load(active.credential_target(mock)).unwrap_or_else(|error| {
             eprintln!("credentials: {error}");
             None
         });
@@ -374,11 +394,13 @@ impl SyncEngine {
             .into_iter()
             .filter(|kind| match *kind == active {
                 true => token.is_some(),
-                false => secrets.load(kind.credential_target(mock)).unwrap_or_else(|error| {
-                    eprintln!("credentials: {error}");
-                    None
-                })
-                .is_some(),
+                false => store(*kind)
+                    .load(kind.credential_target(mock))
+                    .unwrap_or_else(|error| {
+                        eprintln!("credentials: {error}");
+                        None
+                    })
+                    .is_some(),
             })
             .collect();
         // A cache without a token belongs to no account we can sync as; do not show it.
@@ -399,6 +421,7 @@ impl SyncEngine {
             wake: Notify::new(),
             sources,
             secrets,
+            local,
             mock,
             cache_dir,
             timings,
@@ -432,6 +455,56 @@ impl SyncEngine {
     /// The name of the active source's entry in Credential Manager.
     pub fn token_entry(&self) -> &'static str {
         self.active_kind().credential_target(self.mock)
+    }
+
+    /// The Markdown notes source, for its options and what Settings shows of it.
+    pub fn markdown(&self) -> Option<Arc<MarkdownSource>> {
+        self.sources.markdown()
+    }
+
+    /// The saved secret of a source that keeps it outside Credential Manager
+    /// because it is none (the Markdown notes' folder), for Settings to show.
+    /// Always `None` for a source whose secret is a secret.
+    pub fn local_secret(&self, kind: SourceKind) -> Option<String> {
+        if !kind.keeps_secret_locally() {
+            return None;
+        }
+        {
+            let inner = self.lock();
+            if inner.source == kind {
+                return inner.token.clone();
+            }
+        }
+        self.local.load(kind.credential_target(self.mock)).ok().flatten()
+    }
+
+    /// The label names the active source's tasks know, for quick add's
+    /// parser: the snapshot's labels and every label on its tasks, each once
+    /// (case-blind, the first spelling kept), sorted.
+    pub fn labels(&self) -> Vec<String> {
+        let inner = self.lock();
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut names: Vec<String> = Vec::new();
+        let listed = inner.snapshot.labels.values().map(|label| &label.name);
+        let on_tasks = inner.snapshot.tasks.values().flat_map(|task| task.labels.iter());
+        for name in listed.chain(on_tasks) {
+            let name = name.trim();
+            if !name.is_empty() && seen.insert(name.to_lowercase()) {
+                names.push(name.to_string());
+            }
+        }
+        names.sort_by(|a, b| a.to_lowercase().cmp(&b.to_lowercase()).then_with(|| a.cmp(b)));
+        names
+    }
+
+    /// Where a source's secret is kept: Credential Manager, or, for a source
+    /// whose secret is none, the config folder's file.
+    fn store(&self, kind: SourceKind) -> &dyn SecretStore {
+        if kind.keeps_secret_locally() {
+            &*self.local
+        } else {
+            &*self.secrets
+        }
     }
 
     /// Every source as the pages see it, Todoist first. Cheap: nothing is asked of Credential Manager.
@@ -508,15 +581,15 @@ impl SyncEngine {
     pub async fn connect_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind, token: String) -> Result<(), String> {
         let token = token.trim().to_string();
         if token.is_empty() {
-            return Err(format!("Paste your {} first.", kind.token_word()));
+            return Err(kind.missing_secret());
         }
         let _accounts = self.accounts.lock().await;
         let checked = self.sources.get(kind).check(&token).await.map_err(|error| match error {
             ApiError::Unauthorized => kind.rejected_on_connect(),
-            ApiError::Network(_) => format!("Could not reach {}. Check your connection and try again.", kind.name()),
+            ApiError::Network(_) => kind.unreachable_on_connect(),
             other => sentence(&other.describe(kind)),
         })?;
-        self.secrets.save(kind.credential_target(self.mock), kind.credential_user(), &token)?;
+        self.store(kind).save(kind.credential_target(self.mock), kind.credential_user(), &token)?;
         self.put_in_use(app, kind, token, checked);
         Ok(())
     }
@@ -604,7 +677,7 @@ impl SyncEngine {
         if let Some(reason) = self.sources.get(kind).refuses_switch() {
             return Err(reason);
         }
-        let token = self.secrets.load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
+        let token = self.store(kind).load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
         let snapshot = if token.is_some() { store::load(&self.cache_path(kind)) } else { Snapshot::default() };
 
         // The changes waiting for the source in use would wait unseen after
@@ -668,12 +741,12 @@ impl SyncEngine {
         let _accounts = self.accounts.lock().await;
         let source = self.sources.get(kind);
         if self.active_kind() != kind {
-            let secret = self.secrets.load(kind.credential_target(self.mock)).unwrap_or_else(|error| {
+            let secret = self.store(kind).load(kind.credential_target(self.mock)).unwrap_or_else(|error| {
                 eprintln!("credentials: {error}");
                 None
             });
             let ended = source.forget_account(secret.as_deref()).await?;
-            self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
+            self.store(kind).delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
             self.lock().connected.remove(&kind);
             // What waited for it in its own file goes with the account.
             let waiting = queue::load(&self.queue_path(kind)).0.len();
@@ -685,7 +758,7 @@ impl SyncEngine {
         // The ticked tasks are sent first, while there is still a secret to send them with.
         let secret = self.lock().token.clone();
         let ended = source.forget_account(secret.as_deref()).await?;
-        self.secrets.delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
+        self.store(kind).delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
 
         let (data, waiting) = {
             let mut inner = self.lock();
@@ -796,7 +869,7 @@ impl SyncEngine {
         };
         let secret = match in_use {
             Some(token) => token,
-            None => self.secrets.load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?,
+            None => self.store(kind).load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?,
         };
         secret.ok_or_else(|| format!("Connect {} first.", kind.name()))
     }
@@ -1166,9 +1239,12 @@ pub fn start(app: &AppHandle) {
 
 /// The tasks for the page: the snapshot as it is while nothing waits, else
 /// with the queue laid over it.
+/// The tasks as the page sees them. Always made under the engine's lock, so
+/// that `seq` follows the order of the engine's own changes.
 fn task_data(inner: &Inner) -> TaskData {
+    let seq = DATA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if inner.queue.is_empty() {
-        return TaskData { snapshot: inner.snapshot.view(), closing: inner.closing.view(), pending: Vec::new() };
+        return TaskData { snapshot: inner.snapshot.view(), closing: inner.closing.view(), pending: Vec::new(), seq };
     }
     let shown = queue::overlay(&inner.snapshot.tasks, &inner.snapshot.projects, &inner.queue);
     let mut closing = inner.closing.view();
@@ -1177,7 +1253,7 @@ fn task_data(inner: &Inner) -> TaskData {
             closing.push(ClosingTask { id, undoable: false });
         }
     }
-    TaskData { snapshot: inner.snapshot.view_over(&shown.tasks), closing, pending: shown.marks }
+    TaskData { snapshot: inner.snapshot.view_over(&shown.tasks), closing, pending: shown.marks, seq }
 }
 
 fn status_of(inner: &Inner) -> SyncStatus {

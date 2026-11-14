@@ -190,7 +190,9 @@ Press **Ctrl+Alt+T** in any program. A small box opens above your windows, on
 the monitor you are working on, with the cursor already in it. Type the task as
 you would in Todoist's Quick Add and press **Enter**. (With Notion, type the
 name and choose the day and, if you like, the time. With Google Tasks, choose the
-day and the list.) With Todoist, the box says what Todoist
+day and the list. For these two and Markdown notes, Tickpane also reads a day,
+p1 to p4, #project and @label from the text: see [Typing a
+task](#typing-a-task-dates-priority-project-and-labels).) With Todoist, the box says what Todoist
 made of the text, for example "Added to Personal · Tomorrow 9:00 AM · P1",
 closes by itself, and the keyboard goes back to the window you were in. The
 task shows in the widget straight away.
@@ -206,6 +208,80 @@ task shows in the widget straight away.
   without taking the keyboard away from what you are doing.
 - If the chosen source is not connected, the box says so and points you to the widget.
 - **Add a task…** in the tray menu opens the same box.
+
+## Typing a task: dates, priority, project and labels
+
+Todoist reads the text of a new task itself (see above). Notion, Google Tasks
+and [Markdown notes](markdown.md) do not, so Tickpane reads it for them, in the
+add box in the widget and in the quick-add box. It understands a few English
+phrases, and shows what it understood under the field before you press
+**Enter**.
+
+Type `Call dentist tomorrow 3pm p1 #Personal @phone`, and under the field you
+see chips for the day, the time, P1, the project and the label, and a line
+"Adds “Call dentist”". Only those parts are taken out of the name.
+
+| You type | It means |
+| --- | --- |
+| `today` | Today |
+| `tomorrow`, `tmr`, `tmrw` | Tomorrow |
+| `friday`, `fri`, `tues`, `thurs` | The soonest such day, today included |
+| `next friday` | That day in the next week |
+| `this friday` | That day this week, if it has not passed |
+| `next week` | The first day of next week, by your first day of the week |
+| `in 3 days`, `in 2 weeks`, `in a month`, `in 1 year` | That far from today |
+| `13 Nov`, `13 November`, `Nov 13`, `November 13th` | That day: the next one on or after today, or add a year, `13 Nov 2027` |
+| `13.11.`, `13.11.2027`, `13.11.27` | Day, month and year, in that order. Without the year, put a dot after the month: `3.12` alone stays in the name, as a version number or an amount does |
+| `2026-11-13` | That day |
+| `3pm`, `3 pm`, `3:30pm`, `15:00`, `at 15:00`, `noon`, `midnight` | A time. With no day, the time is today. `12am` is 00:00 and `12pm` is 12:00 |
+| `p1`, `p2`, `p3`, `p4` | The priority: p1 is the most urgent |
+| `#Personal` | The project or list with that name (case, accents, spaces and dashes do not matter) |
+| `@phone` | A label. With Notion, only a label that already exists. With Markdown notes it is written as a `#phone` tag |
+
+Some rules:
+
+- **Whole words only.** `email@x.com`, `C#`, `p10` and `tomorrowland` are text,
+  not a label, a project, a priority or a date. The words `sat`, `sun` and `wed`
+  count as days only at the end of the text or after `on`, `next`, `this`, `by`
+  or `due`. A month name alone, such as "may" or "march", is never a date.
+- **Only one of each.** If you type two dates, the last one is read and the
+  first stays in the name. The same goes for the time and the priority.
+- **Quotes keep words as typed.** `Buy "tomorrow" candles` keeps the word
+  tomorrow in the name. The quote marks are removed. Use `"…"` or `“…”`.
+- **Dates with a slash** (`11/13`) are not read, because day and month could be
+  either way round. The preview says so; write `13 Nov` or `13.11.`.
+- **A date that does not exist**, such as `31 Feb` or `13.13`, stays in the name,
+  and the preview says so.
+- **The day or time buttons win.** If you choose a day or a time with the buttons
+  under the field, the date words in the text are left in the name, and the
+  preview says so.
+- **English words only.** `mâine` or `morgen` are text. The numeric forms
+  (`13.11.`, `2026-11-13`, `15:00`) and `p1` to `p4` work in any language. If the
+  reading does not suit you, turn it off (below).
+
+### When the source cannot hold something
+
+Tickpane tells you in a line under the field, and leaves that part out of the
+task or in its name:
+
+- **Google Tasks** keeps a day without a time. `15:00` is left out: "Dates in
+  Google Tasks have no times, so 15:00 is left out." It has no priorities, so
+  `p1` is left out with a hint, and no labels, so `@phone` stays in the name.
+  `#List` picks the list.
+- **Markdown notes** have no times either, and have priorities and tags.
+  `#word` is a tag when it is not a note's name; `#NoteName` adds the task to
+  that note.
+- **Notion** takes a time, and the priority, project and labels that its
+  mapping has. A priority needs a mapped priority property with an option for
+  that level. If the mapping does not have it, the part is left out with a hint.
+- A `#project` or `@label` that does not exist stays in the name, with a hint.
+
+### Turning it off
+
+In **Settings → Source**, below the source cards, turn off **Read the text of a
+new task**. Every task is then added with exactly the text you typed, and the
+day is chosen with the buttons under the field, as before. Todoist is not
+affected by this setting: it always reads its own text.
 
 ## Peeking at your list
 

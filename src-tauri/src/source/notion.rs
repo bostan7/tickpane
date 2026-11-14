@@ -658,6 +658,7 @@ pub fn capabilities_of(mapping: Option<&NotionMapping>) -> Capabilities {
         filters: false,
         edit_descriptions: false,
         choose_project_on_add: false,
+        move_tasks: true,
     }
 }
 
@@ -896,7 +897,7 @@ mod tests {
         assert!(setup(run(source.sync("secret", FULL_SYNC_TOKEN)).map(|_| ())));
         assert!(setup(run(source.apply("secret", "*", &[Change::close("p1")])).map(|_| ())));
         assert!(setup(run(source.send("secret", &[Change::close("p1")])).map(|_| ())));
-        assert!(setup(run(source.add("secret", NewTask { text: "x".into(), due: None, project_id: None }, "key")).map(|_| ())));
+        assert!(setup(run(source.add("secret", NewTask { text: "x".into(), due: None, project_id: None, ..NewTask::default() }, "key")).map(|_| ())));
         assert!(setup(run(source.completed_between("secret", 0, 1)).map(|_| ())));
         assert!(matches!(run(source.filter("secret", "today")), Err(ApiError::Rejected { .. })));
         // A source made the ordinary way in a unit test sends nothing anywhere.
@@ -1279,7 +1280,7 @@ mod tests {
                 .on(Method::Post, "pages", vec![script::ok(page("p-new", "Buy milk", json!({ "start": "2026-11-12" }), false)), script::error(404, "object_not_found", "Could not find data_source.")]),
         );
         let source = scripted(Some(tasks_mapping()), &script);
-        let task = run(source.add("secret", NewTask { text: "Buy milk".into(), due: Some(due.clone()), project_id: Some("o-err".into()) }, "key")).unwrap().unwrap();
+        let task = run(source.add("secret", NewTask { text: "Buy milk".into(), due: Some(due.clone()), project_id: Some("o-err".into()), ..NewTask::default() }, "key")).unwrap().unwrap();
         assert_eq!((task.id.as_str(), task.content.as_str()), ("p-new", "Buy milk"));
         assert_eq!(task.due.unwrap().date, "2026-11-12");
         let body = script.sent()[0].body.clone().unwrap();
@@ -1287,9 +1288,9 @@ mod tests {
         assert_eq!(body["properties"]["h%5DwZ"], json!({ "select": { "id": "o-err" } }));
         assert_eq!(body["properties"]["Kq%7BN"], json!({ "checkbox": false }));
         // Not shared any more: something to change in Settings.
-        assert!(matches!(run(source.add("secret", NewTask { text: "Again".into(), due: None, project_id: None }, "key")), Err(ApiError::Setup(message)) if message.contains("“Tasks” is not shared")));
+        assert!(matches!(run(source.add("secret", NewTask { text: "Again".into(), due: None, project_id: None, ..NewTask::default() }, "key")), Err(ApiError::Setup(message)) if message.contains("“Tasks” is not shared")));
         // Refused before anything is sent.
-        let long = NewTask { text: "x".repeat(2_001), due: None, project_id: None };
+        let long = NewTask { text: "x".repeat(2_001), due: None, project_id: None, ..NewTask::default() };
         assert!(matches!(run(source.add("secret", long, "key")), Err(ApiError::Rejected { message, .. }) if message.starts_with("Notion takes names")));
         assert_eq!(script.sent().len(), 2);
     }
@@ -1414,7 +1415,7 @@ mod tests {
         ));
         let source = scripted(Some(tasks_mapping()), &script);
         let since = parse_instant("2026-11-12T09:41:30Z").unwrap();
-        let task = NewTask { text: "  Buy milk ".into(), due: None, project_id: None };
+        let task = NewTask { text: "  Buy milk ".into(), due: None, project_id: None, ..NewTask::default() };
         let known: HashSet<String> = ["p-known".to_string()].into();
 
         // Not the user's page, not the known one: the newest this integration made, from the second page of results.
@@ -1446,7 +1447,7 @@ mod tests {
     fn looking_for_a_lost_add_fails_as_every_read_does() {
         // No database chosen: nothing is asked.
         let script = Arc::new(Script::new());
-        let task = NewTask { text: "Buy milk".into(), due: None, project_id: None };
+        let task = NewTask { text: "Buy milk".into(), due: None, project_id: None, ..NewTask::default() };
         let none = HashSet::new();
         let unmapped = scripted(None, &script);
         assert!(matches!(run(unmapped.find_added("secret", &task, 0, &none)), Err(ApiError::Setup(message)) if message == CHOOSE_DATABASE));

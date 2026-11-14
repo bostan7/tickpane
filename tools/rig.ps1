@@ -15,11 +15,17 @@
 #                      addresses and the DevTools port in ITS environment only, and
 #                      writes .tickpane-test\rig.json (ports, PIDs, logs). -NoCopy starts
 #                      only the mocks. Prints the line `$env:CDP_PORT='...'` for the tools.
-#   stop [-Clean]      quits this checkout's copy (--quit, only if one runs) and stops the
+#                      The copy also gets TICKPANE_MARKDOWN_ROOT=<checkout>\.tickpane-test\vaults
+#                      (folder created if missing): the only folder its Markdown source may
+#                      open. Make test vaults there with tools\make-test-vault.mjs.
+#   stop [-Clean] [-CleanVaults]
+#                      quits this checkout's copy (--quit, only if one runs) and stops the
 #                      mocks it started. -Clean also deletes the identity's mock
-#                      credentials, mock settings and cache folders and Run value.
-#   status             identity, ports and which saved processes are alive
-#   env                the CDP_PORT and mock address lines for a caller's own shell
+#                      credentials, mock settings and cache folders and Run value, and keeps
+#                      the test vaults. -CleanVaults deletes .tickpane-test\vaults (vaults,
+#                      .pristine copies, junction targets); junctions are removed as links.
+#   status             identity, ports, the Markdown root and which saved processes are alive
+#   env                the CDP_PORT, mock address and Markdown root lines for a caller's own shell
 #
 # Safety: an exe that does not contain "--test-identity" is never run with that
 # switch (an old build would start a full copy on the user's real token); run
@@ -33,7 +39,8 @@ param(
     [switch]$Demo,
     [switch]$NoCopy,
     [switch]$AllowNoIdentity,
-    [switch]$Clean
+    [switch]$Clean,
+    [switch]$CleanVaults
 )
 
 $ErrorActionPreference = 'Stop'
@@ -41,6 +48,7 @@ $root = Split-Path $PSScriptRoot -Parent
 $exe = Join-Path $root 'src-tauri\target\debug\tickpane.exe'
 $stateDir = Join-Path $root '.tickpane-test'
 $stateFile = Join-Path $stateDir 'rig.json'
+$vaultsDir = Join-Path $stateDir 'vaults'
 $rustBin = Join-Path $env:USERPROFILE '.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin'
 $closed = 'http://127.0.0.1:9'
 
@@ -157,6 +165,7 @@ function Start-Rig {
     $copies = Get-CopyProcesses
     if (-not $NoCopy -and $copies.Count -gt 0) { Fail "a copy of this checkout's debug build already runs (PID $($copies[0].ProcessId)); run tools\rig.ps1 stop first." }
     New-Item -ItemType Directory -Force $stateDir | Out-Null
+    New-Item -ItemType Directory -Force $vaultsDir | Out-Null
 
     $node = (Get-Command node -ErrorAction SilentlyContinue)
     if (-not $node) { Fail 'node is not on PATH; the mocks need it.' }
@@ -252,6 +261,7 @@ function Start-Rig {
             TICKPANE_NOTION_API_BASE = "http://127.0.0.1:$($ports[1])"
             TICKPANE_GOOGLE_API_BASE = "http://127.0.0.1:$($ports[2])"
             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$($ports[3])"
+            TICKPANE_MARKDOWN_ROOT = $vaultsDir
         }
         $before = @{}
         foreach ($k in $copyEnv.Keys) { $before[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $copyEnv[$k]) }
@@ -280,6 +290,7 @@ function Start-Rig {
     "  notion mock   http://127.0.0.1:$($ports[1])"
     "  google mock   http://127.0.0.1:$($ports[2])"
     "  devtools      $($ports[3])$(if ($NoCopy) { ' (no copy started)' })"
+    "  markdown root $vaultsDir$(if ($NoCopy) { ' (not passed: no copy started)' })"
     "  state file    $stateFile"
     "for the other tools:  `$env:CDP_PORT='$($ports[3])'"
 }
@@ -303,6 +314,22 @@ function Remove-Clean($id) {
             if (Get-ItemProperty -LiteralPath $key -Name $rv -ErrorAction SilentlyContinue) { Remove-ItemProperty -LiteralPath $key -Name $rv; "removed value '$rv' under $key" }
         }
     } else { Write-Warning "refusing to touch Run value '$rv'" }
+}
+
+function Remove-Vaults {
+    # Only <checkout>\.tickpane-test\vaults, checked by its resolved path.
+    $want = [System.IO.Path]::GetFullPath($vaultsDir)
+    $rootFull = [System.IO.Path]::GetFullPath($root).TrimEnd('\')
+    if ($want -ne "$rootFull\.tickpane-test\vaults") { Write-Warning "refusing to delete '$want': it is not this checkout's .tickpane-test\vaults"; return }
+    if (-not (Test-Path -LiteralPath $want)) { "vaults folder not present: $want"; return }
+    # Junctions and symlinks first, removed as links (a non-recursive Directory.Delete on a reparse point deletes only the link).
+    foreach ($d in @(Get-ChildItem -LiteralPath $want -Recurse -Force -Directory -ErrorAction SilentlyContinue | Where-Object { $_.Attributes -band [System.IO.FileAttributes]::ReparsePoint })) {
+        [System.IO.Directory]::Delete($d.FullName); "removed link: $($d.FullName)"
+    }
+    # A read-only file (the odd vault has one) would stop Remove-Item.
+    Get-ChildItem -LiteralPath $want -Recurse -Force -File -ErrorAction SilentlyContinue | Where-Object { $_.IsReadOnly } | ForEach-Object { $_.IsReadOnly = $false }
+    Remove-Item -LiteralPath $want -Recurse -Force
+    "deleted folder: $want"
 }
 
 function Stop-Rig {
@@ -331,6 +358,7 @@ function Stop-Rig {
             if ($m -and (Test-MockAlive $m.pid $m.file)) { Stop-Saved $m.pid $m.file; "$k mock stopped" }
         }
     }
+    if ($CleanVaults) { Remove-Vaults }
     if ($Clean) {
         $id = if ($saved -and $saved.identity) { $saved.identity } else { Get-ExeIdentity $exe }
         Remove-Clean $id
@@ -353,6 +381,7 @@ function Show-Status {
     $c = Get-CopyProcesses
     "copy      $(if ($c.Count) { "pid $($c[0].ProcessId) alive" } else { 'not running' })"
     "devtools  port $($s.ports.devtools)  `$env:CDP_PORT='$($s.ports.devtools)'"
+    "markdown  root $vaultsDir  ($(if (Test-Path -LiteralPath $vaultsDir) { 'exists' } else { 'not created yet' }))"
 }
 
 switch ($Command) {
@@ -368,5 +397,6 @@ switch ($Command) {
         "`$env:TICKPANE_API_BASE='http://127.0.0.1:$($s.ports.todoist)'"
         "`$env:TICKPANE_NOTION_API_BASE='http://127.0.0.1:$($s.ports.notion)'"
         "`$env:TICKPANE_GOOGLE_API_BASE='http://127.0.0.1:$($s.ports.google)'"
+        "`$env:TICKPANE_MARKDOWN_ROOT='$vaultsDir'"
     }
 }

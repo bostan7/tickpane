@@ -21,6 +21,7 @@ use crate::reminders::Reminders;
 use crate::settings::{self, Loaded, Settings, View};
 use crate::settings_window;
 use crate::skins::{self, Skin, SkinLook, SkinSummary};
+use crate::source::markdown::{MarkdownOptions, MarkdownUi};
 use crate::source::notion::NotionMapping;
 use crate::source::{self, SourceInfo, SourceKind};
 use crate::sync::SyncEngine;
@@ -201,6 +202,11 @@ pub struct UiState {
     pub sources: Vec<SourceInfo>,
     /// The Google sign-in, for Google Tasks and Google Calendar.
     pub google: GoogleStatus,
+    /// Quick add reads dates and the like out of the text, for a source that
+    /// does not read it itself.
+    pub parse_add_text: bool,
+    /// The Markdown notes: the folder, the options and what cannot be read.
+    pub markdown: MarkdownUi,
 }
 
 #[derive(Clone, Serialize)]
@@ -219,6 +225,11 @@ pub fn ui_state(app: &AppHandle) -> UiState {
     let sources = engine.source_infos();
     let source = sources.iter().find(|each| each.active).or(sources.first()).cloned().expect("there is always a source");
     let google = GoogleStatus { calendars: settings.google.calendars.clone(), ..app.state::<Arc<GoogleAuth>>().status() };
+    let folder = engine.local_secret(SourceKind::Markdown);
+    let markdown = match engine.markdown() {
+        Some(source) => source.ui(folder),
+        None => MarkdownUi { folder, test_root: None, options: settings.markdown.clone(), problems: Vec::new() },
+    };
     UiState {
         locked: settings.locked,
         visible: settings.visible,
@@ -249,6 +260,8 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         source,
         sources,
         google,
+        parse_add_text: settings.parse_add_text,
+        markdown,
     }
 }
 
@@ -459,6 +472,14 @@ pub fn restore_backup(app: &AppHandle, restore: Restore) -> Vec<String> {
     }
     if restore.keep_notion_mapping && old.notion.mapping != new.notion.mapping {
         update(app, |settings| settings.notion.mapping = new.notion.mapping.clone());
+    }
+    if old.markdown != new.markdown {
+        if let Err(error) = set_markdown_options(app, new.markdown.clone()) {
+            notes.push(format!("The Markdown notes options were not changed: {error}"));
+        }
+    }
+    if old.parse_add_text != new.parse_add_text {
+        update(app, |settings| settings.parse_add_text = new.parse_add_text);
     }
     if moved {
         // Lay the widget out again as for new monitors, so that the place
@@ -784,6 +805,27 @@ pub fn after_source_switch(app: &AppHandle, kind: SourceKind) {
     });
     app.state::<SyncEngine>().set_filter_query(app, None);
     *held(&app.state::<AppState>().counts) = None;
+    broadcast(app);
+}
+
+/// Puts Markdown options in use (checked first; the error is a sentence for
+/// the user, and then nothing changed), keeps them in the settings and tells
+/// the pages. With the notes in use, they are read again at once.
+pub fn set_markdown_options(app: &AppHandle, options: MarkdownOptions) -> Result<(), String> {
+    let engine = app.state::<SyncEngine>();
+    let source = engine.markdown().ok_or("The Markdown notes cannot be set up in this build.")?;
+    let options = source.set_options(options)?;
+    update(app, |settings| settings.markdown = options);
+    if engine.active_kind() == SourceKind::Markdown {
+        engine.refresh();
+    }
+    broadcast(app);
+    Ok(())
+}
+
+/// Switches quick add's reading of the add text on or off.
+pub fn set_parse_add_text(app: &AppHandle, on: bool) {
+    update(app, |settings| settings.parse_add_text = on);
     broadcast(app);
 }
 

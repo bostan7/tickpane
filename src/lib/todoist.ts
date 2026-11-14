@@ -97,9 +97,20 @@ export interface TaskData {
   closing: ClosingTask[];
   /** Changes made while the service could not be reached, already laid over `tasks`; absent from an older payload. */
   pending?: PendingMark[];
+  /** Counts up with each reading the engine makes; absent from an older payload. */
+  seq?: number;
 }
 
 export const EMPTY_DATA: TaskData = { tasks: [], projects: [], sections: [], labels: [], filters: [], closing: [] };
+
+/**
+ * Whether `next` should take the place of `current`. A large payload can reach
+ * the page after a smaller one the engine made later (it takes longer to send),
+ * so one older than what is on show is dropped. Without numbers, the last one wins.
+ */
+export function isNewerData(current: TaskData, next: TaskData): boolean {
+  return current.seq === undefined || next.seq === undefined || next.seq >= current.seq;
+}
 
 // Todoist's fixed colour palette, by the names the API uses.
 const COLORS: Record<string, string> = {

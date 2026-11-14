@@ -17,6 +17,7 @@ mod google;
 mod hotkey;
 mod identity;
 mod links;
+mod markdown;
 mod notion;
 mod quick_add;
 mod registry;
@@ -43,6 +44,7 @@ use crate::google::calendar::CalendarInfo;
 use crate::google::oauth::{self, GoogleSignIn, Outcome, SignInState};
 use crate::google::GoogleAuth;
 use crate::reminders::Reminders;
+use crate::source::markdown::MarkdownOptions;
 use crate::source::model::{DueInput, Project, Task};
 use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema};
 use crate::source::SourceKind;
@@ -312,9 +314,19 @@ async fn update_tasks(app: AppHandle, edits: Vec<sync::TaskEdit>) -> Result<Vec<
 /// that does not read the text takes them as given. Returns the task it made,
 /// when it says.
 #[tauri::command]
-async fn add_task(app: AppHandle, text: String, due: Option<DueInput>, project_id: Option<String>) -> Result<Option<Task>, String> {
+async fn add_task(
+    app: AppHandle,
+    text: String,
+    due: Option<DueInput>,
+    project_id: Option<String>,
+    priority: Option<u8>,
+    labels: Option<Vec<String>>,
+) -> Result<Option<Task>, String> {
     let engine = app.state::<SyncEngine>();
-    engine.add(&app, text, due, project_id).await
+    // From the quick-add parser: a priority within 1 to 4, and up to 20 names that are not empty.
+    let priority = priority.map(|priority| priority.clamp(1, 4));
+    let labels: Vec<String> = labels.unwrap_or_default().into_iter().map(|label| label.trim().to_string()).filter(|label| !label.is_empty()).take(20).collect();
+    engine.add_with(&app, text, due, project_id, priority, labels).await
 }
 
 /// A task's description, for a source that gives descriptions when a task is
@@ -349,6 +361,46 @@ async fn set_notion_mapping(app: AppHandle, mapping: NotionMapping) -> Result<()
     app.state::<SyncEngine>().set_notion_mapping(&app, mapping.clone()).await?;
     let handle = app.clone();
     app.run_on_main_thread(move || app::set_notion_mapping(&handle, mapping)).map_err(|error| error.to_string())
+}
+
+/// Asks for the Markdown notes' folder with Windows' folder dialog, over the
+/// settings window when it is open, else over the widget; in a test run it
+/// opens at the test folder. The folder chosen, or `None`. Connecting is
+/// `connect_source("markdown", folder)`.
+#[tauri::command]
+async fn pick_markdown_folder(app: AppHandle) -> Result<Option<String>, String> {
+    let owner = [settings_window::LABEL, app::WIDGET_LABEL]
+        .into_iter()
+        .find_map(|label| app.get_webview_window(label).filter(|window| window.is_visible().unwrap_or(false)).and_then(|window| window.hwnd().ok()))
+        .map_or(0, |hwnd| hwnd.0 as isize);
+    let start = app.state::<SyncEngine>().markdown().and_then(|source| source.test_root());
+    skins::pick_folder(owner, start).await
+}
+
+/// Puts the Markdown options in use, checked first, and keeps them in the
+/// settings. The error is a sentence for the user, and then nothing changed.
+#[tauri::command]
+async fn set_markdown_options(app: AppHandle, options: MarkdownOptions) -> Result<(), String> {
+    let (sender, receiver) = tokio::sync::oneshot::channel();
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        let _ = sender.send(app::set_markdown_options(&handle, options));
+    })
+    .map_err(|error| error.to_string())?;
+    receiver.await.map_err(|_| "The options could not be saved.".to_string())?
+}
+
+/// Switches quick add's reading of the add text (dates, priorities and the
+/// like) on or off, for the sources that do not read it themselves.
+#[tauri::command]
+fn set_parse_add_text(app: AppHandle, on: bool) {
+    app::set_parse_add_text(&app, on);
+}
+
+/// The label names the source in use knows, for quick add's parser.
+#[tauri::command]
+fn get_labels(app: AppHandle) -> Vec<String> {
+    app.state::<SyncEngine>().labels()
 }
 
 /// Esc in the quick-add popup, or the end of its "Added" line: hides it and
@@ -662,6 +714,10 @@ fn main() {
             notion_schema,
             get_notion_mapping,
             set_notion_mapping,
+            pick_markdown_folder,
+            set_markdown_options,
+            set_parse_add_text,
+            get_labels,
             google_save_client,
             google_forget_client,
             google_sign_in,
@@ -862,14 +918,28 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // its cache (`calendar::CACHE_FILE`) is in the cache folder too.
     app.manage(CalendarEngine::new(google.clone(), &cache_dir, loaded.settings.google.calendars.clone()));
 
-    // Each source's cache file is in the cache folder (`SourceKind::cache_file`).
+    // Each source's cache file is in the cache folder (`SourceKind::cache_file`),
+    // and the Markdown notes' index too; their folder is kept in the config folder.
     let engine = SyncEngine::new(
         cache_dir.clone(),
+        &config_dir,
         loaded.settings.source,
         loaded.settings.view.filter_query(),
         loaded.settings.notion.mapping.clone(),
+        loaded.settings.markdown.clone(),
         google,
     )?;
+    // A change in the notes folder reads it again, while the notes are the source in use.
+    if let Some(markdown) = engine.markdown() {
+        let listener_app = app.clone();
+        markdown.set_waker(Arc::new(move || {
+            if let Some(engine) = listener_app.try_state::<SyncEngine>() {
+                if engine.active_kind() == SourceKind::Markdown {
+                    engine.refresh();
+                }
+            }
+        }));
+    }
     app.manage(engine);
     app.manage(app::AppState::new(loaded, settings_path, skins_dir, skin));
     // Windows shows notifications under the app ID of the Start menu shortcut

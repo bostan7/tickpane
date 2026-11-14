@@ -441,6 +441,21 @@ pub fn create_body(task: &NewTask, mapping: &NotionMapping, offset_at: &dyn Fn(&
         let (id, value) = project_value(mapping, project_id)?;
         properties.insert(id, value);
     }
+    // A priority only when an option stands for its level; none mapped, or no option, is left out silently.
+    if let Some(priority) = task.priority {
+        if let Ok((id, value)) = priority_value(mapping, priority) {
+            if !value["select"].is_null() {
+                properties.insert(id, value);
+            }
+        }
+    }
+    // Labels by name, when a multi-select is mapped for them.
+    if let Some(tags) = &mapping.tags {
+        let names: Vec<Value> = task.labels.iter().map(|label| label.trim()).filter(|label| !label.is_empty()).map(|label| json!({ "name": label })).collect();
+        if !names.is_empty() {
+            properties.insert(tags.property.id.clone(), json!({ "multi_select": names }));
+        }
+    }
     Ok(json!({
         "parent": { "type": "data_source_id", "data_source_id": mapping.data_source_id },
         "properties": properties,
@@ -826,7 +841,7 @@ mod tests {
     fn a_new_task_is_added_open_with_its_date_and_project() {
         let (_, mapping) = tasks();
         let due = DueInput { date: "2026-11-12T09:00:00".into(), timezone: None, string: None, lang: None, is_recurring: false };
-        let task = NewTask { text: "  Buy milk ".into(), due: Some(due), project_id: Some("o-err".into()) };
+        let task = NewTask { text: "  Buy milk ".into(), due: Some(due), project_id: Some("o-err".into()), ..NewTask::default() };
         assert_eq!(
             create_body(&task, &mapping, &plus_one).unwrap(),
             json!({
@@ -839,13 +854,56 @@ mod tests {
                 }
             })
         );
-        let plain = NewTask { text: "Buy milk".into(), due: None, project_id: None };
+        let plain = NewTask { text: "Buy milk".into(), due: None, project_id: None, ..NewTask::default() };
         assert_eq!(create_body(&plain, &mapping, &plus_one).unwrap()["properties"].as_object().unwrap().len(), 2);
         // A project with none mapped is left aside; a status database adds the page open.
         let (_, board) = board();
         let unfiled = NotionMapping { project: None, ..board };
-        let added = create_body(&NewTask { text: "Plan".into(), due: None, project_id: Some("p-1".into()) }, &unfiled, &plus_one).unwrap();
+        let added = create_body(&NewTask { text: "Plan".into(), due: None, project_id: Some("p-1".into()), ..NewTask::default() }, &unfiled, &plus_one).unwrap();
         assert_eq!(added["properties"], json!({ "title": { "title": [{ "text": { "content": "Plan" } }] }, "sT%60k": { "status": { "id": "s-ns" } } }));
+    }
+
+    #[test]
+    fn a_new_task_takes_a_priority_and_labels_only_where_the_mapping_has_a_place_for_them() {
+        let (_, mapping) = tasks();
+        let title = json!({ "title": [{ "text": { "content": "Buy milk" } }] });
+        let rich = NewTask { text: "Buy milk".into(), priority: Some(3), labels: vec![" home ".into(), "".into(), "errand".into()], ..NewTask::default() };
+        assert_eq!(
+            create_body(&rich, &mapping, &plus_one).unwrap(),
+            json!({
+                "parent": { "type": "data_source_id", "data_source_id": "ds-tasks" },
+                "properties": {
+                    "title": title,
+                    "Kq%7BN": { "checkbox": false },
+                    "r%40Bd": { "select": { "id": "o-hi" } },
+                    "%3FmLs": { "multi_select": [{ "name": "home" }, { "name": "errand" }] }
+                }
+            })
+        );
+        // Without them the body is what it always was.
+        let plain = NewTask { text: "Buy milk".into(), ..NewTask::default() };
+        assert_eq!(
+            create_body(&plain, &mapping, &plus_one).unwrap(),
+            json!({
+                "parent": { "type": "data_source_id", "data_source_id": "ds-tasks" },
+                "properties": { "title": title, "Kq%7BN": { "checkbox": false } }
+            })
+        );
+        // No labels at all is not an empty multi-select.
+        let none = NewTask { text: "Buy milk".into(), labels: vec!["  ".into()], ..NewTask::default() };
+        assert_eq!(create_body(&none, &mapping, &plus_one).unwrap(), create_body(&plain, &mapping, &plus_one).unwrap());
+
+        // A level with no option, and a database with no priority or tags property: left out silently.
+        let mut limited = mapping.clone();
+        limited.priority = Some(PriorityMapping { property: PropertyRef { id: "r%40Bd".into(), name: "Priority".into() }, levels: vec![PriorityLevel { option_id: "o-urg".into(), level: 1 }] });
+        let body = create_body(&NewTask { priority: Some(3), ..plain.clone() }, &limited, &plus_one).unwrap();
+        assert_eq!(body["properties"].as_object().unwrap().len(), 2);
+        let urgent = create_body(&NewTask { priority: Some(4), ..plain.clone() }, &limited, &plus_one).unwrap();
+        assert_eq!(urgent["properties"]["r%40Bd"], json!({ "select": { "id": "o-urg" } }));
+        // Normal priority with no option for it does not clear anything.
+        assert_eq!(create_body(&NewTask { priority: Some(1), ..plain.clone() }, &limited, &plus_one).unwrap()["properties"].as_object().unwrap().len(), 2);
+        let bare = NotionMapping { priority: None, tags: None, ..mapping };
+        assert_eq!(create_body(&rich, &bare, &plus_one).unwrap(), create_body(&plain, &bare, &plus_one).unwrap());
     }
 
     #[test]

@@ -65,7 +65,7 @@ export interface PendingItem {
 }
 
 /** Where the tasks come from. Mirrors `SourceKind` in src-tauri/src/source/mod.rs. */
-export type SourceKind = "todoist" | "notion" | "googletasks";
+export type SourceKind = "todoist" | "notion" | "googletasks" | "markdown";
 /** How a source gives a task's description: with the task, when the task is opened, or not at all. */
 export type Descriptions = "inline" | "onDemand" | "none";
 
@@ -86,6 +86,8 @@ export interface Capabilities {
   editDescriptions: boolean;
   /** Every task must be in a project (a Google task list), so adding offers a choice of one. */
   chooseProjectOnAdd: boolean;
+  /** A task can be moved to another project; false where a project is a file (Markdown notes). */
+  moveTasks: boolean;
 }
 
 /**
@@ -196,6 +198,29 @@ export interface SourceInfo {
   setup: string | null;
 }
 
+/** How the Markdown notes source reads and adds. Mirrors `MarkdownOptions` in src-tauri/src/settings.rs. */
+export interface MarkdownOptions {
+  /** The note, relative to the folder, that new tasks go to; "Tickpane.md" by default. */
+  inbox: string;
+  /** A heading in the inbox note to add under; empty adds at the end of the note. */
+  heading: string;
+  /** Patterns of notes and folders to skip, one each, as in a .gitignore. */
+  ignore: string[];
+  /** Only lines with this tag are tasks ("#task" or "task"); empty reads every task line. */
+  tagFilter: string;
+}
+
+/** The Markdown notes source. Mirrors `MarkdownUi` in src-tauri/src/app.rs. */
+export interface MarkdownUi {
+  /** The notes folder, as a path; null before one is chosen. */
+  folder: string | null;
+  /** In a test run, the only folder a notes folder may be inside; null in the real program. */
+  testRoot: string | null;
+  options: MarkdownOptions;
+  /** What is wrong with the options (unreadable ignore patterns, a bad inbox path), as sentences. */
+  problems: string[];
+}
+
 /** Window and preference state. */
 export interface UiState {
   /** Position and size are frozen. */
@@ -254,6 +279,10 @@ export interface UiState {
   sources: SourceInfo[];
   /** The Google sign-in, for Google Tasks and Google Calendar. */
   google: GoogleStatus;
+  /** The typed text of a new task is read for a day, a priority, #project and @label by the page, for a source that does not read it. */
+  parseAddText: boolean;
+  /** The Markdown notes source: its folder and options. */
+  markdown: MarkdownUi;
   /** A test run against a stand-in for the Todoist API. */
   mockApi: boolean;
   version: string;
@@ -440,15 +469,35 @@ export const updateTask = (edit: TaskEdit) => invoke<void>("update_task", { edit
  * nothing could be tried at all.
  */
 export const updateTasks = (edits: TaskEdit[]) => invoke<Unchanged[]>("update_tasks", { edits });
+/** What the quick-add parser found besides the name and the day; each is sent only when it has something. */
+export interface AddExtra {
+  /** As Task.priority: 1 (normal) to 4 (urgent). */
+  priority?: number | null;
+  /** Label names without "@" or "#". */
+  labels?: string[] | null;
+}
+
 /**
  * Adds a task from one line of text. Todoist reads it with its Quick Add and
- * ignores `due` and `projectId`; a source that does not read the text takes
- * them. Resolves to the task it made, or null if the service did not describe
- * it; when the service could not be reached the add is queued and it is a
- * temporary task whose id starts with "pending:". Rejects with a message for the user.
+ * ignores `due`, `projectId` and `extra`; a source that does not read the text
+ * takes them. `extra` is for the text the page has read itself: `priority` and
+ * `labels` go to the backend only when given, so a call without them is the
+ * call there always was. Resolves to the task it made, or null if the service
+ * did not describe it; when the service could not be reached the add is queued
+ * and it is a temporary task whose id starts with "pending:". Rejects with a
+ * message for the user.
  */
-export const addTask = (text: string, due?: DueInput | null, projectId?: string | null) =>
-  invoke<Task | null>("add_task", { text, due: due ?? null, projectId: projectId ?? null });
+export const addTask = (text: string, due?: DueInput | null, projectId?: string | null, extra?: AddExtra) => {
+  const args: Record<string, unknown> = { text, due: due ?? null, projectId: projectId ?? null };
+  if (extra?.priority != null) args.priority = extra.priority;
+  if (extra?.labels != null && extra.labels.length > 0) args.labels = extra.labels;
+  return invoke<Task | null>("add_task", args);
+};
+/**
+ * The label names the active source knows (its labels and those on its tasks,
+ * sorted), for quick add's parser, which does not read every task. Rejects with a message.
+ */
+export const getLabels = () => invoke<string[]>("get_labels");
 /**
  * The description of a task, for a source whose descriptions come on demand
  * (`descriptions: "onDemand"`), in the light Markdown `description.ts` reads.
@@ -622,6 +671,15 @@ export const getNotionMapping = () => invoke<NotionMapping | null>("get_notion_m
  * while tasks just ticked could not be sent to Notion yet.
  */
 export const setNotionMapping = (mapping: NotionMapping) => invoke<void>("set_notion_mapping", { mapping });
+
+// Markdown notes: a folder of .md files. Mirrors src-tauri/src/markdown and source/markdown.rs.
+
+/** Windows' folder dialog for the notes folder. Resolves to the path chosen, or null when cancelled. Connect it with `connectSource("markdown", path)`. */
+export const pickMarkdownFolder = () => invoke<string | null>("pick_markdown_folder");
+/** Checks and saves the notes options; the next read is a full one if the ignore patterns or the tag changed. Rejects with a message for the user. */
+export const setMarkdownOptions = (options: MarkdownOptions) => invoke<void>("set_markdown_options", { options });
+/** Turns reading the typed text of a new task on or off, for the sources that do not read it. */
+export const setParseAddText = (on: boolean) => invoke<void>("set_parse_add_text", { on });
 
 // Google: one sign-in for Google Tasks and Google Calendar. Mirrors src-tauri/src/google.
 

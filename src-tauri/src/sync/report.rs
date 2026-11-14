@@ -115,7 +115,7 @@ mod tests {
         let mut first = close("c1", "t1", 1_000_000);
         first.failed("Could not reach Todoist: Buy milk at Secret Street failed".into(), 1_000_001);
         first.failed("Could not reach Todoist: x".into(), 1_000_002);
-        let mut add = Queued::add("1c2b4a6e-0000-4a5b-9c8d-123456789abc", NewTask { text: "Call Secret Person".into(), due: None, project_id: None }, 2_000_000);
+        let mut add = Queued::add("1c2b4a6e-0000-4a5b-9c8d-123456789abc", NewTask { text: "Call Secret Person".into(), due: None, project_id: None, ..NewTask::default() }, 2_000_000);
         add.uncertain = true;
         add.failed("Todoist had a problem: boom".into(), 2_000_001);
         let value = queue_report(&[first, add, close("c2", "t2", 3_000_000)], true, 4_000_000);

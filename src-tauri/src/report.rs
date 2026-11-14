@@ -54,6 +54,7 @@ pub fn diagnostics_report(app: AppHandle) -> String {
             })
             .collect(),
         recent: diagnostics::recent(),
+        markdown: app.state::<SyncEngine>().markdown().map_or(Value::Null, |source| source.report()),
         settings,
     };
     render(&facts)
@@ -79,6 +80,8 @@ struct Facts {
     reminders: Value,
     monitors: Vec<MonitorFact>,
     recent: Vec<String>,
+    /// The Markdown source's counts (`MarkdownSource::report`).
+    markdown: Value,
     settings: Settings,
 }
 
@@ -106,6 +109,9 @@ fn render(facts: &Facts) -> String {
 
     heading(&mut out, "Source");
     out.push_str(&engine_text(&facts.engine));
+
+    heading(&mut out, "Markdown notes");
+    out.push_str(&markdown_text(&facts.markdown));
 
     heading(&mut out, "Calendar");
     out.push_str(&calendar_text(&facts.calendar));
@@ -214,6 +220,34 @@ fn capabilities_text(capabilities: &Value) -> String {
     }
 }
 
+/// The Markdown source's counts as lines: never a path, a name or a text.
+fn markdown_text(markdown: &Value) -> String {
+    let mut out = String::new();
+    let number = |key: &str| markdown[key].as_u64().unwrap_or(0).to_string();
+    if !markdown["inUse"].as_bool().unwrap_or(false) {
+        line(&mut out, "In use", "no");
+        line(&mut out, "Options changed", yes_no(markdown["optionsChanged"].as_bool().unwrap_or(false)));
+        return out;
+    }
+    line(&mut out, "In use", "yes");
+    line(&mut out, "Notes", &number("notes"));
+    line(&mut out, "Open tasks", &number("openTasks"));
+    line(&mut out, "Kept only online (not read)", &number("onlineOnly"));
+    line(&mut out, "Larger than 8 MB (not read)", &number("tooBig"));
+    line(&mut out, "Not UTF-8 (not read)", &number("notUtf8"));
+    line(&mut out, "In use by another program at the last read", &number("locked"));
+    line(&mut out, "Folders that could not be opened", &number("unlistedFolders"));
+    let last = markdown["lastReadMs"].as_u64().map_or("never".to_string(), |ms| {
+        format!("{ms} ms ({}, {} notes read)", if markdown["lastReadFull"].as_bool().unwrap_or(false) { "full" } else { "incremental" }, number("lastReadNotes"))
+    });
+    line(&mut out, "Last read", &last);
+    line(&mut out, "Watching for changes", yes_no(markdown["watching"].as_bool().unwrap_or(false)));
+    line(&mut out, "Options changed", yes_no(markdown["optionsChanged"].as_bool().unwrap_or(false)));
+    line(&mut out, "Ignore patterns", &number("ignorePatterns"));
+    line(&mut out, "Tag filter", yes_no(markdown["tagFilter"].as_bool().unwrap_or(false)));
+    out
+}
+
 fn calendar_text(facts: &CalendarFacts) -> String {
     let mut out = String::new();
     line(&mut out, "State", &facts.state);
@@ -262,6 +296,7 @@ fn settings_text(settings: &Settings) -> String {
     line(&mut out, "Skin", &skin_word(&settings.skin));
     line(&mut out, "Notion", &notion_word(settings));
     line(&mut out, "Google calendars", &settings.google.calendars.len().to_string());
+    line(&mut out, "Read the add text", yes_no(settings.parse_add_text));
     out
 }
 
@@ -386,6 +421,11 @@ mod tests {
                 MonitorFact { width: 1920, height: 1080, scale_percent: 100, primary: false },
             ],
             recent: vec!["2026-11-12T18:39:00.000Z WARN sync: Notion cycle failed after 30 ms: network error".into()],
+            markdown: json!({
+                "inUse": true, "notes": 5000, "openTasks": 24000, "onlineOnly": 3, "tooBig": 1, "notUtf8": 2, "locked": 0,
+                "unlistedFolders": 0, "lastReadMs": 140, "lastReadFull": false, "lastReadNotes": 1, "watching": true,
+                "optionsChanged": true, "ignorePatterns": 2, "tagFilter": true
+            }),
             settings: made_up_settings(),
         }
     }
@@ -420,6 +460,13 @@ mod tests {
             "Google calendars: 2",
             "Width: 400 px",
             "WARN sync: Notion cycle failed",
+            "== Markdown notes ==",
+            "Notes: 5000",
+            "Open tasks: 24000",
+            "Kept only online (not read): 3",
+            "Last read: 140 ms (incremental, 1 notes read)",
+            "Tag filter: yes",
+            "Read the add text: yes",
         ] {
             assert!(text.contains(wanted), "missing {wanted:?} in:\n{text}");
         }

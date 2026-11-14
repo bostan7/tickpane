@@ -81,6 +81,11 @@
   --notes-max-height: 160px;
   --footer-note-max-width: 60%;
 
+  /* The chips under the add field that show what the typed text was read as. */
+  --preview-chip-bg: var(--fill-hover);
+  --preview-chip-text: var(--text-2);
+  --preview-chip-gap: 4px;
+
   /* An opened task: the panel under it with the description, the subtasks
      and the link to the task source, and the links in the description. */
   --details-surface: rgba(0, 0, 0, 0.16);

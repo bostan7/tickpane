@@ -288,6 +288,13 @@ mod tests {
                 token_entry: "Tickpane: Google refresh token",
                 calendars: Vec::new(),
             },
+            parse_add_text: true,
+            markdown: crate::source::markdown::MarkdownUi {
+                folder: None,
+                test_root: None,
+                options: crate::source::markdown::MarkdownOptions::default(),
+                problems: Vec::new(),
+            },
         }
     }
 

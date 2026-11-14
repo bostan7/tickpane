@@ -4,7 +4,7 @@
 
 ## Installing
 
-Run the setup file, `Tickpane_0.12.0_x64-setup.exe`. It installs Tickpane for
+Run the setup file, `Tickpane_0.14.0_x64-setup.exe`. It installs Tickpane for
 your Windows account only and does not need administrator rights.
 
 1. **Welcome.** The box **Start Tickpane with Windows** decides whether Windows
@@ -36,7 +36,7 @@ they are not kept in the program's folder (see
 The setup file is not signed with a code-signing certificate. When it came from
 the internet (a download, an email attachment, a chat, a cloud folder), Windows
 SmartScreen may stop it with a blue window titled "Windows protected your PC".
-Click **More info**, check that the app is `Tickpane_0.12.0_x64-setup.exe` and
+Click **More info**, check that the app is `Tickpane_0.14.0_x64-setup.exe` and
 the publisher "Unknown publisher", and click **Run anyway**. Your browser may
 also ask before it keeps the download. A setup file you built on the same PC is
 not stopped.
@@ -56,7 +56,7 @@ uninstaller; leave its box **Delete the application data** unticked, as it is,
 and press **Uninstall**, then **Close**, and Setup carries on in the same
 folder: the one you chose the first time, which the folder page suggests again.
 
-Setup can also run without its pages: `Tickpane_0.12.0_x64-setup.exe /S`
+Setup can also run without its pages: `Tickpane_0.14.0_x64-setup.exe /S`
 installs into the suggested folder, or the earlier one when updating; start
 with Windows follows the same rule as the box, and it makes no desktop
 shortcut (one made earlier stays). `/D=C:\Some\Folder` (last, without quotes)

@@ -37,6 +37,7 @@
     updateTask,
     updateTasks,
     widgetReady,
+    type AddExtra,
     type CalendarData,
     type DoneToday as DoneList,
     type FilterResult,
@@ -51,8 +52,8 @@
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
   import { hotkeyWarning } from "../lib/hotkeys";
   import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
-  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, effectiveView, sourceNameOf, switchOptions, viewedProjectId, viewOptions } from "../lib/source";
-  import { EMPTY_DATA, isCompletable, type DueInput, type Task, type TaskData } from "../lib/todoist";
+  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, readsAddText, effectiveView, sourceNameOf, switchOptions, viewedProjectId, viewOptions } from "../lib/source";
+  import { EMPTY_DATA, isCompletable, isNewerData, type DueInput, type Task, type TaskData } from "../lib/todoist";
   import {
     addedSummary,
     buildView,
@@ -131,6 +132,8 @@
   const caps = $derived(capabilitiesOf(ui?.source));
   const sourceName = $derived(sourceNameOf(ui?.source));
   const options = $derived(viewOptions(ui?.source));
+  /** The page reads the typed text of a new task itself (the quick-add parser). */
+  const parses = $derived(readsAddText(caps, ui?.parseAddText ?? true));
   const view = $derived<View>(effectiveView(ui?.view ?? { kind: "today" }, caps));
   const connected = $derived(status?.auth === "ok");
   const collapsed = $derived(new Set(ui?.collapsedGroups ?? []));
@@ -296,7 +299,8 @@
     const heard = { ui: false, status: false, data: false, filter: false };
     keep(onUiState((next) => ((heard.ui = true), (ui = next))));
     keep(onSyncStatus((next) => ((heard.status = true), (status = next))));
-    keep(onTaskData((next) => ((heard.data = true), (data = next))));
+    // Never an older reading over a newer one (a large one can arrive late).
+    keep(onTaskData((next) => ((heard.data = true), isNewerData(data, next) && (data = next))));
     keep(onFilterResult((next) => ((heard.filter = true), (filter = next))));
     keep(onDoneToday((next) => (done = next)));
     // The calendar has a reading of its own, so that a failure there never holds the widget back.
@@ -612,9 +616,9 @@
     }
   }
 
-  async function add(text: string, due: DueInput | null, chosen: string | null): Promise<string> {
+  async function add(text: string, due: DueInput | null, chosen: string | null, extra?: AddExtra): Promise<string> {
     // Todoist reads the text and ignores both; a source that does not read it takes the date, and the list chosen in the add box (Google Tasks) or else the project being viewed.
-    const added = await addTask(text, due, chosen ?? addProjectId(view, caps));
+    const added = await addTask(text, due, chosen ?? addProjectId(view, caps), extra);
     // The service could not be reached: the add is kept and sent later.
     if (added && isPendingId(added.id)) return queuedAddMessage(sourceName);
     return addedSummary(added, data, new Date());
@@ -748,8 +752,9 @@
       viewedProject={viewedProjectId(view)}
       {today}
       weekStart={ui?.firstWeekday ?? 1}
-      title={addTitle(caps, sourceName)}
-      placeholder={addPlaceholder(caps)}
+      title={addTitle(caps, sourceName, parses)}
+      placeholder={addPlaceholder(caps, parses)}
+      reading={parses ? { caps, kind: ui?.source.kind ?? "todoist", name: sourceName } : null}
     />
   {/if}
 

@@ -20,6 +20,8 @@ mod shell;
 pub use shell::{open_folder, pick_file};
 // For backups (backup.rs): the same dialogs with other titles and filters.
 pub use shell::{pick_backup_file, save_backup_file};
+// For the Markdown notes' folder (main.rs).
+pub use shell::pick_folder;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;

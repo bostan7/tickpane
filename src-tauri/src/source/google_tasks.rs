@@ -122,6 +122,7 @@ pub fn capabilities() -> Capabilities {
         filters: false,
         edit_descriptions: true,
         choose_project_on_add: true,
+        move_tasks: true,
     }
 }
 
@@ -753,7 +754,7 @@ mod tests {
             json!({
                 "projects": true, "labels": false, "priorities": false, "timesOfDay": false, "repeating": false, "subtasks": true,
                 "descriptions": "inline", "naturalLanguageAdd": false, "completedToday": true, "filters": false,
-                "editDescriptions": true, "chooseProjectOnAdd": true
+                "editDescriptions": true, "chooseProjectOnAdd": true, "moveTasks": true
             })
         );
         let (source, _, _) = source(Script::new());
@@ -777,7 +778,7 @@ mod tests {
         assert!(setup(run(source.check(&secret)).map(|_| ())));
         assert!(setup(run(source.sync(&secret, FULL_SYNC_TOKEN)).map(|_| ())));
         assert!(setup(run(source.apply(&secret, "*", &[Change::close("t1")])).map(|_| ())));
-        assert!(setup(run(source.add(&secret, NewTask { text: "x".into(), due: None, project_id: None }, "key")).map(|_| ())));
+        assert!(setup(run(source.add(&secret, NewTask { text: "x".into(), due: None, project_id: None, ..NewTask::default() }, "key")).map(|_| ())));
         assert!(setup(run(source.completed_between(&secret, 0, 1)).map(|_| ())));
         assert!(script.sent().is_empty());
         assert!(matches!(run(source.filter(&secret, "today")), Err(ApiError::Rejected { status: 400, message }) if message == "Google Tasks has no filters."));
@@ -1060,19 +1061,31 @@ mod tests {
             .on(Method::Post, "/tasks/v1/lists/@default/tasks", vec![made("l1"), script::ok(item("n2", "No link"))]);
         let (source, script, secret) = source(script);
         let day = DueInput { date: "2026-11-13".into(), timezone: None, string: None, lang: None, is_recurring: false };
-        let added = run(source.add(&secret, NewTask { text: " Buy milk ".into(), due: Some(day), project_id: Some("l2".into()) }, "key")).unwrap().unwrap();
+        let added = run(source.add(&secret, NewTask { text: " Buy milk ".into(), due: Some(day), project_id: Some("l2".into()), ..NewTask::default() }, "key")).unwrap().unwrap();
         assert_eq!((added.id.as_str(), added.project_id.as_deref(), added.due.as_ref().map(|due| due.date.as_str())), ("n1", Some("l2"), Some("2026-11-13")));
-        let to_default = run(source.add(&secret, NewTask { text: "Buy milk".into(), due: None, project_id: None }, "key")).unwrap().unwrap();
+        let to_default = run(source.add(&secret, NewTask { text: "Buy milk".into(), due: None, project_id: None, ..NewTask::default() }, "key")).unwrap().unwrap();
         assert_eq!(to_default.project_id.as_deref(), Some("l1"));
         // No link and no list known: the task is added, but cannot be placed.
-        assert_eq!(run(source.add(&secret, NewTask { text: "No link".into(), due: None, project_id: None }, "key")).unwrap(), None);
+        assert_eq!(run(source.add(&secret, NewTask { text: "No link".into(), due: None, project_id: None, ..NewTask::default() }, "key")).unwrap(), None);
         let sent: Vec<_> = script.sent().into_iter().filter(|sent| sent.method == Method::Post && sent.path.starts_with(L)).collect();
         assert_eq!(sent[0].json, Some(json!({ "title": "Buy milk", "due": "2026-11-13T00:00:00.000Z" })));
         assert_eq!(sent[1].path, "/tasks/v1/lists/@default/tasks");
         assert_eq!(sent[1].json, Some(json!({ "title": "Buy milk" })));
-        assert!(matches!(run(source.add(&secret, NewTask { text: "x".repeat(1_025), due: None, project_id: None }, "key")), Err(ApiError::Rejected { status: 400, .. })));
+        assert!(matches!(run(source.add(&secret, NewTask { text: "x".repeat(1_025), due: None, project_id: None, ..NewTask::default() }, "key")), Err(ApiError::Rejected { status: 400, .. })));
         // The task added lately is known to the index, for its link.
         assert_eq!(source.task_link("n1", false).unwrap(), "https://tasks.google.com/task/n1");
+    }
+
+    #[test]
+    fn a_priority_and_labels_are_left_out_of_what_google_tasks_is_sent() {
+        let script = Script::new().on(Method::Post, "/tasks/v1/lists/@default/tasks", vec![script::ok(item("n1", "Buy milk")), script::ok(item("n2", "Buy milk"))]);
+        let (source, script, secret) = source(script);
+        let _ = run(source.add(&secret, NewTask { text: "Buy milk".into(), ..NewTask::default() }, "key"));
+        let _ = run(source.add(&secret, NewTask { text: "Buy milk".into(), priority: Some(4), labels: vec!["home".into()], ..NewTask::default() }, "key"));
+        let sent: Vec<_> = script.sent().into_iter().filter(|sent| sent.method == Method::Post && sent.path.starts_with(L)).collect();
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0].json, Some(json!({ "title": "Buy milk" })));
+        assert_eq!(sent[1].json, sent[0].json);
     }
 
     #[test]
@@ -1097,7 +1110,7 @@ mod tests {
         let (source, script, secret) = source(script);
         let since = crate::source::model::parse_instant("2026-11-12T09:41:30Z").unwrap();
         let known: HashSet<String> = ["n-known".to_string()].into();
-        let to_l2 = NewTask { text: " Buy milk ".into(), due: None, project_id: Some("l2".into()) };
+        let to_l2 = NewTask { text: " Buy milk ".into(), due: None, project_id: Some("l2".into()), ..NewTask::default() };
 
         // The one updated last that is not known, over two pages; kept in the index for its link.
         let found = run(source.find_added(&secret, &to_l2, since, &known)).unwrap().unwrap();
@@ -1110,7 +1123,7 @@ mod tests {
         assert!(matches!(run(source.find_added(&secret, &to_l2, since, &known)), Err(ApiError::Server(_))));
 
         // No list named: Google's default one, as the add does, and the list from the task's own link.
-        let to_default = NewTask { text: "Buy milk".into(), due: None, project_id: Some("  ".into()) };
+        let to_default = NewTask { text: "Buy milk".into(), due: None, project_id: Some("  ".into()), ..NewTask::default() };
         let found = run(source.find_added(&secret, &to_default, since, &HashSet::new())).unwrap().unwrap();
         assert_eq!((found.id.as_str(), found.project_id.as_deref()), ("n-mine", Some("l1")));
         assert_eq!(api(&script).last().unwrap(), &format!("Get {L}lists/@default/tasks?{query}"));
@@ -1118,7 +1131,7 @@ mod tests {
 
         // An add refused before it is sent made nothing: nothing is asked.
         let asked = api(&script).len();
-        for refused in [NewTask { text: "Buy milk".into(), due: None, project_id: Some("a list".into()) }, NewTask { text: "x".repeat(1_025), due: None, project_id: None }] {
+        for refused in [NewTask { text: "Buy milk".into(), due: None, project_id: Some("a list".into()), ..NewTask::default() }, NewTask { text: "x".repeat(1_025), due: None, project_id: None, ..NewTask::default() }] {
             assert_eq!(run(source.find_added(&secret, &refused, since, &HashSet::new())).unwrap(), None);
         }
         assert_eq!(api(&script).len(), asked);
@@ -1126,7 +1139,7 @@ mod tests {
 
     #[test]
     fn looking_for_a_lost_add_needs_tasks_allowed_and_a_connection() {
-        let task = NewTask { text: "Buy milk".into(), due: None, project_id: None };
+        let task = NewTask { text: "Buy milk".into(), due: None, project_id: None, ..NewTask::default() };
         let (calendar_only, script, secret) = source_with(Script::new(), CALENDAR_LIST_SCOPE);
         assert!(matches!(run(calendar_only.find_added(&secret, &task, 0, &HashSet::new())), Err(ApiError::Setup(_))));
         assert!(script.sent().is_empty());

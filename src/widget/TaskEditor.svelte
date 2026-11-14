@@ -119,7 +119,7 @@
   </div>
   {/if}
 
-  {#if caps.projects}
+  {#if caps.projects && caps.moveTasks}
   <div class="field">
     <span class="label">Project</span>
     <div class="control">

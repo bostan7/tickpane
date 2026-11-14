@@ -14,6 +14,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use crate::geometry::{self, Placement, SavedGeometry};
 use crate::hotkey;
 use crate::skins;
+use crate::source::markdown::MarkdownOptions;
 use crate::source::notion::NotionMapping;
 use crate::source::SourceKind;
 
@@ -117,6 +118,27 @@ pub struct Settings {
     /// What Tickpane keeps about Google that is not secret.
     #[serde(deserialize_with = "google_or_default")]
     pub google: GoogleSettings,
+    /// The Markdown notes' options (the folder itself is not here: it is the
+    /// source's secret, in `local-sources.json`).
+    #[serde(deserialize_with = "markdown_or_default")]
+    pub markdown: MarkdownOptions,
+    /// Quick add reads dates, priorities, projects and labels out of the text
+    /// for a source that does not read it itself; off, the text is the name.
+    #[serde(deserialize_with = "on_unless_off")]
+    pub parse_add_text: bool,
+}
+
+/// Markdown options that cannot be read at all are the defaults; a field
+/// that cannot be read is its default, the others stay.
+fn markdown_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MarkdownOptions, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
+}
+
+/// Anything but `false` is on: the switch is on unless the user turned it off.
+fn on_unless_off<'de, D: Deserializer<'de>>(deserializer: D) -> Result<bool, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| value.as_bool()).unwrap_or(true))
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -241,6 +263,8 @@ impl Default for Settings {
             source: SourceKind::Todoist,
             notion: NotionSettings::default(),
             google: GoogleSettings::default(),
+            markdown: MarkdownOptions::default(),
+            parse_add_text: true,
         }
     }
 }
@@ -748,5 +772,34 @@ mod tests {
         assert!(load(&path).problem.is_some());
         assert!(folder.join("settings.unreadable-3.json").exists());
         let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_markdown_options_and_the_add_text_switch_read_from_old_and_odd_files() {
+        // A file from before them: the defaults, with the switch on.
+        let old: Settings = serde_json::from_str(r#"{"locked":true}"#).unwrap();
+        assert_eq!(old.markdown, MarkdownOptions::default());
+        assert_eq!(old.markdown.inbox, "Tickpane.md");
+        assert!(old.parse_add_text);
+        // Turned off, and options set; they write back as camelCase.
+        let set: Settings = serde_json::from_str(
+            r##"{"parseAddText":false,"markdown":{"inbox":"Inbox/Tasks.md","heading":"Tasks","ignore":["Archive/"],"tagFilter":"#task"}}"##,
+        )
+        .unwrap();
+        assert!(!set.parse_add_text);
+        assert_eq!(set.markdown.inbox, "Inbox/Tasks.md");
+        assert_eq!(set.markdown.tag_filter, "#task");
+        let text = serde_json::to_value(&set).unwrap();
+        assert_eq!(text["parseAddText"], false);
+        assert_eq!(text["markdown"]["tagFilter"], "#task");
+        assert_eq!(text["markdown"]["ignore"], serde_json::json!(["Archive/"]));
+        // A field that cannot be read is its default; the others stay.
+        let odd: Settings = serde_json::from_str(r#"{"parseAddText":"yes","markdown":{"inbox":7,"heading":"Inbox","ignore":"Archive"}}"#).unwrap();
+        assert!(odd.parse_add_text);
+        assert_eq!((odd.markdown.inbox.as_str(), odd.markdown.heading.as_str()), ("", "Inbox"));
+        assert!(odd.markdown.ignore.is_empty());
+        let worse: Settings = serde_json::from_str(r#"{"locked":true,"markdown":"nonsense"}"#).unwrap();
+        assert!(worse.locked);
+        assert_eq!(worse.markdown, MarkdownOptions::default());
     }
 }

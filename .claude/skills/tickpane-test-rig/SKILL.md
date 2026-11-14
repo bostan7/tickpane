@@ -176,3 +176,54 @@ $a = @{ hDefKey = [uint32]2147483649
   injected input.
 - Finally, use WMI to confirm that the real Run value, the uninstall entry and
   the token entry's name are as they were before.
+
+## 6. Markdown notes (M14)
+
+The Markdown source reads and WRITES a folder of `.md` files. It must never
+be tested on the user's real notes, vaults, OneDrive or documents: do not
+read, list or open them by any route. Tests use generated vaults only.
+
+- **The root.** `tools\rig.ps1 start` creates `<checkout>\.tickpane-test\vaults`
+  and passes it to the copy, and to the copy only, as
+  `TICKPANE_MARKDOWN_ROOT` (`rig.ps1 env` and `status` print it). In a mock
+  run the Markdown source opens only folders inside it. **Never point a copy
+  at a folder outside `.tickpane-test\vaults`** (not by editing the variable,
+  not by typing another path in the folder chooser).
+- **Making vaults.** `node tools/make-test-vault.mjs <basic|odd|recurring|huge|all>... [--pristine] [--force] [--root <dir>]`.
+  Each vault has a `README-vault.md` with what every file tests and the counts
+  Tickpane should show (the README is a note without tasks).
+  - `basic`: Obsidian-like (`.obsidian`, `.trash`, `.git` hidden), headings,
+    subtasks, every Tasks emoji and priority, tags, Dataview fields, statuses,
+    list markers, callouts, code fences, `Templates/`, a `#task` mix, the
+    `Tickpane.md` inbox, Romanian text, the same file name twice.
+  - `odd`: byte-level oddities, one per file (CRLF, mixed, CR only, BOM, no
+    final newline, trailing spaces and tabs, a 200,000-character line, 0 bytes,
+    Latin-1, UTF-16, 9 MB, `NOTE.MD`, a folder called `x.md`, duplicate lines,
+    a read-only file, a junction `link-outside` to `outside-target` beside it).
+  - `recurring`: every supported repeat rule x due/scheduled/start/all three
+    x plain/`when done`, unsupported rules, a repeat with no date; the README
+    lists the next dates the generator expects.
+  - `huge`: 5,000 notes with about 25,000 tasks and 2,000 notes without tasks
+    (about 15 to 30 s to write, mostly the file system).
+  Dates are relative to the day of generation, so regenerate (`--force`) on a
+  new day. `--pristine` writes the identical copy `<name>.pristine` next to
+  it. A vault is never overwritten without `--force`.
+- **Proving a write.** After the test, compare the vault with its pristine
+  copy: `node tools/vault-diff.mjs .tickpane-test\vaults\basic.pristine .tickpane-test\vaults\basic`
+  (`--json` for a machine-readable result). It shows added and removed files,
+  every changed line with CR (`␍`), BOM (`⟨BOM⟩`), trailing spaces (`·`) and
+  tabs (`→`) visible, and the summary "N files changed, M lines changed, K lines
+  added, J removed" with whether any line ending or BOM changed. Exit 0 =
+  identical, 1 = different. A correct single-task edit changes exactly one line
+  (a repeating completion: one changed line and one added), no line ending,
+  no BOM. The same tool compares `.pristine` copies of the other vaults.
+- **A locked file** (Obsidian or a sync client has the note open):
+  `pwsh -NoProfile -File tools\lock-file.ps1 -Path .tickpane-test\vaults\basic\Tickpane.md -Seconds 20 -Share None`
+  in the background; it prints `LOCKED` and `RELEASED` times. `-Share None`
+  blocks reads and writes, `-Share Read` blocks writes only. Tickpane's write
+  must fail without changing a byte and be retried after `RELEASED`. It only
+  accepts files inside `.tickpane-test\`.
+- **Cleanup.** `rig.ps1 stop -Clean` keeps the vaults. `rig.ps1 stop -CleanVaults`
+  deletes `.tickpane-test\vaults` (junctions removed as links, never followed).
+  The read-only file and the junction need those; do not delete the folder by
+  other means.

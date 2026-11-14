@@ -252,9 +252,9 @@ fn google_mock_end_to_end() {
     }
 
     // Adding: to the chosen list, or Google's default one.
-    let added = run(source.add(&secret, NewTask { text: "Book the venue".into(), due: Some(day("2026-12-03")), project_id: Some(work.clone()) }, "key")).unwrap().unwrap();
+    let added = run(source.add(&secret, NewTask { text: "Book the venue".into(), due: Some(day("2026-12-03")), project_id: Some(work.clone()), ..NewTask::default() }, "key")).unwrap().unwrap();
     assert_eq!((added.project_id.as_deref(), added.due.as_ref().map(|due| due.date.as_str())), (Some(work.as_str()), Some("2026-12-03")));
-    let plain = run(source.add(&secret, NewTask { text: "Buy stamps".into(), due: None, project_id: None }, "key")).unwrap().unwrap();
+    let plain = run(source.add(&secret, NewTask { text: "Buy stamps".into(), due: None, project_id: None, ..NewTask::default() }, "key")).unwrap().unwrap();
     assert_eq!(plain.project_id.as_deref(), Some(my_tasks.as_str()));
     let state = mock.state();
     assert_eq!(task(&state, "Book the venue")["list"], work.as_str());
@@ -386,7 +386,7 @@ fn google_mock_lost_add() {
     run(source.check(&secret)).unwrap();
 
     let text = "Pick up the parcel";
-    let wanted = NewTask { text: format!("{text} "), due: Some(day("2026-12-05")), project_id: Some(work.clone()) };
+    let wanted = NewTask { text: format!("{text} "), due: Some(day("2026-12-05")), project_id: Some(work.clone()), ..NewTask::default() };
     // The same task added ten minutes before the lost attempt, and a minute and a half before.
     mock.control("clock", &[("offset_ms", "-600000")]);
     let long_ago = run(source.add(&secret, wanted.clone(), "key-1")).unwrap().unwrap().id;
@@ -442,7 +442,7 @@ fn google_mock_lost_add() {
     assert_eq!((done.id.as_str(), done.checked), (lost.as_str(), true));
 
     // An add to no list in particular: looked for in Google's default list, as it was added there.
-    let plain = NewTask { text: "Buy stamps".into(), due: None, project_id: None };
+    let plain = NewTask { text: "Buy stamps".into(), due: None, project_id: None, ..NewTask::default() };
     let first_try = now_ms();
     mock.control("fail", &[("api", "tasks"), ("mode", "lost"), ("times", "1")]);
     network("the lost add to the default list", run(source.add(&secret, plain.clone(), "key-5")));

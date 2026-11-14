@@ -12,12 +12,12 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.12.0 and
-#                                        0.12.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.14.0 and
+#                                        0.14.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.11.0, commit
-#                                        657b5e3) in a detached git worktree with
+#                                        the user has installed (0.12.0, commit
+#                                        b7595ca) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
@@ -56,12 +56,12 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.12.0',
-    [string]$Second = '0.12.1',
+    [string]$First = '0.14.0',
+    [string]$Second = '0.14.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.11.0',
-    [string]$PreviousCommit = '657b5e3',
+    [string]$Previous = '0.12.0',
+    [string]$PreviousCommit = 'b7595ca',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222

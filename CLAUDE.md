@@ -2,8 +2,9 @@
 
 Tickpane is a Windows 11 desktop to-do widget. It is pinned directly above the
 desktop icons so it never covers the user's windows, and it shows the user's
-tasks from one source at a time (Todoist, Notion or Google Tasks), with Google
-Calendar events read-only beside them. Stack: Tauri 2.11.6 (pinned) + Svelte 5
+tasks from one source at a time (Todoist, Notion, Google Tasks or a folder of
+Markdown notes such as an Obsidian vault), with Google Calendar events
+read-only beside them. Stack: Tauri 2.11.6 (pinned) + Svelte 5
 + TypeScript; Rust 1.89. All service calls are made in Rust. The service is
 the single source of truth; the widget keeps only a cache. Branch `main`
 (plus one worktree branch per milestone during a parallel wave), private
@@ -23,6 +24,12 @@ brief.
   Gmail and Google Calendar connectors. Never open a real Google sign-in page
   from a test. Test against the mocks only (`tools/mock-todoist.mjs`,
   `tools/mock-notion.mjs`, `tools/mock-google.mjs`; see `/tickpane-test-rig`).
+- **Never read or write the user's real notes folders, Obsidian vaults or
+  documents**, by any route (the app, a script, a test, a file tool). Test the
+  Markdown source only with vaults generated into this checkout's git-ignored
+  `.tickpane-test\vaults` (`tools/make-test-vault.mjs`), and prove writes
+  byte for byte with `tools/vault-diff.mjs`. Rust unit tests make their
+  vaults under `.tickpane-test\unit`.
 - **Never ask for or handle a token or a client secret.** Never read out,
   change or delete the Credential Manager entries "Tickpane: Todoist API
   token", "Tickpane: Notion integration token", "Tickpane: Google OAuth
@@ -30,9 +37,11 @@ brief.
   `cmdkey /list` is fine.
 - **Never start a debug build without `TICKPANE_API_BASE`,
   `TICKPANE_NOTION_API_BASE` and `TICKPANE_GOOGLE_API_BASE`** pointing at the
-  mocks. With only some, the sources without a mock refuse every request.
-  Start test copies only with `tools\rig.ps1 start`, which picks this
-  checkout's ports and passes all three.
+  mocks, and `TICKPANE_MARKDOWN_ROOT` pointing at `.tickpane-test\vaults`.
+  With only some, the sources without a mock refuse every request, and a test
+  run without the Markdown root refuses every notes folder (with it, every
+  folder outside it). Start test copies only with `tools\rig.ps1 start`,
+  which picks this checkout's ports and passes all four.
 - **Each checkout's debug build has a test identity of its own**
   (`src-tauri/src/identity.rs`, named by `build.rs`: `main`, or the worktree's
   folder name): identifier `com.bostan7.tickpane.test-<name>`, so its own data
@@ -114,9 +123,16 @@ brief.
   `tools\verify-pinning.ps1`; it must report `directly-above-host=True`.
 - Every service is reached only from Rust. The core (`sync.rs`, `sync/`)
   talks to task services through the `Source` trait (`src-tauri/src/source/`:
-  Todoist, Notion, Google Tasks); Google sign-in is `src-tauri/src/google/`,
-  and Google Calendar's read-only events are `src-tauri/src/calendar.rs`. The
-  pages call Tauri commands. Keep service-specific rules out of `sync/`.
+  Todoist, Notion, Google Tasks, Markdown notes); Google sign-in is
+  `src-tauri/src/google/`, Google Calendar's read-only events are
+  `src-tauri/src/calendar.rs`, and the Markdown notes format, files, index
+  and watcher are `src-tauri/src/markdown/`. The pages call Tauri commands.
+  Keep service-specific rules out of `sync/`.
+- A write to a Markdown note changes only the bytes of the lines it means to
+  change (encoding, BOM, line endings, trailing spaces and every other byte
+  stay), goes through a temp file and `ReplaceFileW`, and is refused when the
+  line cannot be found again unambiguously. The quick-add parser for the
+  sources without their own is `src/lib/parse-add.ts`; Todoist keeps its own.
 - Never log, show or write to a file any token, authorization code, PKCE
   verifier or client secret; they live only in Credential Manager (and access
   tokens only in memory).

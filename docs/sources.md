@@ -26,8 +26,9 @@ shows within a minute.
 
 ## Sources
 
-Tickpane shows the tasks of one source at a time: Todoist, Notion or Google
-Tasks. Choose it in **Settings → Source**, under **Show tasks from**. Choosing
+Tickpane shows the tasks of one source at a time: Todoist, Notion, Google
+Tasks or Markdown notes, a folder of notes such as an Obsidian vault, which
+needs no account (see [Markdown notes and Obsidian](markdown.md)). Choose it in **Settings → Source**, under **Show tasks from**. Choosing
 another one switches the widget to it at once. Any ticked task of the source
 you leave is sent first.
 
@@ -211,20 +212,28 @@ Google account's tasks or calendars. Your OAuth client stays saved. To remove
 it as well, use **Forget client** in Settings, which is only possible while
 you are signed out.
 
+## Using Markdown notes
+
+A folder of Markdown notes, such as an Obsidian vault, is a source with no
+account and no token. In **Settings → Source**, press **Choose your notes
+folder…** on the Markdown notes card. Try it on a copy of your notes first.
+Which lines are read, what a change writes, repeating tasks, the options and
+the safety rules are in [Markdown notes and Obsidian](markdown.md).
+
 ## What each source can do
 
-| | Todoist | Notion | Google Tasks |
-| --- | --- | --- | --- |
-| Projects | Yes | Yes, when the mapping has a project (a select or a relation) | Yes: task lists |
-| Labels and tags | Yes, labels | Yes, when the mapping has tags (a multi-select) | No |
-| Priorities | P1 to P4 | P1 to P4, when the mapping has a priority property: each option gets its level | No |
-| Times of day | Yes | Yes | No: a day only, so no reminders |
-| Repeating tasks | Yes | No | No (repeats made in Google's apps show as ordinary tasks) |
-| Subtasks | Yes | No | Yes, shown; adding them is not possible |
-| Descriptions | Shown when you open a task | Read from the page's text when you open a task, read-only; **Open in Notion** is there too | Notes, shown and editable from the widget; **Open in Google Tasks** is there too |
-| Adding a task | Quick Add: the date, project, priority and labels are read from the text | The name, and a date field (a day and an optional time) | The name, a date field and a **List** chooser |
-| Done today, with Restore | Yes | Yes; the time shown is when the page was last edited, because Notion records no completion time | Yes |
-| Saved filters and filter queries | Yes | No | No |
+| | Todoist | Notion | Google Tasks | Markdown notes |
+| --- | --- | --- | --- | --- |
+| Projects | Yes | Yes, when the mapping has a project (a select or a relation) | Yes: task lists | Yes: a note is a project, a heading is a section; a task cannot be moved to another note from the widget |
+| Labels and tags | Yes, labels | Yes, when the mapping has tags (a multi-select) | No | Yes: `#tags` |
+| Priorities | P1 to P4 | P1 to P4, when the mapping has a priority property: each option gets its level | No | P1 to P4: 🔺 ⏫ 🔼 and none |
+| Times of day | Yes | Yes | No: a day only, so no reminders | No: a day only, so no reminders |
+| Repeating tasks | Yes | No | No (repeats made in Google's apps show as ordinary tasks) | Yes, for the common rules of the Tasks plugin; the rest are refused |
+| Subtasks | Yes | No | Yes, shown; adding them is not possible | Yes, shown: tasks indented under a task; adding them is not possible |
+| Descriptions | Shown when you open a task | Read from the page's text when you open a task, read-only; **Open in Notion** is there too | Notes, shown and editable from the widget; **Open in Google Tasks** is there too | No; **Open in Obsidian** is there |
+| Adding a task | Quick Add: the date, project, priority and labels are read from the text | The name and a date field; Tickpane also reads a day, time, p1 to p4, `#project` and `@label` from the text | The name, a date field and a **List** chooser; Tickpane also reads a day, `#list` and the rest from the text (see [Typing a task](using.md#typing-a-task-dates-priority-project-and-labels)) | A new line in the inbox note, or in the note of the project showing; Tickpane reads a day, p1 to p4 and `#tags` from the text |
+| Done today, with Restore | Yes | Yes; the time shown is when the page was last edited, because Notion records no completion time | Yes | Yes, from the ✅ date on the line |
+| Saved filters and filter queries | Yes | No | No | No |
 
 The widget hides what the chosen source cannot do, so with Notion there are no
 repeat, subtask or filter controls, and no "In Todoist" line. With Google Tasks

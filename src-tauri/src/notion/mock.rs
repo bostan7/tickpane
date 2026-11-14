@@ -250,7 +250,7 @@ fn notion_mock_end_to_end() {
     assert_eq!(page_by_id(&mock.state(), "Tasks", &conference)["props"]["Done"], true);
 
     // Adding.
-    let added = run(source.add(TOKEN, NewTask { text: "Added from Tickpane".into(), due: Some(due(&day(&state, 3))), project_id: Some(project_id("Work")) }, "key")).unwrap().unwrap();
+    let added = run(source.add(TOKEN, NewTask { text: "Added from Tickpane".into(), due: Some(due(&day(&state, 3))), project_id: Some(project_id("Work")), ..NewTask::default() }, "key")).unwrap().unwrap();
     assert_eq!((added.content.as_str(), added.checked, added.project_id.clone()), ("Added from Tickpane", false, Some(project_id("Work"))));
     let held = page(&mock.state(), "Tasks", "Added from Tickpane").clone();
     assert_eq!((held["props"]["Done"].as_bool(), held["props"]["Project"].as_str()), (Some(false), Some("Work")));
@@ -397,7 +397,7 @@ fn notion_mock_lost_add() {
     let full = run(source.sync(TOKEN, FULL_SYNC_TOKEN)).unwrap();
     let home = full.projects.iter().find(|project| project.name == "Home").unwrap().id.clone();
     let text = "Pay the rent";
-    let wanted = NewTask { text: format!(" {text} "), due: Some(due(&day(&state, 1))), project_id: Some(home.clone()) };
+    let wanted = NewTask { text: format!(" {text} "), due: Some(due(&day(&state, 1))), project_id: Some(home.clone()), ..NewTask::default() };
 
     // The same task added by this integration ten minutes before the lost attempt, and a minute and a half before.
     mock.control("clock", &[("offset_ms", "-600000")]);
@@ -450,7 +450,7 @@ fn notion_mock_lost_add() {
     let done = run(source.find_added(TOKEN, &wanted, since, &known)).unwrap().unwrap();
     assert_eq!((done.id.as_str(), done.checked), (lost.as_str(), true));
     // Nothing of another name was made.
-    assert_eq!(run(source.find_added(TOKEN, &NewTask { text: "Pay the gas".into(), due: None, project_id: None }, since, &known)).unwrap(), None);
+    assert_eq!(run(source.find_added(TOKEN, &NewTask { text: "Pay the gas".into(), due: None, project_id: None, ..NewTask::default() }, since, &known)).unwrap(), None);
 
     // Notion cannot be reached at all: every request fails as one that did not get through.
     mock.control("offline", &[("on", "1")]);
