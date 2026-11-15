@@ -3,8 +3,9 @@
   // and one card per service with its token, its state and, for Notion, the
   // database and the mapping. Every action takes effect at once, through the
   // backend, and the state that comes back is what this shows.
-  import { connectSource, disconnectSource, googleSignOut, pickMarkdownFolder, setParseAddText, setSource, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
+  import { connectSource, disconnectSource, googleSignOut, openMarkdownFolder, pickMarkdownFolder, setParseAddText, setSource, useThisPc, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
   import { googleTasksCardNote, SIGN_OUT_TEXT } from "../lib/google";
+  import { testRunNote, THIS_PC_LIMITS, thisPcNote, thisPcPlace } from "../lib/local-start";
   import MarkdownSetup from "./MarkdownSetup.svelte";
   import NotionSetup from "./NotionSetup.svelte";
   import Toggle from "./Toggle.svelte";
@@ -82,6 +83,30 @@
     }
   }
 
+  /** One click: makes the folder on this PC (when it is not there yet), connects it and makes it the source in use. */
+  async function keepOnThisPc(source: SourceInfo) {
+    if (connecting) return;
+    connecting = source.kind;
+    connectErrors[source.kind] = null;
+    notes[source.kind] = null;
+    try {
+      await useThisPc(null);
+    } catch (reason) {
+      connectErrors[source.kind] = messageOf(reason);
+    } finally {
+      connecting = null;
+    }
+  }
+
+  async function openFolder(source: SourceInfo) {
+    connectErrors[source.kind] = null;
+    try {
+      await openMarkdownFolder();
+    } catch (reason) {
+      connectErrors[source.kind] = messageOf(reason);
+    }
+  }
+
   let parseError = $state<string | null>(null);
 
   async function switchParse(on: boolean) {
@@ -141,6 +166,7 @@
         <p class="name">{source.name}</p>
         {#if source.active}<span class="badge">In use</span>{/if}
       </div>
+      {#if markdown}<p class="note quiet">On this PC, no account</p>{/if}
 
       {#if confirming === source.kind}
         <div class="confirm" role="alertdialog" aria-labelledby="confirm-title-{source.kind}" aria-describedby="confirm-text-{source.kind}" use:reveal>
@@ -182,14 +208,30 @@
           {#if signInNote}<p class="note">{signInNote}</p>{/if}
         {:else if markdown}
           {#if !source.connected || rejected(source)}
-            <p class="note quiet">
-              Tickpane reads the <code>- [ ]</code> task lines in the .md files of the folder and its subfolders, and changes only the lines you change. Try it on a copy of your notes first.
+            <p class="note quiet" title={thisPcNote(ui) ?? undefined}>
+              Keep your tasks in a file on this PC, {thisPcPlace(ui)}, that you can open in any text editor. No account needed.
             </p>
+            <div class="choices">
+              <button class="button primary" type="button" disabled={connecting !== null} onclick={() => void keepOnThisPc(source)}>
+                {connecting === source.kind ? "Setting up…" : "Keep my tasks on this PC"}
+              </button>
+              <button class="button" type="button" disabled={connecting !== null} onclick={() => void chooseFolder(source)}>Choose another folder…</button>
+            </div>
+            <p class="note quiet">
+              For an Obsidian vault, or a folder in OneDrive or Dropbox. Tickpane changes only the task lines you change; try it on a copy of your notes first.
+            </p>
+          {:else}
+            <div class="choices">
+              <button class="button" type="button" disabled={connecting !== null} onclick={() => void chooseFolder(source)}>
+                {connecting === source.kind ? "Connecting…" : "Change folder…"}
+              </button>
+              <button class="button" type="button" disabled={connecting !== null} onclick={() => void openFolder(source)}>Open folder</button>
+            </div>
           {/if}
-          <button class="button" type="button" disabled={connecting !== null} onclick={() => void chooseFolder(source)}>
-            {connecting === source.kind ? "Connecting…" : source.connected && !rejected(source) ? "Change folder…" : "Choose your notes folder…"}
-          </button>
-          {#if ui.markdown.testRoot}<p class="note quiet">This test run only opens folders inside {ui.markdown.testRoot}.</p>{/if}
+          {#if ui.markdown.testRoot}<p class="note quiet">{#if !source.connected || rejected(source)}{`${testRunNote(ui.markdown.testRoot)} `}{/if}This test run only opens folders inside {ui.markdown.testRoot}.</p>{/if}
+          <ul class="limits">
+            {#each THIS_PC_LIMITS as limit (limit)}<li>{limit}</li>{/each}
+          </ul>
           {#if connectErrors[source.kind]}<p class="note error" role="alert">{connectErrors[source.kind]}</p>{/if}
         {:else if !source.connected || rejected(source)}
           <form class="token" onsubmit={(event) => void connect(event, source)}>
@@ -286,10 +328,6 @@
 
   .row.switch > :global(:last-child) {
     margin-top: 1px;
-  }
-
-  code {
-    font-family: Consolas, ui-monospace, monospace;
   }
 
   .label {
@@ -455,5 +493,24 @@
 
   .choices .button {
     margin-top: 10px;
+  }
+
+  .button.primary {
+    border-color: transparent;
+    background: var(--accent);
+    font-weight: 600;
+    color: var(--on-accent);
+  }
+
+  .button.primary:hover:not(:disabled) {
+    background: var(--accent);
+    filter: brightness(1.08);
+  }
+
+  .limits {
+    margin: 8px 0 0;
+    padding-left: 16px;
+    font-size: var(--text-size-caption);
+    color: var(--text-3);
   }
 </style>

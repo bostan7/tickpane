@@ -507,6 +507,13 @@ impl SyncEngine {
         }
     }
 
+    /// Whether any source has a secret saved: read for every source at start
+    /// (a secret that could not be read counts as none) and kept up to date by
+    /// connecting and disconnecting. Cheap: nothing is asked of Credential Manager.
+    pub fn any_connected(&self) -> bool {
+        !self.lock().connected.is_empty()
+    }
+
     /// Every source as the pages see it, Todoist first. Cheap: nothing is asked of Credential Manager.
     pub fn source_infos(&self) -> Vec<SourceInfo> {
         let (active, connected, setup) = {

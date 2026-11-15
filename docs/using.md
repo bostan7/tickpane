@@ -2,6 +2,17 @@
 
 [← Back to the README](../README.md)
 
+## The first start
+
+The first time, the widget asks "Where should Tickpane keep your tasks?". **No
+account is needed**: press **Keep my tasks on this PC**. Tickpane makes a
+`Tickpane` folder in your Documents with one text file, `Tickpane.md`, and keeps
+your tasks there. You can open the file in any text editor, such as Notepad.
+Todoist, Notion and Google Tasks are under it, as "Or use an account". An
+existing copy of Tickpane never asks: it opens with the source it had. See
+[On this PC](markdown.md#keeping-your-tasks-on-this-pc) for what it makes and
+its limits (dates only, no times of day).
+
 ## The widget on your desktop
 
 The widget sits on the desktop behind all your windows, at first in the top
@@ -54,7 +65,7 @@ working; see [When you are offline](#when-you-are-offline).
 
 ## Working with tasks
 
-Every change is sent to the source you chose, Todoist, Notion or Google Tasks. The widget shows
+Every change is sent to the source you chose: On this PC, Todoist, Notion or Google Tasks. The widget shows
 the change at once and then corrects itself from the service's answer.
 
 - **Complete**: click the circle in front of a task. The task leaves the list

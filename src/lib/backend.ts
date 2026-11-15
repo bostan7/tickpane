@@ -216,6 +216,8 @@ export interface MarkdownUi {
   folder: string | null;
   /** In a test run, the only folder a notes folder may be inside; null in the real program. */
   testRoot: string | null;
+  /** The folder "On this PC" uses (Documents\Tickpane, or inside the test root in a test run); null when it cannot be known. */
+  thisPcFolder: string | null;
   options: MarkdownOptions;
   /** What is wrong with the options (unreadable ignore patterns, a bad inbox path), as sentences. */
   problems: string[];
@@ -223,6 +225,8 @@ export interface MarkdownUi {
 
 /** Window and preference state. */
 export interface UiState {
+  /** No source has been chosen or connected yet: the connect screen offers the first-start chooser. */
+  chooseSource: boolean;
   /** Position and size are frozen. */
   locked: boolean;
   /** The user has not hidden the widget from the tray. */
@@ -676,6 +680,20 @@ export const setNotionMapping = (mapping: NotionMapping) => invoke<void>("set_no
 
 /** Windows' folder dialog for the notes folder. Resolves to the path chosen, or null when cancelled. Connect it with `connectSource("markdown", path)`. */
 export const pickMarkdownFolder = () => invoke<string | null>("pick_markdown_folder");
+/** What "On this PC" made. Mirrors `ThisPc` in src-tauri/src/main.rs. */
+export interface ThisPc {
+  folder: string;
+  note: string | null;
+  madeFolder: boolean;
+  madeNote: boolean;
+}
+/**
+ * Keeps the tasks on this PC: with null, makes Documents\Tickpane (when it is not there yet) and uses it;
+ * with a folder from the dialog, uses that. Makes Markdown notes the source in use. Rejects with a message for the user.
+ */
+export const useThisPc = (folder: string | null) => invoke<ThisPc>("use_this_pc", { folder });
+/** Opens the connected notes folder in Explorer. Rejects with a message for the user. */
+export const openMarkdownFolder = () => invoke<void>("open_markdown_folder");
 /** Checks and saves the notes options; the next read is a full one if the ignore patterns or the tag changed. Rejects with a message for the user. */
 export const setMarkdownOptions = (options: MarkdownOptions) => invoke<void>("set_markdown_options", { options });
 /** Turns reading the typed text of a new task on or off, for the sources that do not read it. */

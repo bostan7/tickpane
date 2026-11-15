@@ -85,6 +85,8 @@
   } from "../lib/views";
   import AddBox from "./AddBox.svelte";
   import ConnectPanel from "./ConnectPanel.svelte";
+  import SourceChooser from "./SourceChooser.svelte";
+  import { showsChooser } from "../lib/local-start";
   import DoneToday from "./DoneToday.svelte";
   import DropStrip from "./DropStrip.svelte";
   import EventRow from "./EventRow.svelte";
@@ -274,6 +276,10 @@
     return model.total === 0 && !hasEvents ? "empty" : "list";
   });
 
+  /** An account was picked from the first-start chooser in this page session: its own connect screen shows. */
+  let pickedAccount = $state(false);
+  const chooserShown = $derived(!!ui && showsChooser(ui.chooseSource, body, pickedAccount));
+
   const dateLabel = $derived(
     now.toLocaleDateString(undefined, { weekday: "long", day: "numeric", month: "long" }),
   );
@@ -286,6 +292,8 @@
 
   const statusLine = $derived.by((): { tone: "ok" | "warn" | "idle"; text: string } => {
     if (peeking) return { tone: "ok", text: PEEK_HINT };
+    // A first start is unlocked, so the chooser's line comes before the drag hint.
+    if (chooserShown) return { tone: "idle", text: "Choose where to keep your tasks" };
     if (!locked) return { tone: "ok", text: "Drag the header to move, an edge to resize" };
     if (!status) return { tone: "idle", text: "Starting…" };
     if (status.auth !== "ok") return { tone: "idle", text: "Not connected" };
@@ -1312,7 +1320,11 @@
     {:else if showDone && connected && caps.completedToday}
       <DoneToday rows={doneToday} projects={data.projects} note={doneText} {sourceName} onrestore={restore} onclose={() => (showDone = false)} />
     {:else if body === "connect"}
-      <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} pending={status?.pending ?? 0} />
+      {#if ui && chooserShown}
+        <SourceChooser {ui} onpick={() => (pickedAccount = true)} />
+      {:else}
+        <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} pending={status?.pending ?? 0} onback={ui?.chooseSource && pickedAccount ? () => (pickedAccount = false) : undefined} />
+      {/if}
     {:else if body === "list"}
       {#each model.groups as group (group.id)}
         <!-- While a task is dragged, a day's heading takes it (No date's takes its date away). -->

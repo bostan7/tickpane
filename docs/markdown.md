@@ -1,36 +1,83 @@
-# Markdown notes and Obsidian
+# On this PC: Markdown notes and Obsidian
 
 [← Back to the README](../README.md)
 
-Tickpane can show the tasks in a folder of Markdown notes, such as an
-Obsidian vault, as its task source. There is no account and nothing to sign in
-to: you choose a folder. Tickpane reads the task lines in your notes, and when
-you tick, rename or reschedule a task in the widget, it changes that one line in
-the note.
+**No account is needed.** "On this PC" keeps your tasks in a text file on your
+own PC. You do not need Todoist, Notion, Google or Obsidian, and no internet.
+In Settings and in messages this source is called **Markdown notes**.
+
+At first start, Tickpane asks "Where should Tickpane keep your tasks?" and
+"On this PC" is the first choice. Tasks are kept in one text file, `Tickpane.md`,
+in a `Tickpane` folder in your Documents. You can open that file in any text
+editor, such as Notepad. Obsidian is only an option, for people who already use
+it.
+
+Tickpane can also show the tasks in any other folder of Markdown notes, such as
+an Obsidian vault. It reads the task lines in your notes, and when you tick,
+rename or reschedule a task in the widget, it changes that one line in the note.
 
 It reads the format of the Obsidian **Tasks** plugin, so the notes need no
 plugin to work with Tickpane, and a note you change in Tickpane looks the same
 in Obsidian. Any folder of `.md` files works, with or without Obsidian.
 
-> **The first time, use a copy.** Do not point Tickpane at your real vault
-> first. Copy the vault to another folder, or make a new folder with a note or
+> **Using a folder you already have? The first time, use a copy.** This is
+> about choosing another folder, not about "On this PC". Do not point Tickpane at
+> your real vault first. Copy the vault to another folder, or make a new folder with a note or
 > two in it, and choose that. Tickpane is careful with your notes (see
 > [Safety](#safety)), but a copy lets you see exactly what a tick or an edit
 > does before anything touches the notes you care about. When you are happy,
 > choose the real folder instead: **Change folder…**.
 
-## Setting it up
+## Keeping your tasks on this PC
+
+1. At first start the widget asks "Where should Tickpane keep your tasks?". Press
+   **Keep my tasks on this PC**. There is no folder dialog: one click is all.
+2. Tickpane makes a folder named `Tickpane` in your Documents folder, and in it
+   a note, `Tickpane.md`, with two lines of explanation:
+
+   ```
+   Tickpane keeps your tasks in this file. Each task is one line: "- [ ]" marks a task to do and "- [x]" one that is done.
+   You can open and change this file in any text editor, such as Notepad, or open its folder in Obsidian. Tickpane picks up your changes by itself.
+   ```
+
+3. Tickpane uses that folder as its source. New tasks are added at the end of
+   `Tickpane.md`.
+
+Documents is the folder Windows calls Documents. If Windows keeps it in OneDrive,
+the `Tickpane` folder is in OneDrive too.
+
+**An existing folder is used exactly as it is.** If a `Tickpane` folder is in
+your Documents already, Tickpane uses it and makes nothing in it. It never
+overwrites or rewrites an existing folder or note. If there is a *file* named
+`Tickpane` in Documents, Tickpane says so and asks you to choose another folder.
+
+Copies of Tickpane that already had a source before this version open as they
+did and never ask.
+
+### Good to know about On this PC
+
+- **Dates only, no times of day.** So there are no reminders for these tasks.
+- **Each file is a list.** To move a task to another list, move its line in a
+  text editor.
+- **Calendar events still need a Google sign-in.** "On this PC" has no calendar
+  of its own.
+- **To see your tasks on your phone,** keep the folder in OneDrive or Dropbox,
+  and open the file with any Markdown app there.
+
+## Choosing another folder
 
 1. Open **Settings → Source**. On the **Markdown notes** card, press **Choose
-   your notes folder…**. The widget's connect screen has the same button, when
-   Markdown notes is the source.
-2. Pick the folder in the Windows folder dialog. Tickpane reads it at once and
-   the tasks show in the widget.
+   another folder…**. The widget's connect screen and the first-start question
+   have the same button.
+2. Pick the folder in the Windows folder dialog: an Obsidian vault, or a folder in
+   OneDrive or Dropbox. Tickpane reads it at once and the tasks show in the
+   widget.
 3. Under **Show tasks from**, choose **Markdown notes** if it is not the source
-   yet.
+   yet. (The one-click **Keep my tasks on this PC** on the same card makes it the
+   source in use for you.)
 
-**Change folder…** (the same button once a folder is chosen) points Tickpane at
-another folder. **Disconnect…** on the card forgets the folder and the copy of
+Once a folder is connected, the card has **Open folder**, which opens it in
+Explorer, and **Change folder…**, which points Tickpane at another folder. **Disconnect…** on the card forgets the folder and the copy of
 the task lines kept on this PC. Your notes are not touched.
 
 A drive root such as `D:\` is refused, and so is a folder with more than 50,000

@@ -12,18 +12,20 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.15.0 and
-#                                        0.15.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.16.0 and
+#                                        0.16.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.14.0, commit
-#                                        00e2ded) in a detached git worktree with
+#                                        the user has installed (0.15.0, commit
+#                                        eb62d4b) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
 #                                        removes the worktree and its target
-#   tools\installer-tests.ps1            the silent tests: a first install over a
-#                                        copy run from a build folder, an upgrade,
+#   tools\installer-tests.ps1            the silent tests: a truly fresh install (it
+#                                        shows the first-start chooser), a first
+#                                        install over a copy run from a build
+#                                        folder, an upgrade,
 #                                        the startup entry in each state,
 #                                        --remove-token, uninstall, and, once
 #                                        -BuildPrevious has run, an update over
@@ -56,12 +58,12 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.15.0',
-    [string]$Second = '0.15.1',
+    [string]$First = '0.16.0',
+    [string]$Second = '0.16.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.14.0',
-    [string]$PreviousCommit = '00e2ded',
+    [string]$Previous = '0.15.0',
+    [string]$PreviousCommit = 'eb62d4b',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
@@ -579,6 +581,46 @@ function Remove-TestTraces {
     foreach ($dir in $appDir, $oldDir, $defaultDir) { Remove-Item -LiteralPath $dir -Recurse -Force -ErrorAction SilentlyContinue }
 }
 
+# ------------------------------------------------------------------ a truly fresh install
+
+# A first install of $First with no settings, no cache and no token of any
+# source: the first-start chooser shows until a source is connected, and does
+# not come back after that.
+function Test-FreshInstall {
+    Section "A truly fresh install of ${First}: the first-start chooser"
+    Remove-TestTraces
+    Check 'before: no settings, no cache and no mock entries' (-not (Test-Path -LiteralPath $settingsFile) -and -not (Test-Path -LiteralPath $cacheFile) -and (Test-AllMockEntries $false))
+    $code = Invoke-Setup $First "/S /D=$appDir"
+    Check 'the installer finishes' ($code -eq 0) "exit code $code"
+    Test-Installed $First
+    Start-Copy $program 'fresh' -Cdp
+    Wait-Page
+    $ui = Invoke-Backend 'get_ui_state'
+    Check 'the copy uses the mock API and its token entry, with none saved' ($ui.mockApi -and $ui.tokenEntry -eq $tokenEntry -and -not ((Get-CredentialNames) -contains $tokenEntry)) "mockApi $($ui.mockApi), $($ui.tokenEntry)"
+    Check 'a fresh install shows the first-start chooser' ($ui.chooseSource -eq $true) "chooseSource $($ui.chooseSource)"
+    Check 'and no source is connected' (-not $ui.source.connected) "$($ui.source.kind) $($ui.source.connected)"
+    if (Test-Path -LiteralPath $settingsFile) {
+        $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+        Check 'the settings, if written yet, say the source is not chosen' ($settings.sourceChosen -ne $true) "$($settings.sourceChosen)"
+    }
+    $answer = Invoke-Page "window.__TAURI_INTERNALS__.invoke('connect_todoist', { token: 'test-token' }).then(() => 'connected', (error) => 'refused: ' + error)"
+    Check 'connecting it to the mock Todoist works' ($answer -eq 'connected') $answer
+    $ui = Invoke-Backend 'get_ui_state'
+    Check 'once a source is connected the chooser is gone' ($ui.chooseSource -eq $false) "chooseSource $($ui.chooseSource)"
+    Check 'and the settings file says sourceChosen true' (Wait-Until {
+        (Test-Path -LiteralPath $settingsFile) -and ((Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json).sourceChosen -eq $true)
+    } 20)
+    Stop-Copy $program
+    Start-Copy $program 'fresh-again' -Cdp
+    Wait-Page
+    $ui = Invoke-Backend 'get_ui_state'
+    Check 'after a restart the chooser still does not show' ($ui.chooseSource -eq $false -and $ui.source.connected) "chooseSource $($ui.chooseSource), connected $($ui.source.connected)"
+    Stop-Copy $program
+    # What the next section expects: nothing of this one, and the mock token entry.
+    Remove-TestTraces
+    [InstallerTests]::SaveCredential($tokenEntry, 'Todoist', 'test-token')
+}
+
 # ------------------------------------------------------------------ the silent tests
 
 function Test-Silent {
@@ -593,6 +635,7 @@ function Test-Silent {
     Wait-Page
     $ui = Invoke-Backend 'get_ui_state'
     Check 'the copy uses the mock API and its token entry' ($ui.mockApi -and $ui.tokenEntry -eq $tokenEntry) "mockApi $($ui.mockApi), $($ui.tokenEntry)"
+    Check 'with a saved token it never shows the first-start chooser' ($ui.chooseSource -eq $false) "chooseSource $($ui.chooseSource)"
     $startup = Invoke-Backend 'get_autostart'
     Check 'its settings screen says Windows starts it at sign-in' ($startup.state -eq 'on' -and $startup.entry -eq $runValue) "$($startup.state), $($startup.entry)"
     [void](Invoke-Backend 'set_opacity' '{ opacity: 35, keep: true }')
@@ -762,6 +805,7 @@ function Test-Update {
     $google = @($ui.sources | Where-Object { $_.kind -like 'google*' })[0]
     Check 'and Google Tasks is not connected' ($null -ne $google -and -not $google.connected) "$($google.kind) $($google.connected)"
     Check "the settings were kept (opacity 40, program version $($ui.version))" ($ui.opacity -eq 40) $ui.opacity
+    Check 'the updated copy never shows the first-start chooser' ($ui.chooseSource -eq $false) "chooseSource $($ui.chooseSource)"
     # A fresh mock, which knows the same test token.
     Start-Mock
     [void](Invoke-Page "window.__TAURI_INTERNALS__.invoke('refresh').then(() => 'asked')")
@@ -776,7 +820,43 @@ function Test-Update {
     Check 'no Google entry, no Google Tasks cache and no calendar cache were made' (-not ((Get-CredentialNames) -contains $googleTokenEntry) -and -not ((Get-CredentialNames) -contains $googleClientEntry) -and -not (Test-Path -LiteralPath $googleCacheFile) -and -not (Test-Path -LiteralPath $calendarCacheFile))
     $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
     Check "the settings now name Todoist as the source, if they say one" ($null -eq $settings.PSObject.Properties['source'] -or $settings.source -eq 'todoist') "$($settings.source)"
+    Check 'the settings say the source was chosen, or say nothing about it (never "sourceChosen": false)' ($null -eq $settings.PSObject.Properties['sourceChosen'] -or $settings.sourceChosen -eq $true) "$($settings.sourceChosen)"
     Check 'the startup entry still starts the installed program' ((Get-Value $runKey $runValue) -eq "`"$program`"") (Get-Value $runKey $runValue)
+}
+
+# $First over a $Previous copy that was installed and started but never
+# connected: its settings file exists, there is no token. An existing install
+# keeps its screens, so the chooser stays away and the Todoist connect screen
+# shows as before.
+function Test-UpdateUnconnected {
+    $folder = "previous-$Previous"
+    Section "An update from $Previous to $First over a copy that never connected"
+    Remove-TestTraces
+    $code = Invoke-Setup $folder "/S /D=$appDir"
+    Check "the $Previous installer finishes" ($code -eq 0) "exit code $code"
+    Start-Copy $program 'previous-unconnected' -Cdp
+    Wait-Page
+    $ui = Invoke-Backend 'get_ui_state'
+    Check "the $Previous copy is not connected" (-not ((Get-CredentialNames) -contains $tokenEntry) -and -not $ui.source.connected) "$($ui.source.kind) $($ui.source.connected)"
+    [void](Invoke-Backend 'set_opacity' '{ opacity: 42, keep: true }')
+    Check "the $Previous copy has written its settings file" (Wait-Until { Test-Path -LiteralPath $settingsFile } 20)
+    Stop-Copy $program
+    Check 'there is still no token entry' (-not ((Get-CredentialNames) -contains $tokenEntry))
+
+    $code = Invoke-Setup $First '/S'
+    Check "the $First installer finishes over it" ($code -eq 0) "exit code $code"
+    Test-Installed $First
+    Start-Copy $program 'updated-unconnected' -Cdp
+    Wait-Page
+    $ui = Invoke-Backend 'get_ui_state'
+    Check 'the updated copy never shows the first-start chooser: an existing install keeps its screens' ($ui.chooseSource -eq $false) "chooseSource $($ui.chooseSource)"
+    Check 'its source is still Todoist, not connected: the Todoist connect screen as before' ($ui.source.kind -eq 'todoist' -and -not $ui.source.connected) "$($ui.source.kind) $($ui.source.connected)"
+    Check 'its settings are kept (opacity 42)' ($ui.opacity -eq 42) $ui.opacity
+    Stop-Copy $program
+    $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+    Check 'the settings say the source was chosen, or say nothing about it (never "sourceChosen": false)' ($null -eq $settings.PSObject.Properties['sourceChosen'] -or $settings.sourceChosen -eq $true) "$($settings.sourceChosen)"
+    Check 'still no token entry' (-not ((Get-CredentialNames) -contains $tokenEntry))
+    Remove-TestTraces
 }
 
 # ------------------------------------------------------------------ the pages
@@ -1094,9 +1174,11 @@ Start-Mock
 [InstallerTests]::SaveCredential($tokenEntry, 'Todoist', 'test-token')
 try {
     if (-not $PagesOnly) {
+        Test-FreshInstall
         Test-Silent
         if ($hasPrevious) {
             Test-Update
+            Test-UpdateUnconnected
         } else {
             Write-Host ''
             Write-Host "SKIP the update from ${Previous}: no test installer of it; run tools\installer-tests.ps1 -BuildPrevious first."

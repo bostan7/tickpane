@@ -294,7 +294,9 @@ mod tests {
                 test_root: None,
                 options: crate::source::markdown::MarkdownOptions::default(),
                 problems: Vec::new(),
+                this_pc_folder: None,
             },
+            choose_source: false,
         }
     }
 

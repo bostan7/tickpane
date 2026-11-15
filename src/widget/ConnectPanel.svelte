@@ -9,20 +9,22 @@
     onUiState,
     openLink,
     openSettings,
-    pickMarkdownFolder,
     setSource,
     type GoogleStatus,
     type SourceInfo,
     type SourceKind,
+    type UiState,
   } from "../lib/backend";
   import { signInOutcome } from "../lib/google";
   import { waitingForAccount } from "../lib/pending";
+  import LocalStart from "./LocalStart.svelte";
 
   let {
     invalid,
     kind = "todoist",
     others = [],
     pending = 0,
+    onback,
   }: {
     /** The service rejected a token that used to work, as opposed to none being saved yet. */
     invalid: boolean;
@@ -32,13 +34,15 @@
     others?: SourceInfo[];
     /** Changes made earlier that wait to be sent: they go to the account connected here. */
     pending?: number;
+    /** Back to the first-start chooser; given only while the chooser is pending. */
+    onback?: () => void;
   } = $props();
 
   const notion = $derived(kind === "notion");
   const google = $derived(kind === "googletasks");
   const markdown = $derived(kind === "markdown");
-  /** In a test run, the folder a notes folder must be inside; null in the real program. */
-  let testRoot = $state<string | null>(null);
+  /** The window state, for the place "On this PC" uses and the test run's folder. */
+  let ui = $state<UiState | null>(null);
 
   /** The Google sign-in as the backend last said, read here so that the widget needs no prop for it. */
   let googleStatus = $state<GoogleStatus | null>(null);
@@ -54,14 +58,14 @@
     keep(
       onUiState((next) => {
         googleStatus = next.google;
-        testRoot = next.markdown?.testRoot ?? null;
+        ui = next;
       }),
     );
     getUiState().then(
       // Unless an update has already come in, which is newer.
       (initial) => {
         googleStatus ??= initial.google;
-        testRoot ??= initial.markdown?.testRoot ?? null;
+        ui ??= initial;
       },
       (reason) => console.error("could not read the window state", reason),
     );
@@ -97,25 +101,6 @@
       await connectSource(kind, token);
       token = "";
       connectedNow = true;
-    } catch (reason) {
-      error = typeof reason === "string" ? reason : "Something went wrong. Try again.";
-    } finally {
-      busy = false;
-    }
-  }
-
-  /** The folder dialog, then the connection: the folder takes the place of a token. */
-  async function chooseFolder() {
-    if (busy) return;
-    busy = true;
-    error = null;
-    try {
-      const folder = await pickMarkdownFolder();
-      // Cancelled: nothing to say. On success the backend switches the widget to the task list.
-      if (folder !== null) {
-        await connectSource("markdown", folder);
-        connectedNow = true;
-      }
     } catch (reason) {
       error = typeof reason === "string" ? reason : "Something went wrong. Try again.";
     } finally {
@@ -172,6 +157,9 @@
 </script>
 
 <form class="connect" onsubmit={google || markdown ? (event) => event.preventDefault() : submit}>
+  {#if onback && ui?.chooseSource}
+    <button class="quiet back" type="button" onclick={onback}>← Other ways to keep tasks</button>
+  {/if}
   <svg width="30" height="30" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
     <circle cx="8" cy="15" r="4.2" />
     <path d="M11 12l8.5-8.5" />
@@ -195,15 +183,8 @@
       <button class="primary" type="button" onclick={() => void signIn()}>Sign in with Google</button>
     {/if}
   {:else if markdown}
-    <h2>{invalid ? "Reconnect your notes folder" : "Connect your notes folder"}</h2>
-    <p class="help">
-      {invalid ? "Tickpane cannot read the saved notes folder. Choose it again." : "Choose the folder that holds your notes."}
-      Tickpane reads the <code>- [ ]</code> task lines in the .md files of the folder and its subfolders, and changes only the lines you change. Try it on a copy of your notes first.
-    </p>
-    <button class="primary" type="button" disabled={busy} onclick={() => void chooseFolder()}>{busy ? "Connecting…" : "Choose your notes folder…"}</button>
-    {#if testRoot}
-      <p class="note">This test run only opens folders inside {testRoot}.</p>
-    {/if}
+    <h2>{invalid ? "Reconnect your notes folder" : "Keep your tasks on this PC"}</h2>
+    <LocalStart {ui} {invalid} />
   {:else if notion}
     <h2>{invalid ? "Reconnect your Notion integration" : "Connect your Notion integration"}</h2>
     <p class="help">
@@ -235,9 +216,9 @@
   {#if pending > 0}
     <p class="help">{waitingForAccount(pending)}</p>
   {/if}
-  <p class="note">{google ? "The sign-in is stored in Windows Credential Manager on this PC." : markdown ? "Your notes stay where they are; Tickpane keeps only a copy of the task lines on this PC." : "The token is stored in Windows Credential Manager on this PC."}</p>
+  <p class="note">{google ? "The sign-in is stored in Windows Credential Manager on this PC." : markdown ? "No account and no internet needed: your tasks stay on this PC, unless you keep the folder in OneDrive or Dropbox." : "The token is stored in Windows Credential Manager on this PC."}</p>
   {#each others as other (other.kind)}
-    <button class="quiet" type="button" disabled={switching || busy || signingIn} onclick={() => void useOther(other)}>Use {other.name} instead</button>
+    <button class="quiet" type="button" disabled={switching || busy || signingIn} onclick={() => void useOther(other)}>{other.kind === "markdown" ? "Keep tasks on this PC instead" : `Use ${other.name} instead`}</button>
   {/each}
 </form>
 
@@ -337,8 +318,8 @@
     opacity: 0.45;
   }
 
-  code {
-    font-family: Consolas, ui-monospace, monospace;
+  .back {
+    align-self: flex-start;
   }
 
   .note {

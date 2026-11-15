@@ -33,15 +33,19 @@ the settings leaves them out too. Tickpane has no telemetry: it sends no
 usage data, no crash report and no log anywhere. A backup file never holds a
 token, a sign-in or the Google client ID and secret.
 
-### Markdown notes
+### Markdown notes (On this PC)
 
-With [Markdown notes](markdown.md) as the source there is no account and no
-token. Tickpane reads and writes only inside the folder you chose, and nothing
-leaves your PC.
+With [Markdown notes](markdown.md), "On this PC", as the source there is no
+account and no token, and no internet is needed. Tickpane reads and writes only
+inside the folder you chose, and your tasks never leave your PC, unless you keep
+that folder in OneDrive or Dropbox: then that service syncs the folder, not
+Tickpane. The one-click choice makes `Tickpane\Tickpane.md` in your Documents
+folder (which Windows may keep in OneDrive). An existing folder or note is never
+overwritten.
 
 | What | Where |
 | --- | --- |
-| The folder you chose (a path, not secret) | `%APPDATA%\com.bostan7.tickpane\local-sources.json`, beside `settings.json`. It is not in Credential Manager |
+| The folder you chose, or the one "On this PC" made (a path, not secret) | `%APPDATA%\com.bostan7.tickpane\local-sources.json`, beside `settings.json`. It is not in Credential Manager |
 | The note options (inbox note, heading, skip patterns, tag) | `settings.json` |
 | A copy of the task lines last read, for offline use and for "done today" | `%LOCALAPPDATA%\com.bostan7.tickpane\cache-markdown.json` |
 | The index of the notes: for each note its size and modification time, its tasks with their ids, line numbers and line text, and the latest changes applied | `%LOCALAPPDATA%\com.bostan7.tickpane\markdown-index.json` |

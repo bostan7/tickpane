@@ -126,6 +126,21 @@ pub struct Settings {
     /// for a source that does not read it itself; off, the text is the name.
     #[serde(deserialize_with = "on_unless_off")]
     pub parse_add_text: bool,
+    /// Where the tasks are kept has been chosen: a source was connected once,
+    /// or this install is from before there was a choice. A file without it
+    /// (written by 0.15.0 or earlier) is an existing install, so anything but
+    /// `false` is true. Only a first start that has not chosen yet has it
+    /// false (`chosen_at_start`), and the widget offers its chooser then.
+    /// Never in a backup (backup.rs).
+    #[serde(deserialize_with = "on_unless_off")]
+    pub source_chosen: bool,
+}
+
+/// Whether where the tasks are kept counts as chosen at this start: a source
+/// with a saved secret always does; else what the settings file said, and a
+/// first run (no settings file) has not chosen.
+pub fn chosen_at_start(first_run: bool, chosen_in_file: bool, any_connected: bool) -> bool {
+    any_connected || (!first_run && chosen_in_file)
 }
 
 /// Markdown options that cannot be read at all are the defaults; a field
@@ -265,6 +280,9 @@ impl Default for Settings {
             google: GoogleSettings::default(),
             markdown: MarkdownOptions::default(),
             parse_add_text: true,
+            // The defaults stand in for an unreadable file too, which is an
+            // existing install's; a first run is settled by `chosen_at_start`.
+            source_chosen: true,
         }
     }
 }
@@ -802,5 +820,59 @@ mod tests {
         let worse: Settings = serde_json::from_str(r#"{"locked":true,"markdown":"nonsense"}"#).unwrap();
         assert!(worse.locked);
         assert_eq!(worse.markdown, MarkdownOptions::default());
+    }
+
+    #[test]
+    fn a_file_without_the_source_choice_is_an_existing_install_and_only_false_is_not_chosen() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        // What 0.15.0 and earlier wrote: no such field, so the choice was made long ago.
+        let old = read(r#"{"locked":true,"source":"notion"}"#);
+        assert!(old.source_chosen);
+        assert!(old.locked && old.source == SourceKind::Notion);
+        assert!(!read(r#"{"sourceChosen":false}"#).source_chosen);
+        assert!(read(r#"{"sourceChosen":true}"#).source_chosen);
+        // Odd values: chosen, and nothing else is lost.
+        for odd in ["null", "0", r#""false""#, "[]", r#"{"chosen":false}"#] {
+            let settings = read(&format!(r#"{{"locked":true,"sourceChosen":{odd}}}"#));
+            assert!(settings.source_chosen, "{odd}");
+            assert!(settings.locked, "{odd}");
+        }
+        // The defaults, which also stand in for an unreadable file, count as chosen.
+        assert!(Settings::default().source_chosen);
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(written.contains(r#""sourceChosen":true"#), "{written}");
+    }
+
+    #[test]
+    fn a_first_run_that_has_not_chosen_yet_is_saved_and_read_back_as_not_chosen() {
+        let folder = scratch("chosen");
+        let path = folder.join("settings.json");
+        let first = Settings { source_chosen: false, ..Settings::default() };
+        save(&path, &first).unwrap();
+        let loaded = load(&path);
+        assert!(loaded.problem.is_none());
+        assert!(!loaded.settings.source_chosen);
+        assert!(fs::read_to_string(&path).unwrap().contains(r#""sourceChosen": false"#));
+        let _ = fs::remove_dir_all(&folder);
+    }
+
+    #[test]
+    fn the_chooser_waits_only_for_a_start_with_no_secret_and_no_choice_in_a_file() {
+        // (first run, chosen in the file, any source connected) → chosen
+        let table = [
+            (true, true, true, true),
+            (true, true, false, false),
+            (true, false, true, true),
+            (true, false, false, false),
+            (false, true, true, true),
+            (false, true, false, true),
+            (false, false, true, true),
+            (false, false, false, false),
+        ];
+        for (first_run, in_file, connected, chosen) in table {
+            assert_eq!(chosen_at_start(first_run, in_file, connected), chosen, "{first_run} {in_file} {connected}");
+        }
+        // A first run starts from the defaults, which say chosen: the file is not there to say so.
+        assert!(!chosen_at_start(true, Settings::default().source_chosen, false));
     }
 }

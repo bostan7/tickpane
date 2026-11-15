@@ -384,8 +384,31 @@ fn an_export_holds_no_token_client_or_secret() {
         assert!(!text.contains(word), "{word}");
     }
     // And every settings field is one the reader knows: nothing is written that is not looked at.
-    let known: BTreeSet<&str> = FIELDS.iter().map(|(key, _)| *key).chain(QUIET_KEYS).collect();
+    let known: BTreeSet<&str> = FIELDS.iter().map(|(key, _)| *key).chain(QUIET_KEYS).filter(|key| !NOT_EXPORTED.contains(key)).collect();
     assert_eq!(known, allowed.into_iter().collect::<BTreeSet<_>>());
+    // What the settings file has besides: the fields an export leaves out, each one the reader passes over.
+    let file: BTreeSet<String> = serde_json::to_value(custom()).unwrap().as_object().unwrap().keys().cloned().collect();
+    let left_out: Vec<&str> = file.iter().map(String::as_str).filter(|key| !allowed.contains(key)).collect();
+    assert_eq!(left_out, NOT_EXPORTED);
+    assert!(NOT_EXPORTED.iter().all(|key| QUIET_KEYS.contains(key)));
+}
+
+#[test]
+fn whether_a_first_start_has_chosen_is_never_exported_or_restored() {
+    // Not chosen yet here: the export does not carry that to another install.
+    let current = Settings { source_chosen: false, ..custom() };
+    let document = export_document(&current, Vec::new(), SystemTime::now());
+    assert!(document["settings"].get("sourceChosen").is_none());
+    assert!(!serde_json::to_string(&document).unwrap().contains("sourceChosen"));
+    // A file that has it anyway (edited by hand): read, never restored, no word.
+    for value in [json!(true), json!(false), json!("odd")] {
+        let checked = read(json!({ "sourceChosen": value, "opacity": 50 }), json!([]));
+        assert!(!checked.merged(&current).source_chosen, "{value}");
+        assert!(checked.merged(&Settings::default()).source_chosen, "{value}");
+        let shown = preview_of(&current, &checked);
+        assert!(shown.ignored.is_empty(), "{value}: {:?}", shown.ignored);
+        assert_eq!(shown.changes.len(), 1, "{value}");
+    }
 }
 
 #[test]

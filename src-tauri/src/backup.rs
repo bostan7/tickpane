@@ -164,7 +164,12 @@ const FIELDS: [(&str, &str); 16] = [
     ("parseAddText", "Reading the add text"),
 ];
 /// Keys the file may hold that are read but never restored, without a word.
-const QUIET_KEYS: [&str; 3] = ["source", "visible", "collapsedGroups"];
+/// `sourceChosen` (whether a first start has chosen where the tasks are kept)
+/// belongs to this install alone: an export leaves it out (`NOT_EXPORTED`),
+/// and one in a file is passed over.
+const QUIET_KEYS: [&str; 4] = ["source", "visible", "collapsedGroups", "sourceChosen"];
+/// Settings fields an export never writes.
+const NOT_EXPORTED: [&str; 1] = ["sourceChosen"];
 
 /// Checks the bytes of a backup file. The error is a sentence for the user.
 pub fn read_untrusted(bytes: &[u8]) -> Result<Checked, String> {
@@ -646,6 +651,12 @@ fn calendars_pair(from: &Settings, to: &Settings) -> (String, String) {
 /// skin that passes the checker.
 pub fn export_document(settings: &Settings, skins: Vec<(String, Value)>, now: SystemTime) -> Value {
     let skins: Vec<Value> = skins.into_iter().map(|(file, content)| json!({ "file": file, "content": content })).collect();
+    let mut settings = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+    if let Some(fields) = settings.as_object_mut() {
+        for key in NOT_EXPORTED {
+            fields.remove(key);
+        }
+    }
     json!({
         "format": FORMAT,
         "version": VERSION,

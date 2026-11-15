@@ -1,10 +1,20 @@
-# Sources: Todoist, Notion and Google
+# Sources: On this PC, Todoist, Notion and Google
 
 [← Back to the README](../README.md)
 
+## Choosing a source
+
+**No account is needed.** The first time Tickpane starts, the widget asks "Where
+should Tickpane keep your tasks?". **On this PC** is the first choice: press
+**Keep my tasks on this PC** and Tickpane keeps your tasks in a text file on this
+PC (see [On this PC](#using-markdown-notes-on-this-pc)). Todoist, Notion and
+Google Tasks are offered under it as accounts, under "Or use an account". A
+copy of Tickpane that already had a source, for example after an update from an
+earlier version, opens as before and never asks.
+
 ## Connecting your Todoist account
 
-The first time, with Todoist as the source, the widget asks for your Todoist API
+With Todoist as the source, the widget asks for your Todoist API
 token. To use Notion instead, see [Using Notion](#using-notion). To use Google
 Tasks, the widget's connect screen says "Sign in to Google" with a button
 **Sign in with Google**, or see [Using Google](#using-google-tasks-and-calendar).
@@ -27,8 +37,9 @@ shows within a minute.
 ## Sources
 
 Tickpane shows the tasks of one source at a time: Todoist, Notion, Google
-Tasks or Markdown notes, a folder of notes such as an Obsidian vault, which
-needs no account (see [Markdown notes and Obsidian](markdown.md)). Choose it in **Settings → Source**, under **Show tasks from**. Choosing
+Tasks or Markdown notes, which is "On this PC": a text file or a folder of notes
+(such as an Obsidian vault) that needs no account (see
+[On this PC: Markdown notes and Obsidian](markdown.md)). Choose it in **Settings → Source**, under **Show tasks from**. Choosing
 another one switches the widget to it at once. Any ticked task of the source
 you leave is sent first.
 
@@ -212,17 +223,22 @@ Google account's tasks or calendars. Your OAuth client stays saved. To remove
 it as well, use **Forget client** in Settings, which is only possible while
 you are signed out.
 
-## Using Markdown notes
+## Using Markdown notes (On this PC)
 
-A folder of Markdown notes, such as an Obsidian vault, is a source with no
-account and no token. In **Settings → Source**, press **Choose your notes
-folder…** on the Markdown notes card. Try it on a copy of your notes first.
+"On this PC" is a source with no account and no token. In **Settings → Source**,
+press **Keep my tasks on this PC** on the Markdown notes card. Tickpane makes a
+`Tickpane` folder in your Documents with `Tickpane.md` in it, and uses it as the
+source. Any text editor, such as Notepad, opens that file; Obsidian is only an
+option. If the folder is there already, it is used as it is and never
+overwritten. To use another folder instead, such as an Obsidian vault or a
+folder in OneDrive or Dropbox, press **Choose another folder…**, and try it on a
+copy of your notes first. It has dates only, no times of day.
 Which lines are read, what a change writes, repeating tasks, the options and
 the safety rules are in [Markdown notes and Obsidian](markdown.md).
 
 ## What each source can do
 
-| | Todoist | Notion | Google Tasks | Markdown notes |
+| | Todoist | Notion | Google Tasks | Markdown notes (On this PC) |
 | --- | --- | --- | --- | --- |
 | Projects | Yes | Yes, when the mapping has a project (a select or a relation) | Yes: task lists | Yes: a note is a project, a heading is a section; a task cannot be moved to another note from the widget |
 | Labels and tags | Yes, labels | Yes, when the mapping has tags (a multi-select) | No | Yes: `#tags` |

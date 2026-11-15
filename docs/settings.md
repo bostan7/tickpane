@@ -58,13 +58,20 @@ settings" in the taskbar.
   setup guide, docs/sources.md on Tickpane’s GitHub page, walks you through
   it." See
   [Using Google](sources.md#using-google-tasks-and-calendar).
-- **Source**: chooses Todoist, Notion or Google Tasks under **Show tasks from**,
-  and has a card for each: the entry in Credential Manager that holds its token
+- **Source**: chooses Todoist, Notion, Google Tasks or Markdown notes ("On this
+  PC", no account) under **Show tasks from**, and has a card for each: the entry in Credential Manager that holds its token
   or sign-in, **Disconnect…** (see
   [Disconnecting and uninstalling](install.md#disconnecting-and-uninstalling)), and for
   Notion the database and the mapping (see [Using Notion](sources.md#using-notion)). The
   Google Tasks card says "Sign in with Google in the Google section below." while
   you are not signed in. While a source is not connected you can connect it here.
+  The **Markdown notes** card says "On this PC, no account". While it is not
+  connected, **Keep my tasks on this PC** makes the `Tickpane` folder in your
+  Documents with `Tickpane.md` in it (an existing folder is used as it is) and
+  makes it the source in use in one click. **Choose another folder…** picks any
+  other folder instead, such as an Obsidian vault. Once connected, the card
+  also has **Open folder** and **Change folder…**. See
+  [On this PC](markdown.md#keeping-your-tasks-on-this-pc).
 
 ### Several monitors
 

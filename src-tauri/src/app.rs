@@ -16,6 +16,7 @@ use crate::effects::{self, Backdrop, Tint};
 use crate::geometry::{self, Monitor, SavedGeometry};
 use crate::google::{GoogleAuth, GoogleStatus};
 use crate::hotkey::{self, Action, HotkeyEvent, HotkeyStatus};
+use crate::local_start;
 use crate::quick_add;
 use crate::reminders::Reminders;
 use crate::settings::{self, Loaded, Settings, View};
@@ -207,6 +208,9 @@ pub struct UiState {
     pub parse_add_text: bool,
     /// The Markdown notes: the folder, the options and what cannot be read.
     pub markdown: MarkdownUi,
+    /// Where the tasks are kept has not been chosen yet (a first start): the
+    /// widget offers its chooser while it shows its connect screen.
+    pub choose_source: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -226,9 +230,11 @@ pub fn ui_state(app: &AppHandle) -> UiState {
     let source = sources.iter().find(|each| each.active).or(sources.first()).cloned().expect("there is always a source");
     let google = GoogleStatus { calendars: settings.google.calendars.clone(), ..app.state::<Arc<GoogleAuth>>().status() };
     let folder = engine.local_secret(SourceKind::Markdown);
+    // Asked of Windows once a run, without checking the folder (local_start).
+    let this_pc_folder = local_start::shown_folder();
     let markdown = match engine.markdown() {
-        Some(source) => source.ui(folder),
-        None => MarkdownUi { folder, test_root: None, options: settings.markdown.clone(), problems: Vec::new() },
+        Some(source) => MarkdownUi { this_pc_folder, ..source.ui(folder) },
+        None => MarkdownUi { folder, test_root: None, options: settings.markdown.clone(), problems: Vec::new(), this_pc_folder },
     };
     UiState {
         locked: settings.locked,
@@ -262,6 +268,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         google,
         parse_add_text: settings.parse_add_text,
         markdown,
+        choose_source: !settings.source_chosen,
     }
 }
 
@@ -846,7 +853,19 @@ pub fn set_notion_mapping(app: &AppHandle, mapping: NotionMapping) {
 pub fn after_google_sign_in(app: &AppHandle) {
     // The calendar reads its list and the chosen calendars in full, if Calendar was allowed.
     app.state::<CalendarEngine>().signed_in(app);
+    source_connected(app);
     broadcast(app);
+}
+
+/// A source has just been given a secret (connected, signed in, or the
+/// "On this PC" folder): where the tasks are kept counts as chosen from now
+/// on, and the first start's chooser is not offered again. Saved only when
+/// it changes. The caller tells the pages.
+pub fn source_connected(app: &AppHandle) {
+    if app.state::<AppState>().settings().source_chosen {
+        return;
+    }
+    update(app, |settings| settings.source_chosen = true);
 }
 
 /// Google was signed out of (Settings → Google, or Disconnect on the Google

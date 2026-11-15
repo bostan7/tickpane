@@ -4,7 +4,7 @@
 
 ## Installing
 
-Run the setup file, `Tickpane_0.15.0_x64-setup.exe`. It installs Tickpane for
+Run the setup file, `Tickpane_0.16.0_x64-setup.exe`. It installs Tickpane for
 your Windows account only and does not need administrator rights.
 
 1. **Welcome.** The box **Start Tickpane with Windows** decides whether Windows
@@ -24,6 +24,13 @@ your Windows account only and does not need administrator rights.
 4. **Finish.** **Run Tickpane** is ticked; **Create desktop shortcut** is not,
    so tick it if you want one.
 
+**No account is needed to use Tickpane.** When it starts for the first time, the
+widget asks "Where should Tickpane keep your tasks?". Press **Keep my tasks on
+this PC**: Tickpane makes a `Tickpane` folder in your Documents with a text file,
+`Tickpane.md`, and keeps your tasks there. Or choose Todoist, Notion or Google
+Tasks under "Or use an account" (see [Sources](sources.md)). An update over an
+earlier version keeps the source you had and does not ask.
+
 If you used Tickpane before from a folder of its own, such as a build folder,
 the installed copy takes over from it: when the box on the first page is
 ticked, the entry that started the old copy at sign-in now starts the installed
@@ -36,7 +43,7 @@ they are not kept in the program's folder (see
 The setup file is not signed with a code-signing certificate. When it came from
 the internet (a download, an email attachment, a chat, a cloud folder), Windows
 SmartScreen may stop it with a blue window titled "Windows protected your PC".
-Click **More info**, check that the app is `Tickpane_0.15.0_x64-setup.exe` and
+Click **More info**, check that the app is `Tickpane_0.16.0_x64-setup.exe` and
 the publisher "Unknown publisher", and click **Run anyway**. Your browser may
 also ask before it keeps the download. A setup file you built on the same PC is
 not stopped.
@@ -56,7 +63,7 @@ uninstaller; leave its box **Delete the application data** unticked, as it is,
 and press **Uninstall**, then **Close**, and Setup carries on in the same
 folder: the one you chose the first time, which the folder page suggests again.
 
-Setup can also run without its pages: `Tickpane_0.15.0_x64-setup.exe /S`
+Setup can also run without its pages: `Tickpane_0.16.0_x64-setup.exe /S`
 installs into the suggested folder, or the earlier one when updating; start
 with Windows follows the same rule as the box, and it makes no desktop
 shortcut (one made earlier stays). `/D=C:\Some\Folder` (last, without quotes)
@@ -73,6 +80,9 @@ you ticked a moment before is still sent first. For Google Tasks, Disconnect
 signs you out of Google, which also removes the calendar events kept here and
 asks Google to revoke Tickpane's access (see
 [Signing out of Google](sources.md#signing-out-of-google)).
+
+With "On this PC", **Disconnect…** forgets the folder and Tickpane's copy of the
+task lines. Your `Tickpane` folder and its notes stay where they are.
 
 **To uninstall**, open Windows Settings → Apps → Installed apps, find
 Tickpane, and choose **Uninstall** (or right-click Tickpane in the Start menu
@@ -94,7 +104,8 @@ ticked:
   "Tickpane: Google refresh token", and the Google copies of the tasks and events
   are removed with their folder.
 
-Either way nothing changes in Todoist, in Notion or in Google. The uninstaller
+Either way your notes, including `Documents\Tickpane\Tickpane.md`, stay: the
+uninstaller never deletes them. Nothing changes in Todoist, in Notion or in Google. The uninstaller
 does not contact Google, so Tickpane's access stays until you remove it at
 `https://myaccount.google.com/connections`.
 

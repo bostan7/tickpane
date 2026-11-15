@@ -2130,3 +2130,22 @@ fn a_tick_in_a_note_in_use_waits_in_the_queue_and_goes_in_once_the_note_is_free(
         assert!(!rig.cache().join(SourceKind::Markdown.queue_file()).exists());
     });
 }
+
+#[test]
+fn any_connected_follows_the_saved_secrets_of_every_source() {
+    // Nothing saved anywhere: what a first start that has not chosen finds.
+    let none = rig("any-none", SourceKind::Todoist, &[]);
+    assert!(!none.engine().any_connected());
+    // A secret of a source not in use counts too, the notes folder included.
+    let other = rig("any-other", SourceKind::Todoist, &[SourceKind::Markdown]);
+    assert!(other.engine().any_connected());
+    // Connecting counts at once, without a switch; disconnecting the last one undoes it.
+    let (engine, app) = (none.engine(), none.handle());
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, MARKDOWN_SECRET.into()).await.unwrap();
+        assert!(engine.any_connected());
+        assert_eq!(engine.active_kind(), SourceKind::Todoist);
+        engine.disconnect_source(app, SourceKind::Markdown).await.unwrap();
+        assert!(!engine.any_connected());
+    });
+}

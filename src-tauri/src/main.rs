@@ -18,6 +18,7 @@ mod google;
 mod hotkey;
 mod identity;
 mod links;
+mod local_start;
 mod markdown;
 mod notion;
 mod quick_add;
@@ -123,9 +124,70 @@ async fn connect(app: AppHandle, kind: SourceKind, token: String) -> Result<(), 
         return Err("Sign in with Google in Settings → Google.".to_string());
     }
     app.state::<SyncEngine>().connect_source(&app, kind, token).await?;
-    // The pages show which sources are connected.
+    // The pages show which sources are connected; a first start has chosen now.
     let handle = app.clone();
-    app.run_on_main_thread(move || app::broadcast(&handle)).map_err(|error| error.to_string())
+    app.run_on_main_thread(move || {
+        app::source_connected(&handle);
+        app::broadcast(&handle);
+    })
+    .map_err(|error| error.to_string())
+}
+
+/// "On this PC, no account": with no `folder`, makes `Documents\Tickpane`
+/// (inside the test folder in a test run) and its starter note, as
+/// `local_start::prepare` says; with a `folder` from the folder dialog, takes
+/// it as it is. Either way the folder is connected as the Markdown notes,
+/// which become the source in use. The error is a sentence for the user.
+#[tauri::command]
+async fn use_this_pc(app: AppHandle, folder: Option<String>) -> Result<local_start::ThisPc, String> {
+    let this_pc = match folder {
+        Some(folder) => local_start::ThisPc::chosen(folder),
+        None => {
+            let inbox = app.state::<app::AppState>().settings().markdown.inbox;
+            // Windows checks the Documents folder, and the folder is made: off the main thread.
+            let prepared = tauri::async_runtime::spawn_blocking(move || local_start::base().and_then(|base| local_start::prepare(&base, &inbox)))
+                .await
+                .map_err(|_| "Tickpane could not set up the folder just now. Try again.".to_string())??;
+            local_start::ThisPc::from(prepared)
+        }
+    };
+    let engine = app.state::<SyncEngine>();
+    // Checks the folder (inside the test folder in a test run) and saves it.
+    engine.connect_source(&app, SourceKind::Markdown, this_pc.folder.clone()).await?;
+    let switched = engine.set_source(&app, SourceKind::Markdown).await;
+    // The pages are told either way: the folder is connected. Only once it is
+    // also in use has a first start chosen; until then the chooser stays,
+    // with the sentence below, and a second click finishes the switch.
+    let (switched_now, in_use) = (matches!(switched, Ok(true)), switched.is_ok());
+    let handle = app.clone();
+    app.run_on_main_thread(move || {
+        if switched_now {
+            app::after_source_switch(&handle, SourceKind::Markdown);
+        }
+        if in_use {
+            app::source_connected(&handle);
+        }
+        app::broadcast(&handle);
+    })
+    .map_err(|error| error.to_string())?;
+    switched.map_err(|reason| format!("The folder is connected, but Tickpane could not switch to it yet. {reason}"))?;
+    Ok(this_pc)
+}
+
+/// Opens the connected Markdown notes folder in Explorer: only the folder
+/// that is connected, never a path from the page.
+#[tauri::command]
+async fn open_markdown_folder(app: AppHandle) -> Result<(), String> {
+    let folder = app.state::<SyncEngine>().local_secret(SourceKind::Markdown);
+    let folder = folder.map(|folder| folder.trim().to_string()).filter(|folder| !folder.is_empty()).ok_or_else(|| "No notes folder is connected.".to_string())?;
+    let folder = std::path::PathBuf::from(folder);
+    // "Open" runs a file of that name: only a folder that is still a folder is opened.
+    let checked = folder.clone();
+    let is_folder = tauri::async_runtime::spawn_blocking(move || checked.is_dir()).await.unwrap_or(false);
+    if !is_folder {
+        return Err("The notes folder is not there any more. Choose it again in Settings.".to_string());
+    }
+    skins::open_folder(&folder).await.map_err(|message| message.replace("skins folder", "notes folder"))
 }
 
 /// Forgets a source's account: its token leaves Credential Manager and its
@@ -716,6 +778,8 @@ fn main() {
             get_notion_mapping,
             set_notion_mapping,
             pick_markdown_folder,
+            use_this_pc,
+            open_markdown_folder,
             set_markdown_options,
             set_parse_add_text,
             get_labels,
@@ -933,6 +997,9 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         loaded.settings.markdown.clone(),
         google,
     )?;
+    // A first start offers the chooser until a source is connected; a saved
+    // secret of any source, or a file from before the choice, means chosen.
+    loaded.settings.source_chosen = settings::chosen_at_start(first_run, loaded.settings.source_chosen, engine.any_connected());
     // A change in the notes folder reads it again, while the notes are the source in use.
     if let Some(markdown) = engine.markdown() {
         let listener_app = app.clone();

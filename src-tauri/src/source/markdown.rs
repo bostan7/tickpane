@@ -321,6 +321,9 @@ pub struct MarkdownUi {
     pub options: MarkdownOptions,
     /// What cannot be used or read, as sentences.
     pub problems: Vec<String>,
+    /// The folder "On this PC" makes or uses (`…\Documents\Tickpane`, inside
+    /// the test folder in a test run), when it can be known (`local_start`).
+    pub this_pc_folder: Option<String>,
 }
 
 impl MarkdownSource {
@@ -387,11 +390,12 @@ impl MarkdownSource {
         self.shared.public().problems()
     }
 
-    /// What Settings shows, given the folder connected.
+    /// What Settings shows, given the folder connected. The "On this PC"
+    /// folder is not the source's to know: app.rs adds it.
     pub fn ui(&self, folder: Option<String>) -> MarkdownUi {
         let public = self.shared.public();
         let problems = public.problems();
-        MarkdownUi { folder, test_root: self.test_root(), options: public.options, problems }
+        MarkdownUi { folder, test_root: self.test_root(), options: public.options, problems, this_pc_folder: None }
     }
 
     /// Counts for the diagnostics report: never a path, a name or a text.
