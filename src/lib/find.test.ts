@@ -97,12 +97,26 @@ describe("placeCandidates", () => {
     ]);
     expect(placeCandidates({ kind: "upcoming" }, null, projects, true)).toEqual([{ kind: "upcoming" }, { kind: "today" }, { kind: "projects" }]);
   });
+
+  it("on the Timeline, looks there and not again in Today, which lists the same tasks", () => {
+    expect(placeCandidates({ kind: "day" }, { project_id: "p1" }, projects, true)).toEqual([
+      { kind: "day" },
+      { kind: "upcoming" },
+      { kind: "project", projectId: "p1" },
+      { kind: "projects" },
+    ]);
+    // From another view, Today is still the one looked in, not the Timeline.
+    expect(placeCandidates({ kind: "projects" }, null, projects, true)).toEqual([{ kind: "projects" }, { kind: "today" }, { kind: "upcoming" }]);
+  });
 });
 
 describe("sameView", () => {
   it("compares the kind and what the view is of", () => {
     expect(sameView({ kind: "today" }, { kind: "today" })).toBe(true);
     expect(sameView({ kind: "today" }, { kind: "upcoming" })).toBe(false);
+    // The Timeline lists what Today lists, but it is another view to switch to.
+    expect(sameView({ kind: "day" }, { kind: "day" })).toBe(true);
+    expect(sameView({ kind: "day" }, { kind: "today" })).toBe(false);
     expect(sameView({ kind: "project", projectId: "a" }, { kind: "project", projectId: "a" })).toBe(true);
     expect(sameView({ kind: "project", projectId: "a" }, { kind: "project", projectId: "b" })).toBe(false);
     expect(sameView({ kind: "filter", query: "x", name: "X" }, { kind: "filter", query: "x" })).toBe(true);

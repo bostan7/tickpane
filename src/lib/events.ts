@@ -26,15 +26,20 @@ export interface EventRow {
 }
 
 /** Where an event lies on the PC's calendar. */
-interface Span {
-  allDay: boolean;
+export type EventSpan = {
   firstDay: Day;
   /** The last day the event touches (an end exactly at midnight does not touch the day it begins). */
   lastDay: Day;
-  /** Instants, for a timed event; null for an all-day one. */
-  startAt: number | null;
-  endAt: number | null;
-}
+} & (
+  | { allDay: true; startAt: null; endAt: null }
+  | {
+      allDay: false;
+      /** Milliseconds since the epoch. */
+      startAt: number;
+      /** After `startAt`, or the same for an event with no length (no end, or one not after the start). */
+      endAt: number;
+    }
+);
 
 const DATE = /^\d{4}-\d{2}-\d{2}$/;
 const HEX_COLOUR = /^#[0-9a-fA-F]{6}$/;
@@ -56,8 +61,11 @@ function instantOf(time: EventTime | null | undefined): number | null {
   return Number.isNaN(at) ? null : at;
 }
 
-/** Where `event` lies, or null when its start cannot be read. */
-function spanOf(event: CalendarEvent): Span | null {
+/**
+ * Where `event` lies, or null when its start cannot be read. The one reading
+ * of an event's start and end for the lists, the details and the Timeline.
+ */
+export function spanOf(event: CalendarEvent): EventSpan | null {
   const startDay = dateOf(event.start);
   if (startDay !== null) {
     const endDay = dateOf(event.end);
@@ -89,12 +97,11 @@ export function eventDays(event: CalendarEvent): Day[] {
   return days;
 }
 
-function rowFor(event: CalendarEvent, span: Span, day: Day, now: number): EventRow {
+function rowFor(event: CalendarEvent, span: EventSpan, day: Day, now: number): EventRow {
   const base = { key: event.key, event, title: event.title, color: safeColor(event.color), tentative: event.tentative };
   if (span.allDay) return { ...base, chip: "All day", top: true, past: false };
 
-  const startAt = span.startAt!;
-  const endAt = span.endAt!;
+  const { startAt, endAt } = span;
   const past = endAt < now;
   const starts = day === span.firstDay;
   const ends = day === span.lastDay;
@@ -144,7 +151,8 @@ export function eventsByDay(events: readonly CalendarEvent[], days: readonly Day
 const dayFormat = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short" });
 const dayYearFormat = new Intl.DateTimeFormat(undefined, { weekday: "short", day: "numeric", month: "short", year: "numeric" });
 
-function dayText(day: Day, today: Day): string {
+/** A day as an event's details word it: "Thu 12 Nov", with the year for a day outside `today`'s year. */
+export function dayInWords(day: Day, today: Day): string {
   const [year, month, date] = day.split("-").map(Number);
   const shown = new Date(year, month - 1, date);
   return (year === Number(today.slice(0, 4)) ? dayFormat : dayYearFormat).format(shown);
@@ -159,13 +167,12 @@ function dayText(day: Day, today: Day): string {
 export function whenInWords(event: CalendarEvent, today: Day): string {
   const span = spanOf(event);
   if (!span) return "";
-  const first = dayText(span.firstDay, today);
+  const first = dayInWords(span.firstDay, today);
   if (span.allDay) {
-    return span.lastDay === span.firstDay ? `${first}, all day` : `${first} – ${dayText(span.lastDay, today)}, all day`;
+    return span.lastDay === span.firstDay ? `${first}, all day` : `${first} – ${dayInWords(span.lastDay, today)}, all day`;
   }
-  const startAt = span.startAt!;
-  const endAt = span.endAt!;
+  const { startAt, endAt } = span;
   if (endAt === startAt) return `${first}, ${formatTime(startAt)}`;
   if (span.lastDay === span.firstDay) return `${first}, ${formatTime(startAt)}–${formatTime(endAt)}`;
-  return `${first} ${formatTime(startAt)} – ${dayText(span.lastDay, today)} ${formatTime(endAt)}`;
+  return `${first} ${formatTime(startAt)} – ${dayInWords(span.lastDay, today)} ${formatTime(endAt)}`;
 }

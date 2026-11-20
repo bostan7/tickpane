@@ -43,9 +43,9 @@ Tasks or Markdown notes, which is "On this PC": a text file or a folder of notes
 another one switches the widget to it at once. Any ticked task of the source
 you leave is sent first.
 
-Google Calendar is not a task source. Its events show in Today and Upcoming
-whichever source is active, read only, beside the tasks (see
-[Using Google](#using-google-tasks-and-calendar)).
+Google Calendar is not a task source. Its events show in Today, the Timeline
+and Upcoming whichever source is active, beside the tasks, read only unless you
+allow changes (see [Using Google](#using-google-tasks-and-calendar)).
 
 Each source keeps its own things:
 
@@ -111,7 +111,10 @@ the widget within those ten minutes.
 ## Using Google (Tasks and Calendar)
 
 Tickpane signs in to Google for two things: Google Tasks, as a task source, and
-Google Calendar, whose events it shows read only. Both use one sign-in.
+Google Calendar, whose events it shows beside your tasks. By default the
+events are read only. If you allow it, Tickpane can also add and change some of
+them (see [Adding and changing events](#adding-and-changing-events)). Both use
+one sign-in.
 
 Tickpane does not ship a Google client of its own. You make one for yourself,
 once, free, in Google Cloud, and paste its ID and secret into Tickpane. The
@@ -138,6 +141,10 @@ may differ a little, and the names are the ones to look for.
      calendars you have.
    - `https://www.googleapis.com/auth/calendar.events.readonly`: see events, read
      only.
+   - `https://www.googleapis.com/auth/calendar.events.owned`: "See, create,
+     change, and delete events on Google calendars you own". This is the one
+     that lets Tickpane add and change events. Add it only if you want that.
+     Leave it out and the calendar stays read only.
 
    Tickpane asks for nothing else, and only for the ones you tick when you sign
    in.
@@ -157,13 +164,16 @@ may differ a little, and the names are the ones to look for.
    you lose it, add a new secret to the client, or make a new client.
 8. **Paste them in Tickpane.** Go to **Settings → Google**, paste them into
    **OAuth client ID** and **OAuth client secret**, and press **Save client**.
-   Tick **Google Tasks** and/or **Google Calendar (read only)** under **Sign in
-   for**, and press **Sign in with Google**. Your browser opens Google's page.
+   Tick **Google Tasks** and/or **Google Calendar** under **Sign in for**. If
+   you want to add and change events, also tick **Add and change events on my
+   own calendars**, under Google Calendar. Leave it unticked to keep the
+   calendar read only. Then press **Sign in with Google**. Your browser opens Google's page.
 9. **The unverified-app warning.** Google shows "Google hasn't verified this
    app". It is your own app, so this is expected. As a test user, choose
    **Continue**. With a published app, choose **Advanced**, then **Go to
    Tickpane (unsafe)**. Google then lists what Tickpane asks for, with a tick
-   box for each. Leave ticked what you want. Google sends the browser back to
+   box for each. Leave ticked what you want. If you untick the one for events
+   you own, Tickpane still works, with the calendar read only. Google sends the browser back to
    Tickpane on your own PC (an address starting `http://127.0.0.1:`). The tab
    says "Tickpane is signed in to Google. You can close this tab.", and
    Settings says "Signed in to Google." with what was allowed.
@@ -171,12 +181,13 @@ may differ a little, and the names are the ones to look for.
     under "Show tasks from", choose **Google Tasks**. For calendar events, go
     to **Settings → Google**
     and, under "Calendars in the widget", tick the calendars you want. All are
-    off until you tick them. Tickpane only reads them.
+    off until you tick them. Calendars Tickpane cannot change are marked "read
+    only" when you have allowed changes.
 
 ### How the Google parts behave
 
-- **One sign-in for both.** Google does not let a desktop app add permissions
-  later. So to add the one you did not tick, sign out and sign in again with it
+- **One sign-in for all.** Google does not let a desktop app add permissions
+  later. So to add one you did not tick, sign out and sign in again with it
   ticked. Settings says "To add Google Calendar, sign out and sign in again with
   it ticked. Google does not let a desktop app add permissions later." under
   "Signed in to Google.".
@@ -191,8 +202,8 @@ may differ a little, and the names are the ones to look for.
   Repeating tasks made in Google's own apps show as ordinary tasks, because
   Google's API does not say that they repeat.
   **Open in Google Tasks** opens the task in your browser.
-- **Calendar events** show in Today and Upcoming, whatever the task source.
-  All-day events are at the top of each day. Click an event for its details, and
+- **Calendar events** show in Today, the Timeline and Upcoming, whatever the
+  task source. All-day events are at the top of each day. Click an event for its details, and
   use **Open in Google Calendar** to see it in your browser.
 - **Events are not tasks.** They are not counted in the counts, in Done today,
   in the tray tooltip or in reminders, and no key acts on them.
@@ -203,7 +214,45 @@ may differ a little, and the names are the ones to look for.
   are offline.
 - Tickpane does not notify you about events. Google Calendar already sends its
   own notifications.
-- The widget never changes your calendar.
+- Without the permission to change events, the widget never changes your
+  calendar.
+
+### Adding and changing events
+
+This needs the permission described in step 4 and the box ticked at sign-in.
+Settings → Google then says "Tickpane can add and change your own events
+without guests, on calendars you own. It never sends invitations or updates to
+guests."
+
+**If you are signed in already,** read only, Settings → Google says how to add
+it:
+
+1. In Google Cloud, in your own Tickpane project, go to **Google Auth Platform →
+   Data Access** and add the scope
+   `https://www.googleapis.com/auth/calendar.events.owned`.
+2. In Tickpane, press **Sign out of Google**, then sign in again with **Add and
+   change events on my own calendars** ticked. A desktop app cannot add a
+   permission to a sign-in it already has, so the second sign-in is needed.
+   (**Sign in again to add and change events** in Settings → Google starts it.)
+
+What Tickpane changes, and what it leaves alone:
+
+- It adds, renames, moves and deletes **your own events that have no guests,
+  on calendars you own**. Your main calendar counts. A secondary calendar
+  counts only when you made it.
+- Every change is sent with "do not send updates", so no invitation or update
+  email goes to anyone.
+- Everything else stays **read only**: events with guests, even your own (a
+  change without telling the guests would leave their copies wrong); events
+  someone else organised; calendars shared with you; birthdays, focus time,
+  out-of-office and other special events; and events Google has locked. For
+  these, the event's details say "Tickpane changes only your own events
+  without guests, on calendars you own. Change this one in Google Calendar."
+- A change to one time of a repeating event changes only that time.
+- If Google cannot be reached, Tickpane says "Could not reach Google Calendar,
+  so the change may not have been made. It shows after the next refresh if it
+  was." There is no waiting list for events, as there is for tasks: try again
+  once you are online.
 
 ### Signing out of Google
 

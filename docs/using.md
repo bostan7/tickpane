@@ -49,6 +49,8 @@ Opening Tickpane from the Start menu while it runs shows a hidden widget again.
 Click the title at the top of the widget to switch. The last view is remembered.
 
 - **Today**: tasks due today, with overdue tasks listed first in red.
+- **Timeline**: today on one time axis, with your calendar events (see
+  [The Timeline](#the-timeline)).
 - **Upcoming**: overdue, then today and the next six days by day, then tasks
   with no date.
 - **All projects**: every open task grouped by project; click a project to fold it.
@@ -62,6 +64,30 @@ open a task to see them (see [Opening a task](#opening-a-task)).
 When the source cannot be reached the widget keeps showing the last tasks it
 received, with "offline · last updated HH:MM" at the bottom. You can keep
 working; see [When you are offline](#when-you-are-offline).
+
+## The Timeline
+
+Open the title at the top of the widget and choose **Timeline** ("Today laid out
+by time, with your events"). It has the same tasks as Today, with the same
+counts, laid out by the clock.
+
+- **Overdue** tasks come first, with **Move to today** as in Today.
+- **All day** holds all-day events, events that began on an earlier day and
+  still run, and today's tasks that have no time.
+- Below that is the axis: each event and each task with a time, in order of
+  start, on a thin line. An event shows its start and end time. At the same
+  start, events come before tasks. The ones that are over are dimmed.
+- **Free time** between two items is drawn as a gap, taller the longer it is.
+  A gap of an hour or more says when you are free, for example "Free
+  10:00–12:00".
+- **The now line** is marked "Now" with the time, and moves with the clock.
+- If nothing today has a time, the axis says "No times today".
+
+Tasks are the same rows as everywhere, so ticking, editing, opening, **D**,
+**F**, dragging and the keys work as they do in Today. Events are the rows
+described under [Calendar events](#calendar-events). The events are the
+Google Calendar ones you chose in Settings → Google; without them the axis
+holds only your tasks that have a time.
 
 ## Working with tasks
 
@@ -82,7 +108,9 @@ the change at once and then corrects itself from the service's answer.
   the widget says what it made of it. Enter adds the task, Esc closes the box. With Notion there is no Quick Add: the
 box has a date field (a day and an optional time) in its place. With Google
 Tasks the box has a date field (a day only) and a **List** chooser, because every
-Google task belongs to a list.
+Google task belongs to a list. If you have allowed Tickpane to change your Google
+calendar, the box also has **Task** and **Event** buttons (see
+[Calendar events](#calendar-events)).
 - **Reschedule**: point at a task and press the calendar button, then
   **Today**, **Tomorrow**, **Next week** (the coming Monday), **Pick date** or
   **No date**. The time of day and any repeat rule are kept. Each such move can
@@ -130,6 +158,49 @@ edits the task. One task is open at a time.
   installed, and otherwise in your browser at `app.todoist.com`. With Notion
   the button is **Open in Notion**, which opens the page the same way, in the
   Notion app or at `notion.so`.
+
+## Calendar events
+
+Events from the Google calendars you chose in Settings → Google show in Today,
+the Timeline and Upcoming. All-day events are at the top of each day. Click an
+event to open its details. Events are not tasks: they are not counted, not in
+Done today, and not in reminders. By default they are read only.
+
+If you ticked **Add and change events on my own calendars** when you signed in
+to Google (see [Adding and changing events](sources.md#adding-and-changing-events)),
+you can change some of them:
+
+- **Add an event.** Press **+**, or open quick add, and choose **Event** (next
+  to **Task**). Give the name, the day (or **All day**, with a last day), the
+  start and end time (for example `14:30` or `2pm`; an end before the start is
+  on the next day), and the calendar, then press **Add**. A new event starts
+  today at the next half hour and lasts 30 minutes. The box then says, for
+  example, "Added “Dentist” to Personal, Mon 16 Nov, 09:00". Only the calendars
+  you own that the widget shows are offered. There is no Undo for adding.
+- **Edit.** Open the event and press **Edit** to change its name, day or
+  times, then **Save**.
+- **Delete.** Open the event and press **Delete**. The event leaves the list at
+  once and an **Undo** bar shows for five seconds; Google is told only when
+  that time is up. If the widget closes within the five seconds, nothing is
+  deleted.
+- **Move to another day.** Drag the event by its name onto **Today** or
+  **Tomorrow**, or onto a day in **Upcoming**, as you drag a task. It keeps its
+  time of day and its length.
+- **Undo.** Moving or changing an event shows an Undo bar ("Moved “Dentist” to
+  Tomorrow", "Changed “Dentist”"). **Undo**, or **Ctrl+Z**, sends the old name
+  and times back.
+- **A repeating event.** A change, a move or a delete applies to that one
+  time only. The rest of the series stays as it was.
+- **Add to calendar.** Open a task and press **Add to calendar** to block time
+  for it. The add box opens on **Event**, filled in with the task's name, its
+  day and its time (or the next half hour from now, for 30 minutes). Change
+  what you like and press **Add**. The task is not changed.
+
+Tickpane changes only your own events that have no guests, on calendars you own.
+It never sends an invitation or an update. Any other event, such as one with
+guests, one someone else organised, one on a calendar shared with you, or a
+birthday, is read only, and its details say why. If Google cannot be reached,
+the change is refused and nothing changes; events have no waiting list.
 
 ## When you are offline
 
@@ -297,6 +368,18 @@ repeating task counts each time you complete it.
 Click the count to see the list in place of your tasks, newest first, each with
 the time it was completed and its project. The ✕ at the top, Esc, or the count
 again takes you back.
+
+**The week.** At the top of the list is a strip of the last seven days, today
+last, each with a bar and the number done. Click a day to see what you
+completed then, with the time and, for the source in use, the project. Its
+heading says "Done yesterday" or "Done on Monday". Earlier days are to read
+only: **Restore** is for today. Under the strip, "4 days in a row" counts the
+days in a row with at least one completion, up to today (or, while today has
+none yet, up to yesterday). Nothing shows for a streak of one day. When nothing
+is done yet today but the week has something, the bottom of the widget says
+**Done this week**, and opens the same list. The history is kept on this PC
+only; see [Where your data is kept](data-and-privacy.md) and
+[Settings](settings.md#day-at-a-glance).
 
 <p align="center">
   <img src="screenshots/done-today.png" width="360" alt="The list of what was done today: three tasks, each with the time it was completed, its project and Restore">
@@ -510,6 +593,22 @@ The buttons and the click work while Tickpane runs, which it does all day in
 the tray. A notification from before Tickpane last started cannot be answered
 any more, so Tickpane takes those away when it starts, and Windows drops them
 when the PC restarts.
+
+## The morning summary
+
+Once a day, at 08:00 unless you choose another time, Tickpane shows a quiet
+notification (no sound) with what today holds, for example "Today: 4 tasks, 2
+events". Under it come up to four items, such as "09:00 Stand-up · Buy milk",
+and, when there are any, "2 overdue". With nothing due it says "Nothing due
+today". A click brings the widget in front, on the Timeline, as the peek hotkey
+does.
+
+It comes once per day, at the set time, after Tickpane has read your tasks. If
+the PC was off or asleep then, it comes when Tickpane runs again, up to four
+hours late; after that it skips that day. It is made on your PC from what the
+widget shows, and sends nothing anywhere. Switch it off, change the time or try
+it in [Settings → Day at a glance](settings.md#day-at-a-glance). Like other
+notifications, it follows Windows' Do not disturb.
 
 ## Skins
 

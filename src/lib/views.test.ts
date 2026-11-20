@@ -29,6 +29,7 @@ import {
   projectTree,
   SEARCH_LIMIT,
   searchTasks,
+  showsToday,
   subtaskRows,
   timedTasks,
   undoSummary,
@@ -508,6 +509,8 @@ describe("calendar events in the views", () => {
     const [y, m, d] = day.split("-").map(Number);
     return {
       key: `c|${eventId++}`,
+      provider: "google",
+      editable: false,
       calendarId: "c",
       calendarName: "Personal",
       color: null,
@@ -610,6 +613,67 @@ describe("calendar events in the views", () => {
     expect(countLabel(empty.total)).toBe("No tasks");
     expect(empty.groups[0].events).toHaveLength(3);
     expect(buildView({ kind: "upcoming" }, dataset([]), null, NONE, NOW, {}, events).total).toBe(0);
+  });
+});
+
+describe("the Timeline", () => {
+  const day = { kind: "day" } as const;
+  const today = { kind: "today" } as const;
+
+  it("gets exactly the Today model: groups, counts, drop days, empty message", () => {
+    const cases: TaskData[] = [
+      dataset([]),
+      dataset([task({ content: "due", on: TODAY })]),
+      dataset([task({ content: "old", on: addDays(TODAY, -2) }), task({ content: "due", on: TODAY }), task({ content: "later", on: addDays(TODAY, 3) }), task({ content: "undated" })]),
+    ];
+    for (const data of cases) {
+      expect(buildView(day, data, null, NONE, NOW)).toEqual(buildView(today, data, null, NONE, NOW));
+    }
+    expect(buildView(day, dataset([]), null, NONE, NOW).emptyMessage).toBe("Nothing due today");
+  });
+
+  it("gets Today's events too", () => {
+    const [y, m, d] = TODAY.split("-").map(Number);
+    const none = { date: null, dateTime: null, timeZone: null };
+    const lunch: CalendarEvent = {
+      key: "c|lunch",
+      provider: "google",
+      editable: false,
+      calendarId: "c",
+      calendarName: "Personal",
+      color: null,
+      title: "Lunch",
+      start: { ...none, dateTime: new Date(y, m - 1, d, 13).toISOString() },
+      end: { ...none, dateTime: new Date(y, m - 1, d, 14).toISOString() },
+      allDay: false,
+      location: null,
+      description: null,
+      recurring: false,
+      tentative: false,
+      hasLink: false,
+    };
+    const data = dataset([task({ on: TODAY })]);
+    const built = buildView(day, data, null, NONE, NOW, {}, [lunch]);
+    expect(built).toEqual(buildView(today, data, null, NONE, NOW, {}, [lunch]));
+    expect(built.groups[0].events.map((each) => each.title)).toEqual(["Lunch"]);
+  });
+
+  it("is called Timeline, and counts as a view of today", () => {
+    expect(viewTitle(day, dataset([]))).toBe("Timeline");
+    expect(viewTitle(day, dataset([]), { projects: false })).toBe("Timeline");
+    expect(showsToday(day)).toBe(true);
+    expect(showsToday(today)).toBe(true);
+    for (const other of [{ kind: "upcoming" }, { kind: "projects" }, { kind: "project", projectId: "inbox" }, { kind: "filter", query: "x" }] as const) {
+      expect(showsToday(other)).toBe(false);
+    }
+  });
+
+  it("places a task as Today does, and keeps it on the Timeline", () => {
+    const due = task({ content: "Due", on: TODAY });
+    const old = task({ content: "Old", on: addDays(TODAY, -1) });
+    const data = dataset([due, old]);
+    expect(placeTask(due.id, data, [day, { kind: "upcoming" }], NONE, NOW)).toEqual({ view: day, rowId: due.id, expand: null });
+    expect(placeTask(old.id, data, [day], NONE, NOW)).toEqual({ view: day, rowId: old.id, expand: null });
   });
 });
 

@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.16.0" src="https://img.shields.io/badge/version-0.16.0-2F7BFF">
+  <img alt="Version 0.17.0" src="https://img.shields.io/badge/version-0.17.0-2F7BFF">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E">
   <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
@@ -85,12 +85,27 @@
   </tr>
 </table>
 
-Also: five views (Today, Upcoming, All projects, a project, a Todoist filter),
+Also: six views (Today, Timeline, Upcoming, All projects, a project, a Todoist
+filter),
 reschedule and edit in place, drag a task to another day, move everything
 overdue to today in one go, search every task (offline too), a focus task with
 a timer, full keyboard control while peeking, and an offline copy when the
 internet drops.
 
+- **Timeline.** Today on one time axis: your events and your tasks with a time,
+  in order, with the free time between them and a line for now. All-day items
+  and overdue tasks sit above it. Every task action works there as it does in
+  Today.
+- **Morning summary.** One quiet notification a day, at a time you choose, such
+  as "Today: 4 tasks, 2 events". It is made on your PC. You can switch it off.
+- **Done history.** A strip of the last seven days over Done today, a click on
+  a day to see what you finished, and a streak of days in a row. It is kept on
+  this PC only.
+- **Add and change calendar events.** Add an event from the add box or quick
+  add, change, move or delete it from its details, drag it to another day, or
+  block time for a task. Tickpane changes only your own events without guests,
+  on calendars you own, and never sends an invitation or an update. Leave one
+  box unticked at sign-in and the calendar stays read only.
 - **Changes made offline are kept.** Tick, add or edit a task with no internet
   and it shows at once, with a small clock and "2 waiting to send" at the
   bottom. Everything is sent in order when your service is back, even after a
@@ -106,7 +121,7 @@ internet drops.
 
 ## Install
 
-1. Download `Tickpane_0.16.0_x64-setup.exe` from
+1. Download `Tickpane_0.17.0_x64-setup.exe` from
    [Releases](https://github.com/bostan7/tickpane/releases/latest).
 2. Run it. It installs for your Windows account only, with no administrator
    rights, and can start Tickpane with Windows.
@@ -123,7 +138,7 @@ internet drops.
 
 The setup file is not code-signed yet, so Windows SmartScreen may stop a
 downloaded copy. Click **More info**, check that the app is
-`Tickpane_0.16.0_x64-setup.exe` from "Unknown publisher", and click **Run
+`Tickpane_0.17.0_x64-setup.exe` from "Unknown publisher", and click **Run
 anyway**. If Smart App Control is on, Windows blocks unsigned programs entirely.
 See the [install guide](docs/install.md#windows-protected-your-pc) for details.
 
@@ -141,7 +156,7 @@ in the [install guide](docs/install.md).
 | **Notion** | A database of your choice as a task list, mapped by its properties | [Create an integration](docs/sources.md#using-notion) |
 | **Google Tasks** | Your task lists, notes and subtasks | [Sign in with your own Google client](docs/sources.md#using-google-tasks-and-calendar) |
 | **On this PC** (Markdown notes) | The `- [ ]` tasks in a text file, `Documents\Tickpane\Tickpane.md`, made for you in one click, or in any folder of notes, such as an Obsidian vault, in the Tasks plugin's format. **No account** | [Keep my tasks on this PC](docs/markdown.md#keeping-your-tasks-on-this-pc), or choose another folder (try a copy first) |
-| **Google Calendar** | Today's and the week's events beside your tasks, read only | Same Google sign-in |
+| **Google Calendar** | Today's and the week's events beside your tasks, and the Timeline. You can add and change your own events without guests, if you allow it at sign-in; everything else is read only | Same Google sign-in |
 
 One task source at a time; switch in Settings. "On this PC" has dates only (no
 times of day) and no calendar of its own; see its
@@ -182,8 +197,9 @@ Both hotkeys can be changed or switched off in Settings.
 - [Installing, updating and uninstalling](docs/install.md)
 - [Sources: Todoist, Notion and Google](docs/sources.md)
 - [On this PC: Markdown notes and Obsidian](docs/markdown.md)
-- [Using Tickpane](docs/using.md): the widget, views, tasks, moving tasks, search,
-  focus and timer, done today, quick add, peeking, reminders
+- [Using Tickpane](docs/using.md): the widget, views, the Timeline, tasks,
+  calendar events, moving tasks, search, focus and timer, done today and the
+  week, quick add, peeking, reminders
 - [Settings and hotkeys](docs/settings.md)
 - [Making a skin](docs/skins.md)
 - [Where your data is kept](docs/data-and-privacy.md)
@@ -193,7 +209,8 @@ Both hotkeys can be changed or switched off in Settings.
 ## Privacy
 
 Tickpane sends nothing anywhere except to the service you chose: Todoist,
-Notion or Google. With "On this PC", nothing leaves your PC (unless you keep the
+Notion or Google (and the calendar events you add or change go to Google
+Calendar). With "On this PC", nothing leaves your PC (unless you keep the
 folder in OneDrive or Dropbox), and no account or internet is needed. Tokens live in
 Windows Credential Manager, never in a file.
 Tickpane has no accounts of its own, no analytics and no telemetry.

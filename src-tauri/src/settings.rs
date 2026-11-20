@@ -30,6 +30,11 @@ pub const MAX_TEXT_SIZE: u16 = 150;
 /// How long before a task's time its reminder can come, in minutes: at the
 /// time, or so many minutes before.
 pub const REMINDER_LEADS: [u16; 6] = [0, 5, 10, 15, 30, 60];
+/// When the morning summary comes until the user sets a time: 08:00, in
+/// minutes after midnight.
+pub const DEFAULT_SUMMARY_MINUTES: u16 = 480;
+/// The last minute of a day, 23:59.
+pub const LAST_MINUTE: u16 = 1439;
 
 /// Which list the widget shows.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -38,6 +43,10 @@ pub enum View {
     /// Due today, plus anything overdue.
     #[default]
     Today,
+    /// Today as a timeline: the same tasks as Today, with the day's events,
+    /// by time ("Timeline" on the page). A version from before it reads
+    /// `{"kind":"day"}` as Today (`view_or_default`).
+    Day,
     /// The next seven days by day, then tasks with no date.
     Upcoming,
     /// Every open task, grouped by project.
@@ -105,6 +114,14 @@ pub struct Settings {
     /// one of `REMINDER_LEADS`, 0 being at the time.
     #[serde(deserialize_with = "lead_or_default")]
     pub reminder_lead: u16,
+    /// A quiet notification once a day, at `morning_summary_minutes`, saying
+    /// what the day holds. A file from before it has it on.
+    #[serde(deserialize_with = "on_unless_off")]
+    pub morning_summary: bool,
+    /// When the morning summary comes, in minutes after midnight (480 is
+    /// 08:00). One past the day's last minute, or not a number, is 08:00.
+    #[serde(deserialize_with = "summary_minutes_or_default")]
+    pub morning_summary_minutes: u16,
     /// The skin in use: `builtin:<name>` or `installed:<file name>` (see skins.rs).
     #[serde(deserialize_with = "skin_or_default")]
     pub skin: String,
@@ -274,6 +291,8 @@ impl Default for Settings {
             compact: false,
             reminders: true,
             reminder_lead: 0,
+            morning_summary: true,
+            morning_summary_minutes: DEFAULT_SUMMARY_MINUTES,
             skin: skins::DEFAULT_ID.to_string(),
             source: SourceKind::Todoist,
             notion: NotionSettings::default(),
@@ -311,6 +330,23 @@ pub fn nearest_lead(minutes: u16) -> u16 {
 /// one; anything that is not a number, the default.
 fn lead_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
     Ok(number(deserializer)?.map_or(0, |minutes| nearest_lead(minutes.clamp(0.0, f64::from(u16::MAX)) as u16)))
+}
+
+/// A time for the morning summary as it is kept: a minute of the day, 0 to
+/// 1439; any other is 08:00.
+pub fn summary_minutes(minutes: u16) -> u16 {
+    if minutes <= LAST_MINUTE {
+        minutes
+    } else {
+        DEFAULT_SUMMARY_MINUTES
+    }
+}
+
+/// A summary time edited by hand: a whole minute of the day is kept, a
+/// fraction rounded; anything else (out of the day, not a number) is 08:00.
+fn summary_minutes_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<u16, D::Error> {
+    let minutes = number(deserializer)?.filter(|minutes| (0.0..=f64::from(LAST_MINUTE)).contains(minutes));
+    Ok(minutes.map_or(DEFAULT_SUMMARY_MINUTES, |minutes| minutes as u16))
 }
 
 pub fn clamp_text_size(percent: u16) -> u16 {
@@ -535,6 +571,45 @@ mod tests {
         assert!(text.contains(r#""reminders":false,"reminderLead":15"#), "{text}");
         let back: Settings = serde_json::from_str(&text).unwrap();
         assert_eq!((back.reminders, back.reminder_lead), (false, 15));
+    }
+
+    #[test]
+    fn the_morning_summary_is_on_at_eight_by_default_and_an_odd_time_is_eight() {
+        // What 0.16.0 wrote: nothing about it.
+        let old: Settings = serde_json::from_str(r#"{"locked":true,"reminders":false,"reminderLead":15}"#).unwrap();
+        assert!(old.morning_summary);
+        assert_eq!(old.morning_summary_minutes, 480);
+        assert!(old.locked && !old.reminders);
+
+        let changed = Settings { morning_summary: false, morning_summary_minutes: 450, ..Settings::default() };
+        let text = serde_json::to_string(&changed).unwrap();
+        assert!(text.contains(r#""reminderLead":0,"morningSummary":false,"morningSummaryMinutes":450"#), "{text}");
+        let back: Settings = serde_json::from_str(&text).unwrap();
+        assert_eq!((back.morning_summary, back.morning_summary_minutes), (false, 450));
+
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        assert_eq!(read(r#"{"morningSummaryMinutes":0}"#).morning_summary_minutes, 0);
+        assert_eq!(read(r#"{"morningSummaryMinutes":1439}"#).morning_summary_minutes, 1439);
+        assert_eq!(read(r#"{"morningSummaryMinutes":419.6}"#).morning_summary_minutes, 420);
+        // Past the day, before it, or not a number: 08:00, and nothing else is lost.
+        for odd in ["1440", "99999", "-5", r#""07:30""#, "null", "[]", "true"] {
+            let settings = read(&format!(r#"{{"locked":true,"morningSummaryMinutes":{odd}}}"#));
+            assert_eq!(settings.morning_summary_minutes, 480, "{odd}");
+            assert!(settings.locked, "{odd}");
+        }
+        // Only false switches it off.
+        for odd in ["null", "0", r#""off""#] {
+            assert!(read(&format!(r#"{{"morningSummary":{odd}}}"#)).morning_summary, "{odd}");
+        }
+        assert_eq!((summary_minutes(0), summary_minutes(1439), summary_minutes(1440), summary_minutes(u16::MAX)), (0, 1439, 480, 480));
+    }
+
+    #[test]
+    fn the_timeline_view_is_kept_as_day() {
+        assert_eq!(serde_json::to_string(&View::Day).unwrap(), r#"{"kind":"day"}"#);
+        let settings: Settings = serde_json::from_str(r#"{"locked":true,"view":{"kind":"day"}}"#).unwrap();
+        assert_eq!(settings.view, View::Day);
+        assert_eq!(View::Day.filter_query(), None);
     }
 
     #[test]

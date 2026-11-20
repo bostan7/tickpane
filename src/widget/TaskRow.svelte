@@ -35,6 +35,7 @@
     dragging = false,
     focused = false,
     ontogglefocus,
+    onblocktime,
   }: {
     /** A change to this task is waiting to be sent: a small mark shows. */
     pending?: PendingMark | null;
@@ -70,6 +71,8 @@
     focused?: boolean;
     /** Makes the task the focus task, or stops focusing on it. */
     ontogglefocus: () => void;
+    /** "Add to calendar" in the opened task: opens the add box on an event for it. Without it, the button does not show. */
+    onblocktime?: () => void;
   } = $props();
 
   const level = $derived(shownLevel(priorityLevel(row.task), caps));
@@ -243,7 +246,7 @@
 
     {#if details}
       <div transition:slide={{ duration: leave }}>
-        <TaskDetails task={row.task} {subtasks} {caps} {sourceName} oncomplete={oncompletesubtask} {onopenlink} {onopentask} />
+        <TaskDetails task={row.task} {subtasks} {caps} {sourceName} oncomplete={oncompletesubtask} {onopenlink} {onopentask} {onblocktime} />
       </div>
     {/if}
   {/if}

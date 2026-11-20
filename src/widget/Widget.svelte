@@ -2,8 +2,11 @@
   import { onMount, tick, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import {
+    addEvent,
     addTask,
+    changeEvent,
     completeTask,
+    deleteEvent,
     discardPending,
     dismissSettingsProblem,
     getPending,
@@ -12,10 +15,13 @@
     focusTimer,
     getCalendarEvents,
     getData,
+    getDoneHistory,
     getDoneToday,
+    getEventCalendars,
     getFocus,
     getUiState,
     onCalendarEvents,
+    onDoneHistory,
     onDoneToday,
     onFilterResult,
     onFocusChanged,
@@ -31,6 +37,7 @@
     refreshDoneToday,
     restoreTask,
     setCompact,
+    setDaySummary,
     setDueCounts,
     setFocus,
     setGroupCollapsed,
@@ -43,21 +50,42 @@
     widgetReady,
     type AddExtra,
     type CalendarData,
+    type CalendarEvent,
+    type CalendarInfo,
+    type DoneHistory,
     type DoneToday as DoneList,
+    type EventEdit,
     type FilterResult,
+    type NewEvent,
     type PendingItem,
     type FocusState,
     type FocusTask,
     type SyncStatus,
-    type TaskEdit,
     type TimerAction,
     type UiState,
   } from "../lib/backend";
   import { dayOf, parseDue, type Day } from "../lib/dates";
+  import type { EventRow as EventRowModel } from "../lib/events";
   import { doneLabel, doneNote, doneRows, type DoneRow } from "../lib/done";
   import { isPendingId, markFor, pendingLabel, pendingRows, queuedAddMessage, rowActions, type PendingRow } from "../lib/pending";
   import { reminderSchedule } from "../lib/reminders";
+  import { daySummary } from "../lib/summary";
+  import { doneStreak, doneWeek, showsWeekButton } from "../lib/history";
   import { moveAllTo, rescheduleEdit } from "../lib/edits";
+  import {
+    draftForTask,
+    eventAddedSummary,
+    eventChangeSummary,
+    eventDeleteSummary,
+    eventMoveSummary,
+    localZone,
+    moveToDay,
+    readOnlyReason,
+    undoEditOf,
+    type AddMode,
+    type EventDraft,
+  } from "../lib/event-edits";
+  import { DeferredDeletes, draggedEventKey, eventDragId, eventDropDay, stillHidden, visibleEvents, withKey, withoutKey } from "../lib/widget-events";
   import { placeCandidates, sameView, searchStatus, searchTitle } from "../lib/find";
   import { FOCUS_PRESETS, focusFromTask, focusTaskOf, presetsFor, timerLabel } from "../lib/focus";
   import { hotkeyWarning } from "../lib/hotkeys";
@@ -76,6 +104,7 @@
     overdueCount,
     placeTask,
     searchTasks,
+    showsToday,
     subtaskRows,
     undoSummary,
     viewTitle,
@@ -96,6 +125,7 @@
   import SearchBox from "./SearchBox.svelte";
   import TaskRow from "./TaskRow.svelte";
   import Tick from "./Tick.svelte";
+  import Timeline from "./Timeline.svelte";
   import ViewSwitcher from "./ViewSwitcher.svelte";
   import { attachDrag } from "./drag";
 
@@ -106,6 +136,8 @@
   let filter = $state.raw<FilterResult | null>(null);
   /** What was completed lately, as the backend lists it; the page keeps today's. */
   let done = $state.raw<DoneList | null>(null);
+  /** What was completed on earlier days, kept on this PC by the backend; null until it has said. */
+  let history = $state.raw<DoneHistory | null>(null);
   /** The list of what was completed today shows in place of the tasks. */
   let showDone = $state(false);
   /** The list of changes waiting to be sent shows in place of the tasks. */
@@ -113,10 +145,19 @@
   /** What the queue holds; read when the list opens and again whenever the queue changes while it is open. */
   let pendingItems = $state.raw<PendingItem[]>([]);
   let now = $state(new Date());
-  /** Google Calendar events and how reading them goes; read-only, and never tasks. */
+  /** Calendar events and how reading them goes; never tasks. Only the backend changes them. */
   let calendar = $state.raw<CalendarData | null>(null);
   /** The event that is opened, showing its details. One at a time. */
   let eventOpen = $state<string | null>(null);
+  /**
+   * Events deleted here whose delete waits for its Undo time, or for the
+   * backend's answer: hidden from everything that shows events meanwhile.
+   */
+  let hiddenEvents = $state.raw<ReadonlySet<string>>(new Set());
+  /** Those deletes, each sent when its own Undo time is over; nothing is sent for one taken back, or when the widget closes first. */
+  const deletes = new DeferredDeletes(MOVE_UNDO_MS);
+  /** The calendars an event can be added to (chosen, owned, with the permission to change events), primary first; none without it. */
+  let eventCalendars = $state.raw<CalendarInfo[]>([]);
   /** The focus task and its timer, as the backend keeps them; null until it has said. */
   let focus = $state.raw<FocusState | null>(null);
   /** The time the focus timer is read at: moved on once a second while it runs, and whenever the focus changes. */
@@ -126,6 +167,10 @@
   let adding = $state(false);
   /** What the add box holds: kept here, so that the search taking the box's place does not lose it. */
   let addText = $state("");
+  /** Whether the add box adds a task or a calendar event, kept here for the same reason. */
+  let addMode = $state<AddMode>("task");
+  /** The event "Add to calendar" made for a task, which the add box shows in Event mode; null otherwise. */
+  let eventDraft = $state.raw<EventDraft | null>(null);
   /** The add box held typed text when the search took its place: it comes back with it when the search closes. */
   let addBeforeSearch = false;
   /** The search box is showing, and the list shows what it finds in place of the view. */
@@ -147,17 +192,26 @@
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   const NOTICE_MS = 10_000;
 
-  /** The task being dragged to another day; null while none is. */
+  /**
+   * The task or the event being dragged to another day; null while none is.
+   * `id` is the task's id, or for an event `eventDragId` of its key.
+   */
   let dragging = $state.raw<{ id: string; name: string } | null>(null);
+  /** The key of the event being dragged, while it is one. */
+  const draggingEvent = $derived(dragging ? draggedEventKey(dragging.id) : null);
   /** The `data-drop-day` of the drop target under the pointer while a task is dragged. */
   let dropHover = $state<string | null>(null);
   /** Where the label that follows the pointer is. */
   let ghostAt = $state.raw({ x: 0, y: 0 });
 
-  /** A move that Undo can take back: the edit that puts the old date back, and what the Undo bar says. */
-  let moveUndo = $state.raw<{ edit: TaskEdit; text: string; serial: number } | null>(null);
-  let moveSerial = 0;
-  let moveUndoTimer: ReturnType<typeof setTimeout> | undefined;
+  /**
+   * The newest thing other than a completion that Undo can take back, for
+   * MOVE_UNDO_MS: a task's move, an event's change or move, or an event's
+   * delete. What the Undo bar says, and what taking it back does.
+   */
+  let undoAction = $state.raw<{ text: string; serial: number; run: () => void } | null>(null);
+  let undoSerial = 0;
+  let undoTimer: ReturnType<typeof setTimeout> | undefined;
   /** The focus task that completing it took away, to put back if the completion is undone. */
   let focusCleared = $state.raw<FocusTask | null>(null);
   /** Its closing entry has been seen, so once that is gone there is nothing left to undo. */
@@ -209,13 +263,14 @@
   /** Changes with each newly ticked task, which restarts the countdown line. */
   const undoKey = $derived(data.closing.filter((each) => each.undoable).at(-1)?.id ?? "");
   /**
-   * What the Undo bar offers: the newest of a move and a completion, since a
-   * completion takes away a move's Undo. A completion's countdown is the
-   * stylesheet's own; a move's is MOVE_UNDO_MS.
+   * What the Undo bar offers: the newest of `undoAction` (a move, an event's
+   * change or delete) and a completion, since a completion takes away the
+   * other's Undo. A completion's countdown is the stylesheet's own; the
+   * other's is MOVE_UNDO_MS.
    */
   const undoBar = $derived(
-    moveUndo
-      ? { text: moveUndo.text, key: `move:${moveUndo.serial}`, length: `${MOVE_UNDO_MS}ms` }
+    undoAction
+      ? { text: undoAction.text, key: `action:${undoAction.serial}`, length: `${MOVE_UNDO_MS}ms` }
       : undoText
         ? { text: undoText, key: `done:${undoKey}`, length: null }
         : null,
@@ -223,9 +278,11 @@
 
   /** The filter answer on hand belongs to the filter being shown. */
   const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
-  // While a task is dragged, Upcoming lists all its days, empty ones too, so that each can take it.
+  /** The calendar's events as everything in the widget shows them: without those whose delete is waiting or under way. */
+  const shownEvents = $derived(visibleEvents(calendar?.events ?? [], hiddenEvents));
+  // While a task or an event is dragged, Upcoming lists all its days, empty ones too, so that each can take it.
   const model = $derived(
-    buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, dragging ? { ...options, allDays: view.kind === "upcoming" } : options, calendar?.events ?? []),
+    buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, dragging ? { ...options, allDays: view.kind === "upcoming" } : options, shownEvents),
   );
   /** Events are showing in this view, whether or not there are tasks. */
   const hasEvents = $derived(model.groups.some((each) => each.events.length > 0));
@@ -287,7 +344,7 @@
   const subtitle = $derived.by(() => {
     if (body !== "list" && body !== "empty") return dateLabel;
     const count = `${model.total} ${model.total === 1 ? "task" : "tasks"}`;
-    return view.kind === "today" ? `${dateLabel} · ${count}` : count;
+    return showsToday(view) ? `${dateLabel} · ${count}` : count;
   });
 
   const statusLine = $derived.by((): { tone: "ok" | "warn" | "idle"; text: string } => {
@@ -343,6 +400,11 @@
   const doneCount = $derived(connected && caps.completedToday && done?.ready ? doneToday.length : null);
   /** Where the list of completions comes from, when it is not simply the service's own. */
   const doneText = $derived(doneNote(done));
+  /** The seven days ending today, over the list of what was done: today's count is the live list's, the earlier days' the history's. */
+  const doneDays = $derived(connected && caps.completedToday ? doneWeek(history, doneCount, today) : []);
+  const doneRun = $derived(doneDays.length > 0 ? doneStreak(history, doneCount, today) : 0);
+  /** The footer offers the week when today has nothing to count yet but the week has. */
+  const weekButton = $derived(showsWeekButton(doneCount, doneDays));
 
   /** How many changes wait to be sent; 0 for a backend that does not say. */
   const pendingCount = $derived(connected ? (status?.pending ?? 0) : 0);
@@ -401,6 +463,65 @@
     void setReminderSchedule(changed ? entries : null, scheduleLive ? scheduleSynced : null);
   });
 
+  // The morning summary is shown by the backend at the set time, from what
+  // the page says today holds: the Today view's tasks and the calendar's
+  // events, whatever view is showing, read the same way. It goes over like
+  // the reminders' list: when it changes, and every ten minutes (`null`
+  // when unchanged keeps what was sent), with the sync time; and nothing
+  // while there are no tasks to read it from.
+  let sentDaySummary: string | undefined;
+  $effect(() => {
+    void scheduleTick;
+    if (!scheduleLive) {
+      sentDaySummary = undefined;
+      void setDaySummary(null, null);
+      return;
+    }
+    const at = new Date();
+    const events = shownEvents;
+    const todayModel = buildView({ kind: "today" }, data, null, new Set(), at, options, events);
+    const day = daySummary(todayModel, events, dayOf(at), at, { timesOfDay: caps.timesOfDay });
+    const key = JSON.stringify(day);
+    const changed = key !== sentDaySummary;
+    sentDaySummary = key;
+    void setDaySummary(changed ? day : null, scheduleSynced);
+  });
+
+  /** Adding and changing events was allowed at the Google sign-in. */
+  const writeAllowed = $derived(ui?.google.calendarWriteAllowed ?? false);
+  /** The calendars chosen for the widget, as one value that changes only when they do. */
+  const chosenCalendars = $derived(ui?.google.calendars.join("\n") ?? "");
+  let calendarsRequest = 0;
+
+  // The calendars an event can be added to are read at the start, and again
+  // whenever the permission, the chosen calendars or the calendar's data
+  // change. The backend answers from memory, without asking Google.
+  $effect(() => {
+    void chosenCalendars;
+    void calendar;
+    const request = ++calendarsRequest;
+    if (!writeAllowed) {
+      if (untrack(() => eventCalendars.length) > 0) eventCalendars = [];
+      return;
+    }
+    getEventCalendars().then(
+      (calendars) => {
+        if (request === calendarsRequest) eventCalendars = calendars;
+      },
+      (error) => console.error("could not read the calendars for events", error),
+    );
+  });
+
+  // An event the calendar no longer has (deleted here, or elsewhere) has
+  // nothing left to hide, unless its delete is still waiting for its time.
+  $effect(() => {
+    const all = calendar?.events ?? [];
+    untrack(() => {
+      const kept = stillHidden(hiddenEvents, all, (key) => deletes.waiting(key));
+      if (kept !== hiddenEvents) hiddenEvents = kept;
+    });
+  });
+
   onMount(() => {
     let disposed = false;
     const stops: (() => void)[] = [];
@@ -416,6 +537,14 @@
     keep(onTaskData((next) => ((heard.data = true), isNewerData(data, next) && (data = next))));
     keep(onFilterResult((next) => ((heard.filter = true), (filter = next))));
     keep(onDoneToday((next) => (done = next)));
+    // The done history has a reading of its own too: only the week over Done today needs it.
+    let heardHistory = false;
+    keep(onDoneHistory((next) => ((heardHistory = true), (history = next))));
+    getDoneHistory()
+      .then((initial) => {
+        if (!heardHistory) history = initial;
+      })
+      .catch((error) => console.error("could not read the done history", error));
     // The calendar has a reading of its own, so that a failure there never holds the widget back.
     let heardCalendar = false;
     keep(onCalendarEvents((next) => ((heardCalendar = true), (calendar = next))));
@@ -456,7 +585,9 @@
       stops.forEach((stop) => stop());
       clearInterval(clock);
       clearTimeout(noticeTimer);
-      clearTimeout(moveUndoTimer);
+      clearTimeout(undoTimer);
+      // A widget closed within an event's Undo time deletes nothing.
+      deletes.dropAll();
     };
   });
 
@@ -583,15 +714,29 @@
     if (adding) endSearch();
   }
 
+  /** "Add to calendar" in an opened task: the add box opens, or stays open, on an event for the task, in Event mode. */
+  function blockTime(task: Task) {
+    eventDraft = draftForTask(task, today, new Date());
+    if (adding) return;
+    adding = true;
+    endSearch();
+  }
+
   // Folded away, the search box is gone, and so is the search.
   $effect(() => {
     if (compact) untrack(endSearch);
   });
 
   // The add box's text lasts while the box shows, or while the search stands
-  // in for it; closed any other way, the box lets its text go, as it did before.
+  // in for it; closed any other way, the box lets its text go, as it did
+  // before, and opens next time on a task.
   $effect(() => {
-    if (!adding && !searching) untrack(() => (addText = ""));
+    if (adding || searching) return;
+    untrack(() => {
+      addText = "";
+      addMode = "task";
+      eventDraft = null;
+    });
   });
 
   /**
@@ -703,15 +848,15 @@
   }
 
   /**
-   * Takes back what the Undo bar offers: a move, by sending the old date back,
-   * or else the completions, with the focus task if completing it took it away.
+   * Takes back what the Undo bar offers: a move, an event's change or its
+   * delete (`undoAction`), or else the completions, with the focus task if
+   * completing it took it away.
    */
   function undo() {
-    const move = moveUndo;
-    if (move) {
-      clearMoveUndo();
-      if (keyed && hasKeyboard() && activeTaskId() === move.edit.id) followMoved(move.edit.id);
-      updateTask(move.edit).catch(sayFailure);
+    const action = undoAction;
+    if (action) {
+      clearUndoAction();
+      action.run();
       return;
     }
     if (!undoText) return;
@@ -720,16 +865,36 @@
     void undoComplete();
   }
 
-  function clearMoveUndo() {
-    clearTimeout(moveUndoTimer);
-    moveUndo = null;
+  /**
+   * The Undo bar offers to take back what was just done, for MOVE_UNDO_MS, in
+   * place of whatever it offered before. Returns its serial, by which the one
+   * who offered it can tell whether the bar is still theirs.
+   */
+  function offerUndo(text: string, run: () => void): number {
+    const serial = ++undoSerial;
+    clearTimeout(undoTimer);
+    undoAction = { text, serial, run };
+    undoTimer = setTimeout(() => {
+      if (undoAction?.serial === serial) undoAction = null;
+    }, MOVE_UNDO_MS);
+    return serial;
   }
 
-  // A completion takes away a move's Undo: the bar offers the newest.
+  function clearUndoAction() {
+    clearTimeout(undoTimer);
+    undoAction = null;
+  }
+
+  /** Takes the Undo bar away if it is still the one with `serial`. */
+  function withdrawUndo(serial: number) {
+    if (undoAction?.serial === serial) clearUndoAction();
+  }
+
+  // A completion takes away the other Undo: the bar offers the newest.
   let lastUndoKey = "";
   $effect(() => {
     const key = undoKey;
-    if (key !== "" && key !== lastUndoKey) clearMoveUndo();
+    if (key !== "" && key !== lastUndoKey) clearUndoAction();
     lastUndoKey = key;
   });
 
@@ -1013,15 +1178,15 @@
     if (!rowActions(task.id).edit) return;
     const edit = rescheduleEdit(task, day);
     if (!edit) return;
-    const serial = ++moveSerial;
-    clearTimeout(moveUndoTimer);
-    moveUndo = { edit: undoMoveEdit(task), text: moveSummary(task, day, today), serial };
-    moveUndoTimer = setTimeout(() => {
-      if (moveUndo?.serial === serial) moveUndo = null;
-    }, MOVE_UNDO_MS);
+    const back = undoMoveEdit(task);
+    // Undo sends the old date back; the keyboard follows the task if it is still on it.
+    const serial = offerUndo(moveSummary(task, day, today), () => {
+      if (keyed && hasKeyboard() && activeTaskId() === back.id) followMoved(back.id);
+      updateTask(back).catch(sayFailure);
+    });
     if (fromKeyboard && hasKeyboard()) followMoved(task.id);
     updateTask(edit).catch((reason) => {
-      if (moveUndo?.serial === serial) clearMoveUndo();
+      withdrawUndo(serial);
       say(messageOf(reason));
     });
   }
@@ -1044,19 +1209,90 @@
     }
   }
 
-  // Dragging a task to another day (see drag.ts). While it lasts, the list
-  // shows where it can go; a drop moves it the way the reschedule buttons do.
+  // Changing calendar events. Only the backend changes them, and only an
+  // `editable` one; the page shows a change once Google has taken it, as the
+  // backend then sends the events anew. Undo sends the old name, start and end
+  // back. A delete is held back for the Undo time, the event hidden meanwhile.
+
+  /**
+   * Sends a change to `event`, made in its details or by a drag. Once Google
+   * has taken it, the Undo bar says `text` and offers to put the event back as
+   * it was. Rejects with the backend's sentence; nothing is offered then.
+   */
+  async function changeCalendarEvent(event: CalendarEvent, edit: EventEdit, text = eventChangeSummary(event, edit)): Promise<void> {
+    try {
+      await changeEvent(event.key, edit);
+    } catch (reason) {
+      throw messageOf(reason);
+    }
+    const back = undoEditOf(event, edit);
+    offerUndo(text, () => {
+      changeEvent(event.key, back).catch(sayFailure);
+    });
+  }
+
+  /** An event dropped on a day starts on it, at the same local time and for as long as before. On that day already, nothing is sent. */
+  function moveEventTo(event: CalendarEvent, day: Day) {
+    const edit = moveToDay(event, day, localZone());
+    if (!edit) return;
+    changeCalendarEvent(event, edit, eventMoveSummary(event, day, today)).catch(sayFailure);
+  }
+
+  /**
+   * Delete in an event's details. The event is hidden at once and the Undo bar
+   * offers it back; only when the Undo time is over is the delete sent, so a
+   * widget closed before then deletes nothing. If Google refuses it, the event
+   * shows again and the widget says why.
+   */
+  function deleteCalendarEvent(event: CalendarEvent) {
+    const key = event.key;
+    let serial = 0;
+    const deferred = deletes.defer(key, () => {
+      // Its time is over: the bar has nothing left to take back. Once it is
+      // deleted, the backend sends the events without it, which takes it off
+      // the hidden ones (the effect above).
+      withdrawUndo(serial);
+      deleteEvent(key).catch((reason) => {
+        hiddenEvents = withoutKey(hiddenEvents, key);
+        say(messageOf(reason));
+      });
+    });
+    if (!deferred) return;
+    if (eventOpen === key) eventOpen = null;
+    hiddenEvents = withKey(hiddenEvents, key);
+    serial = offerUndo(eventDeleteSummary(event), () => {
+      if (deletes.cancel(key)) hiddenEvents = withoutKey(hiddenEvents, key);
+    });
+  }
+
+  /** The event the widget shows by `key`, if it does. */
+  const shownEvent = (key: string | null | undefined) => (key ? shownEvents.find((each) => each.key === key) : undefined);
+
+  // Dragging a task or an event to another day (see drag.ts). While it
+  // lasts, the list shows where it can go; a drop moves a task the way the
+  // reschedule buttons do, and an event to start on that day (an event
+  // cannot lose its date, so No date takes none). An event is known by
+  // `eventDragId` of its key, which no task's id can be.
   $effect(() => {
     const element = list;
     if (!element) return;
     return attachDrag(element, {
-      pick: (row) => {
+      pick: (row, kind) => {
+        if (kind === "event") {
+          const event = shownEvent(row.dataset.eventKey);
+          return event?.editable ? eventDragId(event.key) : null;
+        }
         const id = taskOf(row)?.id ?? null;
         return id !== null && rowActions(id).edit ? id : null;
       },
       begin: (id, x, y) => {
-        const task = data.tasks.find((each) => each.id === id);
-        dragging = { id, name: task ? plainText(task.content) : "" };
+        const eventKey = draggedEventKey(id);
+        if (eventKey !== null) {
+          dragging = { id, name: shownEvent(eventKey)?.title ?? "" };
+        } else {
+          const task = data.tasks.find((each) => each.id === id);
+          dragging = { id, name: task ? plainText(task.content) : "" };
+        }
         dropHover = null;
         ghostAt = { x, y };
       },
@@ -1065,6 +1301,13 @@
         if (target !== dropHover) dropHover = target;
       },
       drop: (id, target) => {
+        const eventKey = draggedEventKey(id);
+        if (eventKey !== null) {
+          const day = eventDropDay(target);
+          const event = shownEvent(eventKey);
+          if (day !== undefined && event?.editable) moveEventTo(event, day);
+          return;
+        }
         const day = dropDayOf(target);
         const task = data.tasks.find((each) => each.id === id);
         if (day !== undefined && task) reschedule(task, day, false);
@@ -1082,6 +1325,15 @@
     // The service could not be reached: the add is kept and sent later.
     if (added && isPendingId(added.id)) return queuedAddMessage(sourceName);
     return addedSummary(added, data, new Date());
+  }
+
+  /** The add box in Event mode. Resolves to what the box says it added; rejects with the backend's sentence, which the form shows. No Undo, as for a task. */
+  async function addCalendarEvent(event: NewEvent): Promise<string> {
+    try {
+      return eventAddedSummary(await addEvent(event), today);
+    } catch (reason) {
+      throw messageOf(reason);
+    }
   }
 
   function fold() {
@@ -1150,6 +1402,23 @@
     oncompletesubtask={(task) => complete(task)}
     onopenlink={openAddress}
     onopentask={() => openInSource(row.task)}
+    onblocktime={eventCalendars.length > 0 ? () => blockTime(row.task) : undefined}
+  />
+{/snippet}
+
+<!-- A calendar event in a day's list, Today's, Upcoming's or the Timeline's: opened, changed, deleted and dragged the same way in each. -->
+{#snippet eventRow(event: EventRowModel)}
+  <EventRow
+    row={event}
+    {today}
+    open={eventOpen === event.key}
+    ontoggle={() => (eventOpen = eventOpen === event.key ? null : event.key)}
+    onopenlink={openAddress}
+    readOnlyReason={readOnlyReason(event.event, ui?.google)}
+    onchange={(edit) => changeCalendarEvent(event.event, edit)}
+    ondelete={() => deleteCalendarEvent(event.event)}
+    draggable={event.event.editable}
+    dragging={draggingEvent === event.key}
   />
 {/snippet}
 
@@ -1290,6 +1559,10 @@
       title={addTitle(caps, sourceName, parses)}
       placeholder={addPlaceholder(caps, parses)}
       reading={parses ? { caps, kind: ui?.source.kind ?? "todoist", name: sourceName } : null}
+      {eventCalendars}
+      onaddevent={addCalendarEvent}
+      {eventDraft}
+      bind:mode={addMode}
     />
   {:else if connected && searching}
     <SearchBox
@@ -1318,17 +1591,47 @@
         </ul>
       {/if}
     {:else if showDone && connected && caps.completedToday}
-      <DoneToday rows={doneToday} projects={data.projects} note={doneText} {sourceName} onrestore={restore} onclose={() => (showDone = false)} />
+      <DoneToday
+        rows={doneToday}
+        projects={data.projects}
+        note={doneText}
+        {sourceName}
+        week={doneDays}
+        streak={doneRun}
+        {history}
+        {today}
+        sourceKind={ui?.source.kind ?? null}
+        onrestore={restore}
+        onclose={() => (showDone = false)}
+      />
     {:else if body === "connect"}
       {#if ui && chooserShown}
         <SourceChooser {ui} onpick={() => (pickedAccount = true)} />
       {:else}
         <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} pending={status?.pending ?? 0} onback={ui?.chooseSource && pickedAccount ? () => (pickedAccount = false) : undefined} />
       {/if}
+    {:else if body === "list" && view.kind === "day"}
+      <!-- The Timeline: Today's tasks and events laid out by time, each task in the same row as everywhere. -->
+      <Timeline
+        {model}
+        events={shownEvents}
+        {today}
+        {now}
+        timesOfDay={caps.timesOfDay}
+        {taskRow}
+        {eventOpen}
+        ontoggleevent={(key) => (eventOpen = eventOpen === key ? null : key)}
+        onopenlink={openAddress}
+        onmoveoverdue={moveOverdue}
+        readOnlyReasonOf={(event) => readOnlyReason(event, ui?.google)}
+        onchangeevent={changeCalendarEvent}
+        ondeleteevent={deleteCalendarEvent}
+        {draggingEvent}
+      />
     {:else if body === "list"}
       {#each model.groups as group (group.id)}
-        <!-- While a task is dragged, a day's heading takes it (No date's takes its date away). -->
-        {@const target = dragging && group.dropDay !== null ? group.dropDay : null}
+        <!-- While a task is dragged, a day's heading takes it (No date's takes its date away); an event, only a day's. -->
+        {@const target = dragging && group.dropDay !== null && !(draggingEvent !== null && group.dropDay === "none") ? group.dropDay : null}
         <section class="group" class:overdue={group.tone === "overdue"} class:muted={group.tone === "muted"}>
           {#if group.title !== null}
             {#if group.collapsible}
@@ -1369,16 +1672,10 @@
             {/if}
           {/if}
           {#if group.events.length > 0}
-            <!-- Calendar events, above the tasks of the day: read-only, reached with Tab, never counted. -->
+            <!-- Calendar events, above the tasks of the day: reached with Tab, never counted. -->
             <ul class="rows events">
               {#each group.events as event (event.key)}
-                <EventRow
-                  row={event}
-                  {today}
-                  open={eventOpen === event.key}
-                  ontoggle={() => (eventOpen = eventOpen === event.key ? null : event.key)}
-                  onopenlink={openAddress}
-                />
+                {@render eventRow(event)}
               {/each}
             </ul>
           {/if}
@@ -1480,6 +1777,11 @@
       <button class="done-button" class:active={showDone} type="button" aria-expanded={showDone} title={showDone ? "Back to the tasks" : "What was completed today"} onclick={toggleDone}>
         {doneLabel(doneCount)}
       </button>
+    {:else if weekButton}
+      <!-- Nothing done yet today, but the week has some: the same list, with the week over it. -->
+      <button class="done-button" class:active={showDone} type="button" aria-expanded={showDone} title={showDone ? "Back to the tasks" : "What was completed in the last seven days"} onclick={toggleDone}>
+        Done this week
+      </button>
     {/if}
     <!-- During a peek the keys need the room. -->
     {#if ui && !peeking}<span class="version">v{ui.version}</span>{/if}
@@ -1492,7 +1794,7 @@
   </footer>
 
   {#if dragging}
-    <!-- The task's name follows the pointer while it is dragged. -->
+    <!-- The name of the task or the event follows the pointer while it is dragged. -->
     <div class="ghost" aria-hidden="true" style:transform="translate({ghostAt.x + 14}px, {ghostAt.y + 10}px)">{dragging.name}</div>
   {/if}
   {/if}

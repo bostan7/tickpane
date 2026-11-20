@@ -12,12 +12,12 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.16.0 and
-#                                        0.16.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.17.0 and
+#                                        0.17.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.15.0, commit
-#                                        eb62d4b) in a detached git worktree with
+#                                        the user has installed (0.16.0, commit
+#                                        1b788b1) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
@@ -58,12 +58,12 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.16.0',
-    [string]$Second = '0.16.1',
+    [string]$First = '0.17.0',
+    [string]$Second = '0.17.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.15.0',
-    [string]$PreviousCommit = 'eb62d4b',
+    [string]$Previous = '0.16.0',
+    [string]$PreviousCommit = '1b788b1',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
@@ -825,9 +825,9 @@ function Test-Update {
 }
 
 # $First over a $Previous copy that was installed and started but never
-# connected: its settings file exists, there is no token. An existing install
-# keeps its screens, so the chooser stays away and the Todoist connect screen
-# shows as before.
+# connected: its settings file exists, there is no token. The update keeps its
+# screens: the Todoist connect screen as before, and the first-start chooser
+# only when that copy offered it too (0.16.0 and later, see below).
 function Test-UpdateUnconnected {
     $folder = "previous-$Previous"
     Section "An update from $Previous to $First over a copy that never connected"
@@ -842,6 +842,13 @@ function Test-UpdateUnconnected {
     Check "the $Previous copy has written its settings file" (Wait-Until { Test-Path -LiteralPath $settingsFile } 20)
     Stop-Copy $program
     Check 'there is still no token entry' (-not ((Get-CredentialNames) -contains $tokenEntry))
+    # From 0.16.0 on, a first start that never connected writes
+    # "sourceChosen": false and keeps offering the first-start chooser until a
+    # source is connected, so an update over such a copy keeps offering it. A
+    # copy from before 0.16.0 wrote nothing about it: it is an existing install,
+    # whose screens stay as they were.
+    $before = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
+    $notChosenYet = $null -ne $before.PSObject.Properties['sourceChosen'] -and $before.sourceChosen -eq $false
 
     $code = Invoke-Setup $First '/S'
     Check "the $First installer finishes over it" ($code -eq 0) "exit code $code"
@@ -849,12 +856,20 @@ function Test-UpdateUnconnected {
     Start-Copy $program 'updated-unconnected' -Cdp
     Wait-Page
     $ui = Invoke-Backend 'get_ui_state'
-    Check 'the updated copy never shows the first-start chooser: an existing install keeps its screens' ($ui.chooseSource -eq $false) "chooseSource $($ui.chooseSource)"
+    if ($notChosenYet) {
+        Check "the updated copy still offers the first-start chooser, as the $Previous copy did (it never connected)" ($ui.chooseSource -eq $true) "chooseSource $($ui.chooseSource)"
+    } else {
+        Check 'the updated copy never shows the first-start chooser: an existing install keeps its screens' ($ui.chooseSource -eq $false) "chooseSource $($ui.chooseSource)"
+    }
     Check 'its source is still Todoist, not connected: the Todoist connect screen as before' ($ui.source.kind -eq 'todoist' -and -not $ui.source.connected) "$($ui.source.kind) $($ui.source.connected)"
     Check 'its settings are kept (opacity 42)' ($ui.opacity -eq 42) $ui.opacity
     Stop-Copy $program
     $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
-    Check 'the settings say the source was chosen, or say nothing about it (never "sourceChosen": false)' ($null -eq $settings.PSObject.Properties['sourceChosen'] -or $settings.sourceChosen -eq $true) "$($settings.sourceChosen)"
+    if ($notChosenYet) {
+        Check 'the settings still say no source was chosen ("sourceChosen": false)' ($settings.sourceChosen -eq $false) "$($settings.sourceChosen)"
+    } else {
+        Check 'the settings say the source was chosen, or say nothing about it (never "sourceChosen": false)' ($null -eq $settings.PSObject.Properties['sourceChosen'] -or $settings.sourceChosen -eq $true) "$($settings.sourceChosen)"
+    }
     Check 'still no token entry' (-not ((Get-CredentialNames) -contains $tokenEntry))
     Remove-TestTraces
 }

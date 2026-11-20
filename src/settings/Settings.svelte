@@ -30,6 +30,7 @@
     type UiState,
   } from "../lib/backend";
   import BackupSection from "./BackupSection.svelte";
+  import DaySection from "./DaySection.svelte";
   import GoogleSection from "./GoogleSection.svelte";
   import HotkeyField from "./HotkeyField.svelte";
   import SkinPicker from "./SkinPicker.svelte";
@@ -287,6 +288,8 @@
           <button class="button" type="button" disabled={!ui.reminders} onclick={tryReminder}>{testSent ? "Sent" : "Show a test reminder"}</button>
         </div>
       </section>
+
+      <DaySection {ui} />
 
       <section aria-labelledby="windows-heading">
         <h2 id="windows-heading">Windows</h2>

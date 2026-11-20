@@ -18,18 +18,61 @@ export function googleStage(status: GoogleStatus, waiting: boolean): GoogleStage
   return status.clientSaved ? "signedOut" : "noClient";
 }
 
-/** What was allowed at sign-in, as a phrase; null while signed out or when nothing was allowed. */
-export function allowedText(tasks: boolean, calendar: boolean): string | null {
-  if (tasks && calendar) return "Google Tasks and Google Calendar (read only)";
+/** The permission that lets Tickpane add and change events on the user's own calendars. */
+export const CALENDAR_WRITE_SCOPE = "https://www.googleapis.com/auth/calendar.events.owned";
+
+/**
+ * What was allowed at sign-in, as a phrase; null while signed out or when
+ * nothing was allowed. `calendarWrite` counts only with `calendar`.
+ */
+export function allowedText(tasks: boolean, calendar: boolean, calendarWrite = false): string | null {
+  const calendarText = calendarWrite ? "Google Calendar (add and change events)" : "Google Calendar (read only)";
+  if (tasks && calendar) return `Google Tasks and ${calendarText}`;
   if (tasks) return "Google Tasks";
-  if (calendar) return "Google Calendar (read only)";
+  if (calendar) return calendarText;
   return null;
 }
 
+type Allowed = Pick<GoogleStatus, "tasksAllowed" | "calendarAllowed"> & Partial<Pick<GoogleStatus, "calendarWriteAllowed">>;
+
 /** The line that says what a signed-in Google allows, from the status or from how a sign-in ended. */
-export function allowedLine(allowed: Pick<GoogleStatus, "tasksAllowed" | "calendarAllowed">): string {
-  const text = allowedText(allowed.tasksAllowed, allowed.calendarAllowed);
+export function allowedLine(allowed: Allowed): string {
+  const text = allowedText(allowed.tasksAllowed, allowed.calendarAllowed, allowed.calendarWriteAllowed ?? false);
   return text ? `Allowed: ${text}.` : "Nothing is allowed yet.";
+}
+
+/** Under the tick for adding and changing events at sign-in. */
+export const CALENDAR_WRITE_NOTE = "Tickpane never sends invitations or updates to guests. Events with guests stay read only.";
+
+/** What a signed-in Google Calendar lets the widget do with events; null without Calendar. */
+export function calendarEventsLine(allowed: Allowed): string | null {
+  if (!allowed.calendarAllowed) return null;
+  return allowed.calendarWriteAllowed
+    ? "Tickpane can add and change your own events without guests, on calendars you own. It never sends invitations or updates to guests."
+    : "Events are read only.";
+}
+
+/**
+ * How to let Tickpane add and change events once Calendar is allowed read
+ * only: the permission has to be added to the user's own Google Cloud project
+ * first, and a desktop app cannot ask for more later, so it takes signing in
+ * again. Null when it is allowed already, or without Calendar.
+ */
+export function calendarWriteHint(allowed: Allowed): string | null {
+  if (!allowed.calendarAllowed || allowed.calendarWriteAllowed) return null;
+  return `To add and change events from the widget, add the scope ${CALENDAR_WRITE_SCOPE} under Data Access in your Google Cloud project, then sign in again with “Add and change events on my own calendars” ticked. Google does not let a desktop app add permissions later.`;
+}
+
+/** What the list of calendars says about them. */
+export function calendarsNote(allowed: Pick<GoogleStatus, "calendarWriteAllowed">): string {
+  return allowed.calendarWriteAllowed
+    ? "Their events show in Today, the Timeline and Upcoming. On the ones you own, Tickpane can add and change your events without guests."
+    : "Tickpane only reads them. Their events show in Today, the Timeline and Upcoming.";
+}
+
+/** Whether the list marks a calendar "read only": chosen for the widget, events may be changed, but not on this one. */
+export function readOnlyCalendar(calendar: Pick<CalendarInfo, "id" | "writable">, chosen: readonly string[], allowed: Pick<GoogleStatus, "calendarWriteAllowed">): boolean {
+  return allowed.calendarWriteAllowed && chosen.includes(calendar.id) && !calendar.writable;
 }
 
 /**
@@ -41,6 +84,25 @@ export function addLaterHint(allowed: Pick<GoogleStatus, "tasksAllowed" | "calen
   if (allowed.tasksAllowed && allowed.calendarAllowed) return null;
   const missing = allowed.tasksAllowed ? "Google Calendar" : "Google Tasks";
   return `To add ${missing}, sign out and sign in again with it ticked. Google does not let a desktop app add permissions later.`;
+}
+
+/** The two Calendar ticks of the sign-in boxes. */
+export interface CalendarTicks {
+  calendar: boolean;
+  /** Add and change events on my own calendars; only with `calendar`. */
+  write: boolean;
+}
+
+/**
+ * The Calendar ticks once the saved sign-in's permission to change events is
+ * known (`calendarWriteGranted`, which stays true after Google has refused the
+ * sign-in): with it, "Add and change events" starts ticked, and Calendar's
+ * tick with it, so that signing in again keeps it; without it, unticked, as on
+ * a first sign-in. The page applies this only when that permission changes,
+ * so the user can still untick the box. Never ticked without Calendar.
+ */
+export function startingCalendarTicks(status: Pick<GoogleStatus, "calendarWriteGranted">, ticks: CalendarTicks): CalendarTicks {
+  return status.calendarWriteGranted ? { calendar: true, write: true } : { calendar: ticks.calendar, write: false };
 }
 
 /** Whether the sign-in button can be pressed: at least one of the two ticks is needed. */

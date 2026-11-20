@@ -114,7 +114,9 @@
     error = null;
     try {
       // Tasks is what is wanted here; Calendar stays as it was allowed before, else it is asked for too.
-      const url = await googleSignIn(true, googleStatus?.signedIn ? googleStatus.calendarAllowed : true);
+      // Changing events is asked for again only when the saved sign-in had it: signing in again keeps it.
+      // calendarWriteGranted, since calendarWriteAllowed is false once Google has refused the sign-in.
+      const url = await googleSignIn(true, googleStatus?.signedIn ? googleStatus.calendarAllowed : true, googleStatus?.calendarWriteGranted ?? false);
       // The end may have come already: then there is nothing to open again.
       if (waiting) signInUrl = url;
     } catch (reason) {

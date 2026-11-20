@@ -52,8 +52,20 @@ settings" in the taskbar.
   the screen says that Windows starts another copy and offers **Start this
   copy instead**; if the old copy is gone, Tickpane corrects the entry by
   itself the next time it starts.
+- **Day at a glance**: see [below](#day-at-a-glance).
 - **Google**: the OAuth client ID and secret (**Save client**), the sign-in, and
-  the calendars for the widget. It starts with the text "Tickpane signs in to
+  the calendars for the widget. Under **Sign in for** are **Google Tasks**,
+  **Google Calendar** and, under Calendar, **Add and change events on my own
+  calendars**, with the note "Tickpane never sends invitations or updates to
+  guests. Events with guests stay read only." Leave that box unticked and the
+  calendar is read only. Once signed in, the screen says what was allowed, for
+  example "Google Tasks and Google Calendar (add and change events)", and either
+  "Tickpane can add and change your own events without guests, on calendars you
+  own. It never sends invitations or updates to guests." or "Events are read
+  only.". When Calendar was allowed read only, it also says how to add the
+  permission and offers **Sign in again to add and change events** (see
+  [Adding and changing events](sources.md#adding-and-changing-events)). In the
+  list of calendars, one that Tickpane cannot change is marked "read only". It starts with the text "Tickpane signs in to
   Google with an OAuth client you create once in Google Cloud. The Google
   setup guide, docs/sources.md on Tickpane’s GitHub page, walks you through
   it." See
@@ -73,6 +85,23 @@ settings" in the taskbar.
   also has **Open folder** and **Change folder…**. See
   [On this PC](markdown.md#keeping-your-tasks-on-this-pc).
 
+### Day at a glance
+
+- **Morning summary**: on or off (on to begin with). Once a day, a quiet
+  notification says what today holds: "Today: 4 tasks, 2 events", the first
+  items and how many are overdue. If the PC is off at that time, it comes when
+  it starts, up to four hours later. See
+  [The morning summary](using.md#the-morning-summary).
+- **Time**: when the summary comes; 08:00 to begin with. It is off (greyed)
+  while the summary is off.
+- **Show it now** shows the summary at once, to see what it looks like, and
+  says "Sent".
+- **Done history**: Tickpane keeps what you complete, on this PC only, for the
+  week over Done today and the streak (see [Done today](using.md#done-today)).
+  It is not in backups. **Clear history** asks "Clear the history?"; **Yes**
+  erases it, and the week and the streak start again from what you complete
+  next.
+
 ### Several monitors
 
 The widget remembers its place for each arrangement of monitors (which
@@ -87,9 +116,11 @@ window opens beside the widget, on the widget's monitor.
 
 Under "Back up and restore", **Export…** saves one file, `Tickpane
 backup <date>.tickpane-backup.json`, wherever you choose. It holds your
-settings (hotkeys, appearance, reminders, the view, the widget's place), the
+settings (hotkeys, appearance, reminders, the morning summary and its time, the
+view, the widget's place), the
 Notion mapping, your chosen calendars and the skins you installed. It never
-holds a sign-in, a token or the Google client ID and secret: connect those
+holds a sign-in, a token, the Google client ID and secret or the done
+history: connect those
 again on the new PC.
 
 **Import…** opens a file and first shows a preview of what would

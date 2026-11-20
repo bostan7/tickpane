@@ -15,6 +15,7 @@ mod effects;
 mod focus;
 mod geometry;
 mod google;
+mod history;
 mod hotkey;
 mod identity;
 mod links;
@@ -30,6 +31,7 @@ mod settings_window;
 mod skins;
 mod source;
 mod store;
+mod summary;
 mod sync;
 mod toasts;
 mod todoist;
@@ -248,12 +250,13 @@ fn google_forget_client(app: AppHandle) -> Result<(), String> {
 
 /// Starts a Google sign-in for Tasks, Calendar or both: the consent page
 /// opens in the browser and the address of it is returned, to offer opening
-/// it again. How it ends comes as `google-sign-in`. The error is a message
-/// for the user.
+/// it again. How it ends comes as `google-sign-in`. `calendar_write` also
+/// asks to add and change events on the user's own calendars, only with
+/// Calendar. The error is a message for the user.
 #[tauri::command]
-async fn google_sign_in(app: AppHandle, tasks: bool, calendar: bool) -> Result<String, String> {
+async fn google_sign_in(app: AppHandle, tasks: bool, calendar: bool, calendar_write: bool) -> Result<String, String> {
     let google = app.state::<Arc<GoogleAuth>>().inner().clone();
-    let pending = oauth::SignIn::start(google, tasks, calendar).await?;
+    let pending = oauth::SignIn::start(google, tasks, calendar, calendar_write).await?;
     let url = pending.url().to_string();
     let handle = app.clone();
     tauri::async_runtime::spawn(async move { finish_google_sign_in(handle, pending).await });
@@ -282,10 +285,18 @@ async fn finish_google_sign_in(app: AppHandle, pending: oauth::SignIn) {
             if let Err(error) = app.run_on_main_thread(move || app::after_google_sign_in(&handle)) {
                 eprintln!("google: {error}");
             }
-            GoogleSignIn { state: SignInState::Done, message: problem.filter(|_| asked.tasks), tasks_allowed: done.granted.tasks, calendar_allowed: done.granted.calendar }
+            GoogleSignIn {
+                state: SignInState::Done,
+                message: problem.filter(|_| asked.tasks),
+                tasks_allowed: done.granted.tasks,
+                calendar_allowed: done.granted.calendar,
+                calendar_write_allowed: done.granted.calendar_write,
+            }
         }
-        Outcome::Failed(message) => GoogleSignIn { state: SignInState::Failed, message: Some(message), tasks_allowed: false, calendar_allowed: false },
-        Outcome::Cancelled => GoogleSignIn { state: SignInState::Cancelled, message: None, tasks_allowed: false, calendar_allowed: false },
+        Outcome::Failed(message) => {
+            GoogleSignIn { state: SignInState::Failed, message: Some(message), tasks_allowed: false, calendar_allowed: false, calendar_write_allowed: false }
+        }
+        Outcome::Cancelled => GoogleSignIn { state: SignInState::Cancelled, message: None, tasks_allowed: false, calendar_allowed: false, calendar_write_allowed: false },
         // Another sign-in took its place, and will say how it ends.
         Outcome::Superseded => return,
     };
@@ -336,6 +347,36 @@ fn get_calendar_events(app: AppHandle) -> calendar::CalendarData {
 async fn open_event(app: AppHandle, key: String) -> Result<(), String> {
     let link = app.state::<CalendarEngine>().event_link(&key)?;
     links::open(links::checked(&link, None)?).await
+}
+
+/// The calendars an event can be added to, from memory: chosen, owned by the
+/// user, with the write permission granted; the primary one first.
+#[tauri::command]
+fn get_event_calendars(app: AppHandle) -> Vec<CalendarInfo> {
+    app.state::<CalendarEngine>().event_calendars()
+}
+
+/// Adds an event to one of the user's own calendars, sending no invitation;
+/// returns it as the widget shows it. The error is a message for the user.
+#[tauri::command]
+async fn add_event(app: AppHandle, event: calendar::NewEvent) -> Result<google::calendar::CalendarEvent, String> {
+    app.state::<CalendarEngine>().add_event(&app, event).await
+}
+
+/// Changes one of the user's own events without guests (one occurrence of a
+/// repeating one), sending no update; returns it as it is now. The error is
+/// a message for the user.
+#[tauri::command]
+async fn change_event(app: AppHandle, key: String, edit: calendar::EventEdit) -> Result<google::calendar::CalendarEvent, String> {
+    app.state::<CalendarEngine>().change_event(&app, &key, edit).await
+}
+
+/// Deletes one of the user's own events without guests (cancels one
+/// occurrence of a repeating one), sending no cancellation. The error is a
+/// message for the user.
+#[tauri::command]
+async fn delete_event(app: AppHandle, key: String) -> Result<(), String> {
+    app.state::<CalendarEngine>().delete_event(&app, &key).await
 }
 
 /// The widget's Refresh: the tasks, and the calendar (at most every 30 seconds).
@@ -791,6 +832,10 @@ fn main() {
             set_google_calendars,
             google_calendars,
             get_calendar_events,
+            get_event_calendars,
+            add_event,
+            change_event,
+            delete_event,
             open_event,
             refresh,
             complete_task,
@@ -818,6 +863,11 @@ fn main() {
             set_reminder_lead,
             test_reminder,
             check_reminders,
+            summary::set_day_summary,
+            summary::set_morning_summary,
+            summary::test_morning_summary,
+            history::get_done_history,
+            history::clear_done_history,
             get_done_today,
             refresh_done_today,
             restore_task,
@@ -968,6 +1018,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let glass_tint = effects::tint_with(skin.skin.tint, skins::effective_glass(loaded.settings.opacity, skin.skin.glass));
     let locked = loaded.settings.locked;
     let (reminders_on, reminder_lead) = (loaded.settings.reminders, loaded.settings.reminder_lead);
+    let (summary_on, summary_minutes) = (loaded.settings.morning_summary, loaded.settings.morning_summary_minutes);
 
     // The Google sign-in, for Google Tasks and the calendar, kept in the same
     // Credential Manager the engine uses. Whatever it changes, the pages are told.
@@ -1018,6 +1069,9 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let app_id = app.config().identifier.clone();
     // The focus task and its timer, kept beside the reminders: a mock run has its own.
     app.manage(focus::Focus::start(app, cache_dir.join("focus.json"), app_id.clone()));
+    // The morning summary and the done history, beside the reminders: a mock run has its own.
+    app.manage(summary::Summary::start(app, cache_dir.join("summary.json"), app_id.clone(), summary_on, summary_minutes));
+    app.manage(history::History::start(app, cache_dir.join("done-history.json")));
     app.manage(Reminders::start(app, cache_dir.join("reminders.json"), app_id, reminders_on, reminder_lead));
 
     // Created hidden; `desktop_pin` shows it once it is styled, placed and painted.

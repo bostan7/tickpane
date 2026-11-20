@@ -1,17 +1,23 @@
-//! Google Calendar, read only: the user's calendar list and the events of the
-//! calendars chosen for the widget, mapped onto what the pages show.
+//! Google Calendar: the user's calendar list and the events of the calendars
+//! chosen for the widget, mapped onto what the pages show; and, since
+//! milestone 15, adding, changing and deleting the user's own events.
 //!
 //! Events are read as a window around now (36 hours back, 10 days ahead), one
 //! occurrence of a repeating event at a time (`singleEvents`). A full read
 //! keeps the `nextSyncToken` Google gives; the reads in between ask for what
 //! changed since, which Google does not combine with a window, so what falls
 //! outside it is dropped here. Declined, cancelled and working-location events
-//! are left out. Nothing is ever written to Google.
+//! are left out.
+//!
+//! Writes go only to calendars the user owns (`owned`) and only to events of
+//! their own without guests (`may_change`), and never send invitations or
+//! updates (`sendUpdates=none`). The checks before a write are the engine's
+//! (`crate::calendar`); here are the rules and the requests.
 
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{json, Map, Value};
 
 use super::http::{self, query_value, segment, Api, GoogleFailure, Method};
 use super::GoogleAuth;
@@ -41,6 +47,31 @@ const MAX_FULL_PAGES: usize = 10;
 const MAX_CHANGE_PAGES: usize = 4;
 /// The longest id taken from Google.
 const MAX_ID: usize = 1024;
+/// The longest access role or event type taken from Google.
+const MAX_WORD: usize = 64;
+/// Every write: Google sends no invitation, update or cancellation to anyone.
+const NO_UPDATES: &str = "sendUpdates=none";
+
+/// Which service an event comes from. Mirrored by `CalendarProvider` in src/lib/backend.ts.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum CalendarProvider {
+    #[default]
+    Google,
+    /// Outlook's events (milestone 16): always read-only.
+    Outlook,
+}
+
+impl CalendarProvider {
+    /// The service of an event by its key: Outlook's start with `outlook|`.
+    pub fn of_key(key: &str) -> CalendarProvider {
+        if key.starts_with("outlook|") {
+            CalendarProvider::Outlook
+        } else {
+            CalendarProvider::Google
+        }
+    }
+}
 
 /// One of the user's calendars, as the calendar list gives it and the cache keeps it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -54,6 +85,12 @@ pub struct KnownCalendar {
     pub color: Option<String>,
     #[serde(default)]
     pub primary: bool,
+    /// Google's `accessRole`: freeBusyReader, reader, writerWithoutPrivateAccess, writer or owner.
+    #[serde(default)]
+    pub access_role: Option<String>,
+    /// Google's `dataOwner`: the email of the owner, given for secondary calendars only.
+    #[serde(default)]
+    pub data_owner: Option<String>,
 }
 
 /// A calendar for Settings. Mirrored by `CalendarInfo` in src/lib/backend.ts.
@@ -66,6 +103,9 @@ pub struct CalendarInfo {
     pub primary: bool,
     /// Chosen for the widget.
     pub chosen: bool,
+    /// Tickpane may add and change events on it now: the user owns it, and
+    /// the write permission was granted.
+    pub writable: bool,
 }
 
 /// A start or end as Google gives it: `date` for an all-day event, else
@@ -108,14 +148,37 @@ pub struct StoredEvent {
     /// The event's page in Google Calendar; kept only when it passes `links::is_calendar_link`.
     #[serde(default)]
     pub link: Option<String>,
+    /// The organizer is the calendar this copy is on (`organizer.self`).
+    #[serde(default)]
+    pub organizer_self: bool,
+    /// Anyone but the user is invited, or Google left the guests out of its answer.
+    #[serde(default)]
+    pub guests: bool,
+    /// Its name and times cannot be changed (`locked`).
+    #[serde(default)]
+    pub locked: bool,
+    /// A copy of an event whose changes are not shared with the others (`privateCopy`).
+    #[serde(default)]
+    pub private_copy: bool,
+    /// Google's `eventType` when it gave one: default, birthday, focusTime, outOfOffice, workingLocation, fromGmail.
+    #[serde(default)]
+    pub event_type: Option<String>,
+    /// Google's `etag` of the event as it was read (or answered to a write):
+    /// a change or a delete goes with `If-Match`, so that it is made only to
+    /// the event as the widget showed it. None in a cache from before it was kept.
+    #[serde(default)]
+    pub etag: Option<String>,
 }
 
 /// An event as the pages show it. Mirrored by `CalendarEvent` in src/lib/backend.ts.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CalendarEvent {
-    /// `<calendarId>|<eventId>`, for `open_event`.
+    /// `<calendarId>|<eventId>`, for `open_event`, `change_event` and `delete_event`.
     pub key: String,
+    pub provider: CalendarProvider,
+    /// Tickpane may change it: worked out in Rust (`editable`), never taken from the page.
+    pub editable: bool,
     pub calendar_id: String,
     pub calendar_name: String,
     /// The calendar's colour, `#rrggbb`, or none.
@@ -199,7 +262,7 @@ pub fn is_hex_colour(text: &str) -> bool {
 }
 
 /// `YYYY-MM-DD` as Unix milliseconds of its midnight UTC.
-fn day_ms(date: &str) -> Option<i64> {
+pub(crate) fn day_ms(date: &str) -> Option<i64> {
     let bytes = date.as_bytes();
     let shaped = bytes.len() == 10
         && bytes.iter().enumerate().all(|(index, byte)| match index {
@@ -257,7 +320,9 @@ pub fn list_change(value: &Value) -> Option<ListChange> {
         .unwrap_or(UNNAMED)
         .to_string();
     let color = text(value, "backgroundColor").filter(|colour| is_hex_colour(colour)).map(str::to_string);
-    Some(ListChange::Put(KnownCalendar { id, name, color, primary: flag(value, "primary") }))
+    let access_role = text(value, "accessRole").filter(|role| role.len() <= MAX_WORD).map(str::to_string);
+    let data_owner = text(value, "dataOwner").filter(|owner| plausible_id(owner)).map(str::to_string);
+    Some(ListChange::Put(KnownCalendar { id, name, color, primary: flag(value, "primary"), access_role, data_owner }))
 }
 
 /// Folds list items into the calendars known, keeping Google's order; new ones go last.
@@ -273,18 +338,44 @@ pub fn merge_list(known: &mut Vec<KnownCalendar>, changes: Vec<ListChange>) {
     }
 }
 
-/// The calendars for Settings, with which are chosen.
-pub fn infos(calendars: &[KnownCalendar], chosen: &[String]) -> Vec<CalendarInfo> {
-    calendars
-        .iter()
-        .map(|calendar| CalendarInfo {
-            id: calendar.id.clone(),
-            name: calendar.name.clone(),
-            color: calendar.color.clone(),
-            primary: calendar.primary,
-            chosen: chosen.contains(&calendar.id),
-        })
-        .collect()
+/// The calendars for Settings, with which are chosen and, with the write
+/// permission (`write`), which Tickpane may add events to.
+pub fn infos(calendars: &[KnownCalendar], chosen: &[String], write: bool) -> Vec<CalendarInfo> {
+    let primary = primary_id(calendars);
+    calendars.iter().map(|calendar| info(calendar, chosen.contains(&calendar.id), write && owned(calendar, primary))).collect()
+}
+
+/// One calendar as Settings and the add form show it.
+pub fn info(calendar: &KnownCalendar, chosen: bool, writable: bool) -> CalendarInfo {
+    CalendarInfo { id: calendar.id.clone(), name: calendar.name.clone(), color: calendar.color.clone(), primary: calendar.primary, chosen, writable }
+}
+
+/// The id of the user's primary calendar, when the list has it.
+pub fn primary_id(calendars: &[KnownCalendar]) -> Option<&str> {
+    calendars.iter().find(|calendar| calendar.primary).map(|calendar| calendar.id.as_str())
+}
+
+/// The user owns the calendar: it is their primary one, or they are its owner
+/// (`accessRole` owner) and its data is theirs (`dataOwner` is the primary
+/// calendar's id, in any case). Owner access alone is not enough: several
+/// people can have it on a calendar shared with them, and a secondary
+/// calendar without a `dataOwner` is not taken as the user's.
+pub fn owned(calendar: &KnownCalendar, primary_id: Option<&str>) -> bool {
+    if calendar.primary {
+        return true;
+    }
+    let owner = calendar.access_role.as_deref() == Some("owner");
+    let theirs = matches!((calendar.data_owner.as_deref(), primary_id), (Some(data_owner), Some(primary)) if data_owner.eq_ignore_ascii_case(primary));
+    owner && theirs
+}
+
+/// The event may be changed from Tickpane, as far as the event goes: the
+/// user organizes it, nobody else is invited (a change without telling the
+/// guests would leave their copies wrong), Google does not lock it, it is no
+/// private copy, and it is an ordinary event (not a birthday, focus time,
+/// out of office, working location or one from Gmail).
+pub fn may_change(event: &StoredEvent) -> bool {
+    event.organizer_self && !event.guests && !event.locked && !event.private_copy && event.event_type.as_deref().is_none_or(|kind| kind == "default")
 }
 
 /// A start or end as Google gives it; `None` when it cannot be read.
@@ -308,6 +399,12 @@ fn left_out(value: &Value) -> bool {
     text(value, "status") == Some("cancelled") || text(value, "eventType") == Some("workingLocation") || own_answer(value) == Some("declined")
 }
 
+/// Someone but the user is invited, or Google left the guests out of its answer.
+fn has_guests(value: &Value) -> bool {
+    let others = value.get("attendees").and_then(Value::as_array).is_some_and(|attendees| attendees.iter().any(|attendee| !flag(attendee, "self")));
+    others || flag(value, "attendeesOmitted")
+}
+
 /// An event Google answered with, as it is kept; `None` when it cannot be read.
 fn stored_of(value: &Value, id: &str) -> Option<StoredEvent> {
     let start = time_of(value.get("start")?)?;
@@ -328,7 +425,20 @@ fn stored_of(value: &Value, id: &str) -> Option<StoredEvent> {
         series: text(value, "recurringEventId").filter(|series| plausible_id(series)).map(str::to_string),
         tentative: text(value, "status") == Some("tentative") || own_answer(value) == Some("tentative"),
         link: text(value, "htmlLink").filter(|link| links::is_calendar_link(link)).map(str::to_string),
+        organizer_self: value.get("organizer").is_some_and(|organizer| flag(organizer, "self")),
+        guests: has_guests(value),
+        locked: flag(value, "locked"),
+        private_copy: flag(value, "privateCopy"),
+        event_type: text(value, "eventType").filter(|kind| kind.len() <= MAX_WORD).map(str::to_string),
+        // Sent back as a header: as plausible as an id, and ASCII only.
+        etag: text(value, "etag").filter(|etag| plausible_id(etag) && etag.is_ascii()).map(str::to_string),
     })
+}
+
+/// The event an answer to a write holds, with its id; `None` when it cannot be read.
+pub fn stored_event(value: &Value) -> Option<StoredEvent> {
+    let id = text(value, "id").filter(|id| plausible_id(id))?;
+    stored_of(value, id)
 }
 
 /// What an event Google answered with does to the events known; `None` for
@@ -387,6 +497,30 @@ pub struct Shown<'a> {
     pub id: &'a str,
     pub calendar: Option<&'a KnownCalendar>,
     pub events: &'a [StoredEvent],
+    /// Tickpane may change events on it now: chosen, owned, and the write permission granted.
+    pub writable: bool,
+}
+
+/// An event of the calendar `calendar_id` as the pages show it. `writable`:
+/// Tickpane may change events on that calendar now.
+pub fn shown(calendar_id: &str, calendar: Option<&KnownCalendar>, writable: bool, event: &StoredEvent) -> CalendarEvent {
+    CalendarEvent {
+        key: format!("{calendar_id}|{}", event.id),
+        provider: CalendarProvider::Google,
+        editable: writable && may_change(event),
+        calendar_id: calendar_id.to_string(),
+        calendar_name: calendar.map_or(UNKNOWN_CALENDAR, |calendar| calendar.name.as_str()).to_string(),
+        color: calendar.and_then(|calendar| calendar.color.clone()).filter(|colour| is_hex_colour(colour)),
+        title: event.title.clone(),
+        start: event.start.clone(),
+        end: event.end.clone(),
+        all_day: event.all_day,
+        location: event.location.clone(),
+        description: event.description.clone(),
+        recurring: event.series.is_some(),
+        tentative: event.tentative,
+        has_link: event.link.as_deref().is_some_and(links::is_calendar_link),
+    }
 }
 
 /// The events the pages show: those in the window, an event that is on two
@@ -395,10 +529,8 @@ pub struct Shown<'a> {
 pub fn assemble(calendars: &[Shown<'_>], window: Window) -> Vec<CalendarEvent> {
     let mut seen = HashSet::new();
     let mut found: Vec<(i64, CalendarEvent)> = Vec::new();
-    for shown in calendars {
-        let name = shown.calendar.map_or(UNKNOWN_CALENDAR, |calendar| calendar.name.as_str());
-        let color = shown.calendar.and_then(|calendar| calendar.color.clone()).filter(|colour| is_hex_colour(colour));
-        for event in shown.events {
+    for each in calendars {
+        for event in each.events {
             if !window.holds(event) {
                 continue;
             }
@@ -407,24 +539,7 @@ pub fn assemble(calendars: &[Shown<'_>], window: Window) -> Vec<CalendarEvent> {
                     continue;
                 }
             }
-            found.push((
-                sort_key(event),
-                CalendarEvent {
-                    key: format!("{}|{}", shown.id, event.id),
-                    calendar_id: shown.id.to_string(),
-                    calendar_name: name.to_string(),
-                    color: color.clone(),
-                    title: event.title.clone(),
-                    start: event.start.clone(),
-                    end: event.end.clone(),
-                    all_day: event.all_day,
-                    location: event.location.clone(),
-                    description: event.description.clone(),
-                    recurring: event.series.is_some(),
-                    tentative: event.tentative,
-                    has_link: event.link.as_deref().is_some_and(links::is_calendar_link),
-                },
-            ));
+            found.push((sort_key(event), shown(each.id, each.calendar, each.writable, event)));
         }
     }
     found.sort_by(|(a_at, a), (b_at, b)| a_at.cmp(b_at).then_with(|| a.title.cmp(&b.title)).then_with(|| a.key.cmp(&b.key)));
@@ -821,6 +936,70 @@ pub async fn read_events(auth: &GoogleAuth, secret: &str, calendar_id: &str, syn
     Ok(EventsRead::Full { events, sync_token: paged.sync_token.filter(|_| !paged.more) })
 }
 
+// ------------------------------------------------------------------ writing
+
+/// A start or end as it is written: all three keys, those not used `null`, so
+/// that a change from a timed event to an all-day one clears its `dateTime`.
+pub fn time_body(time: &EventTime) -> Value {
+    json!({ "date": time.date, "dateTime": time.date_time, "timeZone": time.time_zone })
+}
+
+/// What adding an event sends: its name, start and end, nothing else.
+pub fn insert_body(title: &str, start: &EventTime, end: &EventTime) -> Value {
+    json!({ "summary": title, "start": time_body(start), "end": time_body(end) })
+}
+
+/// What changing an event sends: only its new name, its new start and end, or both.
+pub fn edit_body(title: Option<&str>, times: Option<(&EventTime, &EventTime)>) -> Value {
+    let mut body = Map::new();
+    if let Some(title) = title {
+        body.insert("summary".to_string(), Value::from(title));
+    }
+    if let Some((start, end)) = times {
+        body.insert("start".to_string(), time_body(start));
+        body.insert("end".to_string(), time_body(end));
+    }
+    Value::Object(body)
+}
+
+/// What cancelling one occurrence of a repeating event sends, as Google's guide does it.
+pub fn cancel_body() -> Value {
+    json!({ "status": "cancelled" })
+}
+
+/// A calendar's events, or one of them, with ids as single segments; never sending updates.
+fn event_path(calendar_id: &str, event_id: Option<&str>) -> String {
+    match event_id {
+        Some(event_id) => format!("calendars/{}/events/{}?{NO_UPDATES}", segment(calendar_id), segment(event_id)),
+        None => format!("calendars/{}/events?{NO_UPDATES}", segment(calendar_id)),
+    }
+}
+
+/// Adds an event (`insert_body`); the answer is the event as Google made it.
+pub async fn insert_event(auth: &GoogleAuth, secret: &str, calendar_id: &str, body: Value) -> Result<Value, GoogleFailure> {
+    Ok(http::call(auth, secret, Api::Calendar, Method::Post, &event_path(calendar_id, None), Some(body)).await?.body)
+}
+
+/// Changes an event, or one occurrence by its own id (`edit_body`, `cancel_body`);
+/// what is not in `body` stays. The answer is the event as it is now. With
+/// `etag` (the event's as it was read), Google changes it only while it is
+/// still that one, and answers 412 otherwise.
+// Google's guide says If-Match for "update or delete"; that patch and an
+// occurrence's own id take it the same way is not verified against Google.
+pub async fn patch_event(auth: &GoogleAuth, secret: &str, calendar_id: &str, event_id: &str, etag: Option<&str>, body: Value) -> Result<Value, GoogleFailure> {
+    Ok(http::call_matching(auth, secret, Api::Calendar, Method::Patch, &event_path(calendar_id, Some(event_id)), Some(body), etag).await?.body)
+}
+
+/// Deletes an event that is not an occurrence, only while its etag is still
+/// `etag`, when one is given. One already deleted (410) or not there (404) is done.
+pub async fn delete_event(auth: &GoogleAuth, secret: &str, calendar_id: &str, event_id: &str, etag: Option<&str>) -> Result<(), GoogleFailure> {
+    match http::call_matching(auth, secret, Api::Calendar, Method::Delete, &event_path(calendar_id, Some(event_id)), None, etag).await {
+        Ok(_) => Ok(()),
+        Err(failure) if matches!(failure.status(), Some(404 | 410)) => Ok(()),
+        Err(failure) => Err(failure),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -995,16 +1174,16 @@ mod tests {
         );
         let ids: Vec<&str> = known.iter().map(|each| each.name.as_str()).collect();
         assert_eq!(ids, ["Office", "Untitled calendar", "New"]);
-        let infos = infos(&known, &["new@example.com".to_string()]);
-        assert_eq!(serde_json::to_value(&infos[2]).unwrap(), json!({ "id": "new@example.com", "name": "New", "color": null, "primary": false, "chosen": true }));
+        let infos = infos(&known, &["new@example.com".to_string()], true);
+        assert_eq!(serde_json::to_value(&infos[2]).unwrap(), json!({ "id": "new@example.com", "name": "New", "color": null, "primary": false, "chosen": true, "writable": false }));
         assert!(!infos[0].chosen);
     }
 
     #[test]
     fn an_event_on_two_chosen_calendars_shows_once_and_the_primary_s_copy_wins() {
         let calendars = vec![
-            KnownCalendar { id: "work".into(), name: "Work".into(), color: Some("#f83a22".into()), primary: false },
-            KnownCalendar { id: "me".into(), name: "Personal".into(), color: Some("#9fe1e7".into()), primary: true },
+            KnownCalendar { id: "work".into(), name: "Work".into(), color: Some("#f83a22".into()), primary: false, access_role: Some("writer".into()), data_owner: None },
+            KnownCalendar { id: "me".into(), name: "Personal".into(), color: Some("#9fe1e7".into()), primary: true, access_role: Some("owner".into()), data_owner: None },
         ];
         let chosen = vec!["work".to_string(), "me".to_string(), "holidays".to_string()];
         let order = precedence(&chosen, &calendars);
@@ -1037,6 +1216,7 @@ mod tests {
                     "work" => &work,
                     _ => &holidays,
                 },
+                writable: id == "me",
             })
             .collect();
         let events = assemble(&shown, window());
@@ -1049,7 +1229,7 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&events[0]).unwrap(),
             json!({
-                "key": "me|day", "calendarId": "me", "calendarName": "Personal", "color": "#9fe1e7", "title": "Birthday",
+                "key": "me|day", "provider": "google", "editable": false, "calendarId": "me", "calendarName": "Personal", "color": "#9fe1e7", "title": "Birthday",
                 "start": { "date": "2026-11-12", "dateTime": null, "timeZone": null }, "end": { "date": "2026-11-13", "dateTime": null, "timeZone": null },
                 "allDay": true, "location": null, "description": null, "recurring": false, "tentative": false, "hasLink": false
             })
@@ -1188,5 +1368,222 @@ mod tests {
                 format!("{LIST}?minAccessRole=reader&maxResults=250"),
             ]
         );
+    }
+
+    // ------------------------------------------------------------ writing
+
+    fn calendar(id: &str, primary: bool, access_role: Option<&str>, data_owner: Option<&str>) -> KnownCalendar {
+        KnownCalendar { id: id.into(), name: id.into(), color: None, primary, access_role: access_role.map(str::to_string), data_owner: data_owner.map(str::to_string) }
+    }
+
+    #[test]
+    fn a_calendar_is_owned_when_it_is_the_primary_one_or_its_data_is_the_user_s() {
+        let primary = Some("Me@Example.com");
+        assert!(owned(&calendar("me@example.com", true, Some("owner"), None), primary));
+        // The owner, and the data the primary calendar's: in any case.
+        assert!(owned(&calendar("work@group.calendar.google.com", false, Some("owner"), Some("me@example.com")), primary));
+        assert!(owned(&calendar("work@group.calendar.google.com", false, Some("owner"), Some("ME@EXAMPLE.COM")), primary));
+        // Owner access to someone else's calendar is not owning it.
+        assert!(!owned(&calendar("team@group.calendar.google.com", false, Some("owner"), Some("colleague@example.com")), primary));
+        // Writing, reading, or no role: not owned, whoever's the data.
+        for role in [Some("writer"), Some("writerWithoutPrivateAccess"), Some("reader"), Some("freeBusyReader"), None] {
+            assert!(!owned(&calendar("x@group.calendar.google.com", false, role, Some("me@example.com")), primary), "{role:?}");
+        }
+        // A secondary calendar without a dataOwner, or no primary calendar known.
+        assert!(!owned(&calendar("old@group.calendar.google.com", false, Some("owner"), None), primary));
+        assert!(!owned(&calendar("work@group.calendar.google.com", false, Some("owner"), Some("me@example.com")), None));
+
+        // From the calendar list as Google gives it.
+        let items = [
+            json!({ "id": "me@example.com", "summary": "Personal", "primary": true, "accessRole": "owner" }),
+            json!({ "id": "work@group.calendar.google.com", "summary": "Work", "accessRole": "owner", "dataOwner": "me@example.com" }),
+            json!({ "id": "team@group.calendar.google.com", "summary": "Team", "accessRole": "owner", "dataOwner": "colleague@example.com" }),
+            json!({ "id": "shared@group.calendar.google.com", "summary": "Shared", "accessRole": "writer", "dataOwner": "me@example.com" }),
+            json!({ "id": "holidays@group.v.calendar.google.com", "summary": "Holidays", "accessRole": "reader" }),
+            json!({ "id": "nameless@group.calendar.google.com", "accessRole": "owner" }),
+        ];
+        let mut known = Vec::new();
+        merge_list(&mut known, items.iter().filter_map(list_change).collect());
+        assert_eq!((known[1].access_role.as_deref(), known[1].data_owner.as_deref()), (Some("owner"), Some("me@example.com")));
+        assert_eq!(primary_id(&known), Some("me@example.com"));
+        let chosen: Vec<String> = known.iter().map(|calendar| calendar.id.clone()).collect();
+        let writable: Vec<bool> = infos(&known, &chosen, true).iter().map(|info| info.writable).collect();
+        assert_eq!(writable, [true, true, false, false, false, false]);
+        // Without the write permission none is.
+        assert!(infos(&known, &chosen, false).iter().all(|info| !info.writable));
+        assert_eq!(
+            serde_json::to_value(&infos(&known, &chosen, true)[1]).unwrap(),
+            json!({ "id": "work@group.calendar.google.com", "name": "Work", "color": null, "primary": false, "chosen": true, "writable": true })
+        );
+        // The cache keeps the two facts, and an older one without them reads as not owned.
+        let kept: KnownCalendar = serde_json::from_value(serde_json::to_value(&known[1]).unwrap()).unwrap();
+        assert_eq!(kept, known[1]);
+        assert_eq!(serde_json::to_value(&known[1]).unwrap()["dataOwner"], "me@example.com");
+        let old: KnownCalendar = serde_json::from_value(json!({ "id": "w", "name": "W" })).unwrap();
+        assert!(old.access_role.is_none() && old.data_owner.is_none() && !owned(&old, Some("me@example.com")));
+    }
+
+    /// An event of the user's own, as Google gives it.
+    fn own(id: &str) -> Value {
+        let mut event = timed(id, "2026-11-12T15:00:00Z", "2026-11-12T16:00:00Z");
+        event["organizer"] = json!({ "email": "me@example.com", "self": true });
+        event["creator"] = json!({ "email": "me@example.com", "self": true });
+        event
+    }
+
+    #[test]
+    fn only_the_user_s_own_events_without_guests_may_change() {
+        assert!(may_change(&put(own("e"))));
+        let with = |field: &str, value: Value| {
+            let mut event = own("e");
+            event[field] = value;
+            may_change(&put(event))
+        };
+        // Organized by someone else, or no organizer given.
+        assert!(!with("organizer", json!({ "email": "sam@example.com" })));
+        assert!(!with("organizer", json!({ "email": "sam@example.com", "self": false })));
+        assert!(!may_change(&put(timed("e", "2026-11-12T15:00:00Z", "2026-11-12T16:00:00Z"))));
+        // Any guest, also of the user's own event, or guests Google left out.
+        assert!(!with("attendees", json!([{ "email": "me@example.com", "self": true, "organizer": true }, { "email": "alex@example.com", "responseStatus": "needsAction" }])));
+        assert!(!with("attendeesOmitted", json!(true)));
+        // Only the user listed is no guest.
+        assert!(with("attendees", json!([{ "email": "me@example.com", "self": true, "responseStatus": "accepted" }])));
+        assert!(with("attendees", json!([])));
+        assert!(with("attendeesOmitted", json!(false)));
+        // Locked, a private copy, or not an ordinary event.
+        assert!(!with("locked", json!(true)));
+        assert!(!with("privateCopy", json!(true)));
+        for kind in ["birthday", "focusTime", "outOfOffice", "fromGmail"] {
+            assert!(!with("eventType", json!(kind)), "{kind}");
+        }
+        assert!(with("eventType", json!("default")));
+        // The facts are kept for the next start.
+        let event = put(own("e"));
+        let stored = put(json!({ "id": "g", "start": { "date": "2026-11-12" }, "organizer": { "self": true }, "attendeesOmitted": true, "locked": true, "privateCopy": true, "eventType": "birthday" }));
+        assert!(stored.organizer_self && stored.guests && stored.locked && stored.private_copy && stored.event_type.as_deref() == Some("birthday"));
+        let kept: StoredEvent = serde_json::from_value(serde_json::to_value(&stored).unwrap()).unwrap();
+        assert_eq!(kept, stored);
+        // An event cached before the facts were kept may not change.
+        let mut old = serde_json::to_value(&event).unwrap();
+        for field in ["organizerSelf", "guests", "locked", "privateCopy", "eventType"] {
+            old.as_object_mut().unwrap().remove(field);
+        }
+        assert!(!may_change(&serde_json::from_value(old).unwrap()));
+    }
+
+    #[test]
+    fn events_are_editable_only_on_writable_calendars_and_say_where_they_come_from() {
+        let mine = vec![put(own("own")), put(timed("other", "2026-11-12T17:00:00Z", "2026-11-12T18:00:00Z"))];
+        let theirs = vec![put(own("shared-own"))];
+        let me = calendar("me", true, Some("owner"), None);
+        let team = calendar("team", false, Some("owner"), Some("colleague@example.com"));
+        let events = assemble(
+            &[Shown { id: "me", calendar: Some(&me), events: &mine, writable: true }, Shown { id: "team", calendar: Some(&team), events: &theirs, writable: false }],
+            window(),
+        );
+        let editable: Vec<(&str, bool)> = events.iter().map(|event| (event.key.as_str(), event.editable)).collect();
+        assert_eq!(editable, [("me|own", true), ("team|shared-own", false), ("me|other", false)]);
+        assert!(events.iter().all(|event| event.provider == CalendarProvider::Google));
+        let shown = serde_json::to_value(&events[0]).unwrap();
+        assert_eq!((&shown["provider"], &shown["editable"]), (&json!("google"), &json!(true)));
+        assert_eq!(shown.as_object().unwrap().len(), 15, "no other new fields: {shown}");
+        // Providers by name, and by key.
+        assert_eq!(serde_json::to_value(CalendarProvider::Outlook).unwrap(), json!("outlook"));
+        assert_eq!(serde_json::from_value::<CalendarProvider>(json!("google")).unwrap(), CalendarProvider::Google);
+        assert_eq!(CalendarProvider::default(), CalendarProvider::Google);
+        assert_eq!(CalendarProvider::of_key("outlook|AAMk"), CalendarProvider::Outlook);
+        assert_eq!(CalendarProvider::of_key("me@example.com|e1"), CalendarProvider::Google);
+        assert_eq!(CalendarProvider::of_key("Outlook|x"), CalendarProvider::Google);
+    }
+
+    #[test]
+    fn writes_send_exactly_what_they_change_with_every_key_of_a_time() {
+        let day = EventTime { date: Some("2026-11-16".into()), date_time: None, time_zone: None };
+        let next = EventTime { date: Some("2026-11-17".into()), date_time: None, time_zone: None };
+        let at = EventTime { date: None, date_time: Some("2026-11-16T09:00:00+02:00".into()), time_zone: Some("Europe/Bucharest".into()) };
+        let until = EventTime { date: None, date_time: Some("2026-11-16T10:00:00+02:00".into()), time_zone: None };
+        assert_eq!(time_body(&day), json!({ "date": "2026-11-16", "dateTime": null, "timeZone": null }));
+        assert_eq!(time_body(&at), json!({ "date": null, "dateTime": "2026-11-16T09:00:00+02:00", "timeZone": "Europe/Bucharest" }));
+        assert_eq!(
+            insert_body("Dentist", &at, &until),
+            json!({
+                "summary": "Dentist",
+                "start": { "date": null, "dateTime": "2026-11-16T09:00:00+02:00", "timeZone": "Europe/Bucharest" },
+                "end": { "date": null, "dateTime": "2026-11-16T10:00:00+02:00", "timeZone": null }
+            })
+        );
+        assert_eq!(edit_body(Some("Renamed"), None), json!({ "summary": "Renamed" }));
+        assert_eq!(
+            edit_body(None, Some((&day, &next))),
+            json!({ "start": { "date": "2026-11-16", "dateTime": null, "timeZone": null }, "end": { "date": "2026-11-17", "dateTime": null, "timeZone": null } })
+        );
+        assert_eq!(edit_body(Some("Both"), Some((&at, &until))).as_object().unwrap().len(), 3);
+        assert_eq!(cancel_body(), json!({ "status": "cancelled" }));
+        assert_eq!(event_path("me@example.com", None), "calendars/me%40example.com/events?sendUpdates=none");
+        assert_eq!(event_path("en#holiday@group.v.calendar.google.com", Some("a/b?c")), "calendars/en%23holiday%40group.v.calendar.google.com/events/a%2Fb%3Fc?sendUpdates=none");
+        // The answer to a write, read as an event; one without a usable id is none.
+        assert_eq!(stored_event(&own("abc")).unwrap().id, "abc");
+        assert!(stored_event(&json!({ "summary": "no id", "start": { "date": "2026-11-12" } })).is_none());
+        assert!(stored_event(&json!({ "id": "x", "start": { "dateTime": "soon" } })).is_none());
+    }
+
+    #[test]
+    fn a_delete_already_done_is_done_and_the_requests_go_where_they_should() {
+        const ONE: &str = "/calendar/v3/calendars/me%40example.com/events/e1";
+        let script = Arc::new(
+            Script::new()
+                .on(Method::Post, "/token", vec![script::access("a")])
+                .on(Method::Delete, ONE, vec![script::empty(204), script::error(410, "deleted", "Resource has been deleted"), script::error(404, "notFound", "Not Found")])
+                .on(Method::Post, EVENTS, vec![script::ok(own("new"))])
+                .on(Method::Patch, ONE, vec![script::ok(own("e1"))]),
+        );
+        let auth = testing::auth(&testing::store(Some(("refresh-1", &testing::write_scope()))), &script);
+        let secret = auth.sign_in_secret().unwrap();
+        run(delete_event(&auth, &secret, "me@example.com", "e1", Some("\"7\""))).unwrap();
+        // Already deleted, or not there at all: done.
+        run(delete_event(&auth, &secret, "me@example.com", "e1", None)).unwrap();
+        run(delete_event(&auth, &secret, "me@example.com", "e1", None)).unwrap();
+        let body = insert_body("New", &EventTime { date: Some("2026-11-16".into()), ..EventTime::default() }, &EventTime { date: Some("2026-11-17".into()), ..EventTime::default() });
+        assert_eq!(run(insert_event(&auth, &secret, "me@example.com", body.clone())).unwrap()["id"], "new");
+        assert_eq!(run(patch_event(&auth, &secret, "me@example.com", "e1", Some("\"8\""), cancel_body())).unwrap()["id"], "e1");
+        let sent = script.sent();
+        let writes: Vec<(String, Option<Value>, Option<String>)> =
+            sent.iter().filter(|each| each.method != Method::Get && each.path != "/token").map(|each| (format!("{:?} {}", each.method, each.path), each.json.clone(), each.if_match.clone())).collect();
+        assert_eq!(
+            writes,
+            [
+                (format!("Delete {ONE}?sendUpdates=none"), None, Some("\"7\"".to_string())),
+                (format!("Delete {ONE}?sendUpdates=none"), None, None),
+                (format!("Delete {ONE}?sendUpdates=none"), None, None),
+                // An add has nothing to match.
+                (format!("Post {EVENTS}?sendUpdates=none"), Some(body), None),
+                (format!("Patch {ONE}?sendUpdates=none"), Some(json!({ "status": "cancelled" })), Some("\"8\"".to_string())),
+            ]
+        );
+    }
+
+    #[test]
+    fn an_event_keeps_its_etag_when_it_is_one_that_can_be_sent_back() {
+        let tagged = |etag: Value| {
+            let mut event = own("e");
+            event["etag"] = etag;
+            put(event).etag
+        };
+        assert_eq!(tagged(json!("\"3181161784712000\"")).as_deref(), Some("\"3181161784712000\""));
+        // Nothing that could not go into a header: spaces, control characters, other letters, or too long.
+        for odd in [json!("\"31 81\""), json!("\"31\n81\""), json!("\"é\""), json!(""), json!(7), json!("x".repeat(1025))] {
+            assert_eq!(tagged(odd.clone()), None, "{odd}");
+        }
+        assert_eq!(put(own("e")).etag, None);
+        // The cache keeps it; an older cache without it reads as none.
+        let stored = put(json!({ "id": "g", "etag": "\"1\"", "start": { "date": "2026-11-12" } }));
+        let kept: StoredEvent = serde_json::from_value(serde_json::to_value(&stored).unwrap()).unwrap();
+        assert_eq!(kept.etag.as_deref(), Some("\"1\""));
+        let mut old = serde_json::to_value(&stored).unwrap();
+        old.as_object_mut().unwrap().remove("etag");
+        assert_eq!(serde_json::from_value::<StoredEvent>(old).unwrap().etag, None);
+        // And the pages are never given it.
+        let shown = shown("me", None, true, &stored);
+        assert!(!serde_json::to_string(&shown).unwrap().contains("etag"));
     }
 }

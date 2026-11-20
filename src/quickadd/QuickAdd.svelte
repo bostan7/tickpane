@@ -1,13 +1,16 @@
 <script lang="ts">
   // The page of the quick-add popup: one field, sent through the same add box
-  // as in the widget. The window itself (where it appears, who has the
+  // as in the widget, or, with the box's Task | Event switch, a Google
+  // Calendar event. The window itself (where it appears, who has the
   // keyboard, when it hides) is run by src-tauri/src/quick_add.rs, which tells
   // this page what happened.
   import { onMount } from "svelte";
   import {
+    addEvent,
     addTask,
     closeQuickAdd,
     getData,
+    getEventCalendars,
     getProjects,
     getUiState,
     onQuickAddHidden,
@@ -17,10 +20,13 @@
     resizeQuickAdd,
     revealQuickAdd,
     type AddExtra,
+    type CalendarInfo,
+    type NewEvent,
     type SyncStatus,
     type UiState,
   } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
+  import { eventAddedSummary, type AddMode } from "../lib/event-edits";
   import { addPlaceholder, addTitle, capabilitiesOf, quickAddHint, readsAddText, sourceNameOf, viewedProjectId } from "../lib/source";
   import { EMPTY_DATA, type DueInput, type Project } from "../lib/todoist";
   import { addedSummary } from "../lib/views";
@@ -52,6 +58,11 @@
   let text = $state("");
   let card = $state<HTMLElement>();
   let box = $state<ReturnType<typeof AddBox>>();
+  /** The calendars an event can be added to, read again whenever the popup opens; none without the permission. */
+  let eventCalendars = $state<CalendarInfo[]>([]);
+  /** Task or Event. Each opening starts with Task: the hotkey is for a task first. */
+  let mode = $state<AddMode>("task");
+  const writeAllowed = $derived(ui?.google.calendarWriteAllowed ?? false);
 
   /** The window is on screen. */
   let shown = false;
@@ -131,6 +142,7 @@
     shown = true;
     today = dayOf(new Date());
     loadProjects();
+    loadEventCalendars();
     box?.loadLabels();
     focused = hasKeyboard;
     if (!hasKeyboard) return;
@@ -154,11 +166,28 @@
     );
   }
 
-  /** The window left the screen. What was typed stays for the next time; "Added" does not. */
+  // The permission may come or go while the popup is open (a sign-in in the settings).
+  $effect(() => {
+    if (writeAllowed) loadEventCalendars();
+    else eventCalendars = [];
+  });
+
+  function loadEventCalendars() {
+    // Read from memory by the backend, without a request: empty without the permission.
+    getEventCalendars().then(
+      (calendars) => (eventCalendars = calendars),
+      (error) => console.error("could not read the calendars for events", error),
+    );
+  }
+
+  /** The window left the screen. What was typed stays for the next time; "Added" does not, nor Event. */
   function closed() {
     shown = false;
     clearTimeout(closeTimer);
-    if (!sending) box?.clearConfirmation();
+    if (!sending) {
+      box?.clearConfirmation();
+      mode = "task";
+    }
   }
 
   function close() {
@@ -204,20 +233,47 @@
     }
   }
 
+  /** Adds a calendar event; on success the popup closes as after a task. Rejects with a message for the user. */
+  async function addEventHere(event: NewEvent): Promise<string> {
+    clearTimeout(closeTimer);
+    sending = true;
+    try {
+      const added = await addEvent(event);
+      if (shown) closeTimer = setTimeout(close, CONFIRMATION_MS);
+      // Closed meanwhile: nobody is there to read "Added", and it must not greet the next opening.
+      else
+        setTimeout(() => {
+          if (shown) return;
+          box?.clearConfirmation();
+          mode = "task";
+        });
+      return eventAddedSummary(added, dayOf(new Date()));
+    } catch (reason) {
+      // Closed meanwhile: an event that was not added must not go unnoticed, so the popup comes back.
+      if (!shown) {
+        shown = true;
+        void revealQuickAdd();
+      }
+      throw reason;
+    } finally {
+      sending = false;
+    }
+  }
+
   /** Typing while "Added" shows means another task is coming: stay open. */
   function stayOpen() {
     clearTimeout(closeTimer);
   }
 
   function closeOnEscape(event: KeyboardEvent) {
-    // The add box sees to Esc itself while the cursor is in it.
-    const inBox = event.target instanceof Element && event.target.closest("form") !== null;
-    if (event.key === "Escape" && !inBox) dismiss();
+    // The add box sees to Esc itself while the cursor is in it, and says so; so does the event form.
+    const inBox = event.target instanceof Element && event.target.closest("form, .add") !== null;
+    if (event.key === "Escape" && !inBox && !event.defaultPrevented) dismiss();
   }
 
-  /** A click beside the field must not take the cursor out of it. */
+  /** A click beside the field must not take the cursor out of it. A list must still open. */
   function keepCursor(event: MouseEvent) {
-    if (event.target instanceof Element && !event.target.closest("input, button")) event.preventDefault();
+    if (event.target instanceof Element && !event.target.closest("input, button, select")) event.preventDefault();
   }
 </script>
 
@@ -237,6 +293,9 @@
       title={addTitle(caps, sourceName, parses)}
       placeholder={addPlaceholder(caps, parses)}
       reading={parses ? { caps, kind: ui?.source.kind ?? "todoist", name: sourceName } : null}
+      {eventCalendars}
+      onaddevent={addEventHere}
+      bind:mode
     />
   {:else}
     <div class="message" role="alert">

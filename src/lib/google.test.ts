@@ -1,15 +1,22 @@
 import { describe, expect, it } from "vitest";
 import type { CalendarInfo, GoogleSignIn, GoogleStatus } from "./backend";
 import {
+  CALENDAR_WRITE_NOTE,
+  CALENDAR_WRITE_SCOPE,
   addLaterHint,
   allowedLine,
   allowedText,
+  calendarEventsLine,
+  calendarWriteHint,
+  calendarsNote,
   canSaveClient,
   canSignIn,
   googleStage,
   googleTasksCardNote,
+  readOnlyCalendar,
   signInOutcome,
   sortedCalendars,
+  startingCalendarTicks,
   toggledCalendars,
 } from "./google";
 
@@ -19,6 +26,8 @@ const status = (fields: Partial<GoogleStatus> = {}): GoogleStatus => ({
   signedIn: false,
   tasksAllowed: false,
   calendarAllowed: false,
+  calendarWriteAllowed: false,
+  calendarWriteGranted: false,
   signingIn: false,
   problem: null,
   clientEntry: "Tickpane: Google OAuth client",
@@ -53,10 +62,61 @@ describe("what is allowed", () => {
     expect(allowedLine({ tasksAllowed: true, calendarAllowed: false })).toBe("Allowed: Google Tasks.");
   });
 
+  it("says when events can be added and changed", () => {
+    expect(allowedText(true, true, true)).toBe("Google Tasks and Google Calendar (add and change events)");
+    expect(allowedText(false, true, true)).toBe("Google Calendar (add and change events)");
+    // Without Calendar there are no events to change.
+    expect(allowedText(true, false, true)).toBe("Google Tasks");
+    expect(allowedText(false, false, true)).toBeNull();
+    expect(allowedLine({ tasksAllowed: true, calendarAllowed: true, calendarWriteAllowed: true })).toBe("Allowed: Google Tasks and Google Calendar (add and change events).");
+    expect(allowedLine({ tasksAllowed: true, calendarAllowed: true, calendarWriteAllowed: false })).toBe("Allowed: Google Tasks and Google Calendar (read only).");
+    expect(allowedLine(status({ signedIn: true, calendarAllowed: true, calendarWriteAllowed: true }))).toBe("Allowed: Google Calendar (add and change events).");
+  });
+
+  it("says what the widget can do with events, and how to be allowed more", () => {
+    expect(calendarEventsLine({ tasksAllowed: true, calendarAllowed: false })).toBeNull();
+    expect(calendarEventsLine({ tasksAllowed: true, calendarAllowed: true, calendarWriteAllowed: false })).toBe("Events are read only.");
+    expect(calendarEventsLine({ tasksAllowed: true, calendarAllowed: true, calendarWriteAllowed: true })).toMatch(/^Tickpane can add and change your own events without guests, on calendars you own\. It never sends invitations or updates to guests\.$/);
+    expect(CALENDAR_WRITE_NOTE).toMatch(/never sends invitations or updates to guests/);
+
+    expect(CALENDAR_WRITE_SCOPE).toBe("https://www.googleapis.com/auth/calendar.events.owned");
+    const hint = calendarWriteHint({ tasksAllowed: false, calendarAllowed: true, calendarWriteAllowed: false });
+    expect(hint).toContain(CALENDAR_WRITE_SCOPE);
+    expect(hint).toMatch(/under Data Access in your Google Cloud project, then sign in again with “Add and change events on my own calendars” ticked/);
+    expect(calendarWriteHint({ tasksAllowed: false, calendarAllowed: true, calendarWriteAllowed: true })).toBeNull();
+    expect(calendarWriteHint({ tasksAllowed: true, calendarAllowed: false, calendarWriteAllowed: false })).toBeNull();
+  });
+
   it("says how to add what was left out, and nothing when both are in", () => {
     expect(addLaterHint({ tasksAllowed: true, calendarAllowed: true })).toBeNull();
     expect(addLaterHint({ tasksAllowed: true, calendarAllowed: false })).toMatch(/add Google Calendar.*sign out and sign in again/);
     expect(addLaterHint({ tasksAllowed: false, calendarAllowed: true })).toMatch(/add Google Tasks/);
+  });
+
+  it("keeps “Add and change events” ticked for signing in again after Google refused a sign-in that had it", () => {
+    const refused = (calendarWriteGranted: boolean) => status({ clientSaved: true, signedIn: false, problem: "Google signed Tickpane out. Sign in with Google again.", calendarWriteGranted });
+    // The boxes as they start: Calendar ticked, changing events not.
+    const fresh = { calendar: true, write: false };
+    expect(startingCalendarTicks(refused(true), fresh)).toEqual({ calendar: true, write: true });
+    // Calendar's tick comes back with it.
+    expect(startingCalendarTicks(refused(true), { calendar: false, write: false })).toEqual({ calendar: true, write: true });
+    // Without the permission it starts unticked, as on a first sign-in; Calendar's tick stays as it is.
+    expect(startingCalendarTicks(refused(false), fresh)).toEqual({ calendar: true, write: false });
+    expect(startingCalendarTicks(refused(false), { calendar: true, write: true })).toEqual({ calendar: true, write: false });
+    expect(startingCalendarTicks(refused(false), { calendar: false, write: false })).toEqual({ calendar: false, write: false });
+    // After a sign-out the saved sign-in is gone, and the box with it.
+    expect(startingCalendarTicks(status({ clientSaved: true }), fresh)).toEqual({ calendar: true, write: false });
+  });
+
+  it("never ticks “Add and change events” without Calendar", () => {
+    for (const calendarWriteGranted of [false, true]) {
+      for (const calendar of [false, true]) {
+        for (const write of [false, true]) {
+          const ticks = startingCalendarTicks({ calendarWriteGranted }, { calendar, write });
+          expect(!ticks.write || ticks.calendar, `granted ${calendarWriteGranted}, calendar ${calendar}, write ${write}`).toBe(true);
+        }
+      }
+    }
   });
 
   it("needs at least one tick to sign in, and both client fields to save", () => {
@@ -70,7 +130,7 @@ describe("what is allowed", () => {
 });
 
 describe("how a sign-in ended", () => {
-  const result = (fields: Partial<GoogleSignIn>): GoogleSignIn => ({ state: "done", message: null, tasksAllowed: true, calendarAllowed: false, ...fields });
+  const result = (fields: Partial<GoogleSignIn>): GoogleSignIn => ({ state: "done", message: null, tasksAllowed: true, calendarAllowed: false, calendarWriteAllowed: false, ...fields });
 
   it("says nothing for a cancel, and the message for a failure", () => {
     expect(signInOutcome(result({ state: "cancelled" }))).toBeNull();
@@ -80,12 +140,13 @@ describe("how a sign-in ended", () => {
 
   it("says what is allowed, or the note that came with it", () => {
     expect(signInOutcome(result({}))).toEqual({ tone: "ok", text: "Allowed: Google Tasks." });
+    expect(signInOutcome(result({ calendarAllowed: true, calendarWriteAllowed: true }))).toEqual({ tone: "ok", text: "Allowed: Google Tasks and Google Calendar (add and change events)." });
     expect(signInOutcome(result({ message: "The Google Tasks API is not turned on." }))).toEqual({ tone: "note", text: "The Google Tasks API is not turned on." });
   });
 });
 
 describe("the calendar list", () => {
-  const calendar = (id: string, name: string, primary = false): CalendarInfo => ({ id, name, color: null, primary, chosen: false });
+  const calendar = (id: string, name: string, primary = false): CalendarInfo => ({ id, name, color: null, primary, chosen: false, writable: false });
 
   it("adds and removes one id without repeating it", () => {
     expect(toggledCalendars(["a"], "b", true)).toEqual(["a", "b"]);
@@ -97,6 +158,21 @@ describe("the calendar list", () => {
   it("puts the primary calendar first, then sorts by name", () => {
     const sorted = sortedCalendars([calendar("w", "Work"), calendar("h", "Holidays"), calendar("p", "Personal", true)]);
     expect(sorted.map((each) => each.id)).toEqual(["p", "h", "w"]);
+  });
+
+  it("marks a chosen calendar read only only while events can be changed elsewhere", () => {
+    const shared = calendar("s", "Shared");
+    const own = { ...calendar("p", "Personal", true), writable: true };
+    expect(readOnlyCalendar(shared, ["s", "p"], { calendarWriteAllowed: true })).toBe(true);
+    expect(readOnlyCalendar(own, ["s", "p"], { calendarWriteAllowed: true })).toBe(false);
+    // Not shown in the widget, or nothing can be changed anywhere: no mark.
+    expect(readOnlyCalendar(shared, ["p"], { calendarWriteAllowed: true })).toBe(false);
+    expect(readOnlyCalendar(shared, ["s"], { calendarWriteAllowed: false })).toBe(false);
+  });
+
+  it("says what Tickpane does with the calendars", () => {
+    expect(calendarsNote({ calendarWriteAllowed: false })).toBe("Tickpane only reads them. Their events show in Today, the Timeline and Upcoming.");
+    expect(calendarsNote({ calendarWriteAllowed: true })).toMatch(/On the ones you own, Tickpane can add and change your events without guests\./);
   });
 });
 

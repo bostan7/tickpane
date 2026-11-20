@@ -371,7 +371,8 @@ fn an_export_holds_no_token_client_or_secret() {
     // whether it can hold a secret.
     let allowed = [
         "locked", "visible", "geometry", "placements", "view", "collapsedGroups", "hotkey", "peekHotkey", "opacity", "textSize",
-        "compact", "reminders", "reminderLead", "skin", "source", "notion", "google", "markdown", "parseAddText",
+        "compact", "reminders", "reminderLead", "morningSummary", "morningSummaryMinutes", "skin", "source", "notion", "google",
+        "markdown", "parseAddText",
     ];
     let document = export_document(&custom(), Vec::new(), SystemTime::now());
     let fields: BTreeSet<&str> = document["settings"].as_object().unwrap().keys().map(String::as_str).collect();
@@ -496,4 +497,68 @@ fn the_markdown_options_and_the_add_text_switch_are_restored_field_by_field_and_
     let keys: BTreeSet<&str> = document["settings"]["markdown"].as_object().unwrap().keys().map(String::as_str).collect();
     assert_eq!(keys, ["heading", "ignore", "inbox", "tagFilter"].into_iter().collect::<BTreeSet<_>>());
     assert_eq!(document["settings"]["parseAddText"], true);
+}
+
+#[test]
+fn the_morning_summary_and_its_time_are_exported_and_restored_like_the_reminders() {
+    let current = Settings::default();
+    let mine = Settings { morning_summary: false, morning_summary_minutes: 450, ..custom() };
+    let document = export_document(&mine, Vec::new(), SystemTime::now());
+    assert_eq!((document["settings"]["morningSummary"].clone(), document["settings"]["morningSummaryMinutes"].clone()), (json!(false), json!(450)));
+    // Read back over the defaults: both change, said in words.
+    let checked = read_untrusted(&serde_json::to_vec(&document).unwrap()).unwrap();
+    let next = checked.merged(&current);
+    assert_eq!((next.morning_summary, next.morning_summary_minutes), (false, 450));
+    let shown = preview_of(&current, &checked);
+    let change_of = |setting: &str| change(&shown, setting).map(|each| (each.from.clone(), each.to.clone()));
+    assert_eq!(change_of("Morning summary"), Some(("on".into(), "off".into())));
+    assert_eq!(change_of("Morning summary time"), Some(("08:00".into(), "07:30".into())));
+    // Midnight and the day's last minute are times; past it, before it, or not
+    // a number is listed and the current time kept.
+    let edges = read(json!({ "morningSummaryMinutes": 0 }), json!([]));
+    assert!(edges.ignored.is_empty(), "{:?}", edges.ignored);
+    assert_eq!(edges.merged(&mine).morning_summary_minutes, 0);
+    assert_eq!(change(&preview_of(&mine, &edges), "Morning summary time").map(|each| each.to.as_str()), Some("00:00"));
+    assert_eq!(read(json!({ "morningSummaryMinutes": 1439 }), json!([])).merged(&mine).morning_summary_minutes, 1439);
+    for bad in [json!(1440), json!(-1), json!("08:00"), json!(null), json!(true)] {
+        let checked = read(json!({ "morningSummaryMinutes": bad, "morningSummary": "yes" }), json!([]));
+        assert_eq!(checked.ignored, ["Morning summary", "Morning summary time"].map(String::from), "{bad}");
+        let next = checked.merged(&mine);
+        assert_eq!((next.morning_summary, next.morning_summary_minutes), (false, 450), "{bad}");
+    }
+}
+
+#[test]
+fn the_timeline_view_is_exported_and_restored_like_the_other_views() {
+    let mine = Settings { view: View::Day, ..Settings::default() };
+    let document = export_document(&mine, Vec::new(), SystemTime::now());
+    assert_eq!(document["settings"]["view"], json!({ "kind": "day" }));
+    let checked = read_untrusted(&serde_json::to_vec(&document).unwrap()).unwrap();
+    assert!(checked.ignored.is_empty(), "{:?}", checked.ignored);
+    // It belongs to no service: restored whatever the source.
+    let current = custom();
+    assert_eq!(checked.merged(&current).view, View::Day);
+    assert_eq!(change(&preview_of(&current, &checked), "View").map(|each| (each.from.as_str(), each.to.as_str())), Some(("Upcoming", "Timeline")));
+}
+
+#[test]
+fn an_export_holds_no_done_history() {
+    // The history sits in the cache folder; an export reads the settings and
+    // the skins folder only, so nothing of it reaches a backup, even from a
+    // folder that holds it.
+    let dir = scratch("history");
+    skins::install_bytes(&dir, &serde_json::to_vec(&skin("Aurora")).unwrap()).unwrap();
+    let history = json!({
+        "version": 1,
+        "entries": [{ "source": "todoist", "key": "t1@1", "id": "t1", "content": "Renew the passport", "projectId": null, "completedAt": 1 }],
+        "counts": { "2026-11-01": 3 }
+    });
+    fs::write(dir.join("done-history.json"), history.to_string()).unwrap();
+    let document = export_document(&custom(), installed_skins(&dir), SystemTime::now());
+    let text = serde_json::to_string(&document).unwrap();
+    for word in ["Renew the passport", "done-history", "history", "completedAt", "2026-11-01", "\"counts\"", "\"entries\""] {
+        assert!(!text.contains(word), "{word}");
+    }
+    assert_eq!(document["skins"].as_array().map(Vec::len), Some(1));
+    let _ = fs::remove_dir_all(&dir);
 }

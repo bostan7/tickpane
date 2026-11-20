@@ -4,7 +4,7 @@
   // shows. Every action goes through the backend and what this shows is the
   // state that comes back. What each stage says and allows is in
   // src/lib/google.ts.
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import {
     googleCalendars,
     googleCancelSignIn,
@@ -21,13 +21,19 @@
   import {
     addLaterHint,
     allowedLine,
+    CALENDAR_WRITE_NOTE,
+    calendarEventsLine,
+    calendarsNote,
+    calendarWriteHint,
     canSaveClient,
     canSignIn,
     googleStage,
+    readOnlyCalendar,
     SIGN_OUT_QUESTION,
     SIGN_OUT_TEXT,
     signInOutcome,
     sortedCalendars,
+    startingCalendarTicks,
     toggledCalendars,
   } from "../lib/google";
 
@@ -46,6 +52,12 @@
   // Signing in.
   let wantTasks = $state(true);
   let wantCalendar = $state(true);
+  /**
+   * Adding and changing events: asked for only with Calendar. Left to the user
+   * to tick, unless the saved sign-in had it (Google has signed Tickpane out):
+   * then it starts ticked, so that signing in again keeps it.
+   */
+  let wantWrite = $state(false);
   /** A sign-in was started here and its end has not come yet. */
   let waiting = $state(false);
   /** The sign-in page's address, to open again. */
@@ -67,7 +79,26 @@
 
   const stage = $derived(googleStage(google, waiting));
   const hint = $derived(addLaterHint(google));
+  const eventsLine = $derived(calendarEventsLine(google));
+  const writeHint = $derived(calendarWriteHint(google));
   const showCalendars = $derived(google.signedIn && google.calendarAllowed);
+  // A derived value, so that only a change of it (not every new UI state) reads the calendars again.
+  const writeAllowed = $derived(google.calendarWriteAllowed);
+  // Likewise, so that only a change of the saved permission (not every new UI state) sets the ticks again.
+  const writeGranted = $derived(google.calendarWriteGranted);
+
+  // The Calendar ticks start from the saved sign-in's permission to change events;
+  // the user's own ticks stay until that permission changes.
+  $effect(() => {
+    const next = startingCalendarTicks({ calendarWriteGranted: writeGranted }, untrack(() => ({ calendar: wantCalendar, write: wantWrite })));
+    wantCalendar = next.calendar;
+    wantWrite = next.write;
+  });
+
+  // Without Calendar there are no events to change: the second tick goes off with the first.
+  $effect(() => {
+    if (!wantCalendar) wantWrite = false;
+  });
 
   onMount(() => {
     let disposed = false;
@@ -85,8 +116,11 @@
     };
   });
 
-  // The calendars are read from Google when the list is needed, and again on Reload.
+  // The calendars are read from Google when the list is needed, and again on
+  // Reload. A sign-in again that adds or drops the write permission changes
+  // which of them Tickpane may write to, so the list is read again then too.
   $effect(() => {
+    void writeAllowed;
     if (showCalendars) void loadCalendars();
     else {
       calendars = null;
@@ -155,14 +189,14 @@
     }
   }
 
-  async function signIn(tasks = wantTasks, calendar = wantCalendar) {
+  async function signIn(tasks = wantTasks, calendar = wantCalendar, write = wantWrite) {
     if (waiting || !canSignIn(tasks, calendar)) return;
     waiting = true;
     signInUrl = null;
     outcome = null;
     signOutNote = null;
     try {
-      const url = await googleSignIn(tasks, calendar);
+      const url = await googleSignIn(tasks, calendar, calendar && write);
       // The end may have come already: then there is nothing to open again.
       if (waiting) signInUrl = url;
     } catch (reason) {
@@ -246,9 +280,13 @@
       <fieldset class="ticks">
         <legend class="note">Sign in for</legend>
         <label class="tick"><input type="checkbox" bind:checked={wantTasks} /> Google Tasks</label>
-        <label class="tick"><input type="checkbox" bind:checked={wantCalendar} /> Google Calendar (read only)</label>
+        <label class="tick"><input type="checkbox" bind:checked={wantCalendar} /> Google Calendar</label>
+        <label class="tick sub" class:off={!wantCalendar}>
+          <input type="checkbox" bind:checked={wantWrite} disabled={!wantCalendar} aria-describedby="google-write-note" /> Add and change events on my own calendars
+        </label>
+        <p class="note quiet sub" id="google-write-note">{CALENDAR_WRITE_NOTE}</p>
       </fieldset>
-      <button class="button" type="button" disabled={!canSignIn(wantTasks, wantCalendar)} onclick={() => void signIn(wantTasks, wantCalendar)}>Sign in with Google</button>
+      <button class="button" type="button" disabled={!canSignIn(wantTasks, wantCalendar)} onclick={() => void signIn(wantTasks, wantCalendar, wantWrite)}>Sign in with Google</button>
       {#if !canSignIn(wantTasks, wantCalendar)}<p class="note quiet">Tick Google Tasks, Google Calendar or both.</p>{/if}
       {#if clientError}<p class="note error" role="alert">{clientError}</p>{/if}
     {:else if stage === "waiting"}
@@ -269,10 +307,18 @@
     {:else}
       <p class="note">Signed in to Google.</p>
       <p class="note">{allowedLine(google)}</p>
+      {#if eventsLine}<p class="note">{eventsLine}</p>{/if}
       {#if hint}<p class="note quiet">{hint}</p>{/if}
+      {#if writeHint}
+        <p class="note quiet">{writeHint}</p>
+        {#if !google.problem}
+          <button class="button quiet" type="button" onclick={() => void signIn(google.tasksAllowed, true, true)}>Sign in again to add and change events</button>
+        {/if}
+      {/if}
       {#if google.problem}
         <p class="note warn" role="alert">{google.problem}</p>
-        <button class="button" type="button" onclick={() => void signIn(google.tasksAllowed || !google.calendarAllowed, google.calendarAllowed || !google.tasksAllowed)}>Sign in with Google again</button>
+        <!-- What the saved sign-in had, changing events included: Google may have refused the sign-in, which makes calendarWriteAllowed false. -->
+        <button class="button" type="button" onclick={() => void signIn(google.tasksAllowed || !google.calendarAllowed, google.calendarAllowed || !google.tasksAllowed, google.calendarWriteGranted)}>Sign in with Google again</button>
       {/if}
       <p class="note quiet">
         The sign-in is kept in Windows Credential Manager as “{google.tokenEntry}”, the client as “{google.clientEntry}”.
@@ -294,7 +340,7 @@
         <h3 class="name">Calendars in the widget</h3>
         <button class="link spaced" type="button" disabled={loading} onclick={() => void loadCalendars()}>{loading ? "Loading…" : "Reload"}</button>
       </div>
-      <p class="note">Tickpane only reads them. Their events show in Today and Upcoming.</p>
+      <p class="note">{calendarsNote(google)}</p>
 
       {#if loading && calendars === null}
         <p class="note quiet" role="status">Loading your calendars…</p>
@@ -311,6 +357,7 @@
                 <span class="dot" style:background={calendar.color ?? "var(--text-3)"} aria-hidden="true"></span>
                 <span class="cal-name">{calendar.name}</span>
                 {#if calendar.primary}<span class="primary">primary</span>{/if}
+                {#if readOnlyCalendar(calendar, chosen, google)}<span class="read-only" title="Tickpane can add and change events only on calendars you own">read only</span>{/if}
               </label>
             </li>
           {/each}
@@ -433,6 +480,19 @@
     accent-color: var(--accent);
   }
 
+  /* The tick for changing events belongs to Calendar's, set in under it. */
+  .sub {
+    margin-left: 20px;
+  }
+
+  .tick.off {
+    color: var(--text-3);
+  }
+
+  .note.sub {
+    margin-top: 0;
+  }
+
   input[type="checkbox"]:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 2px;
@@ -546,6 +606,12 @@
     padding: 0 6px;
     border-radius: 999px;
     background: var(--fill-hover);
+    font-size: var(--text-size-caption);
+    color: var(--text-3);
+  }
+
+  .read-only {
+    flex: none;
     font-size: var(--text-size-caption);
     color: var(--text-3);
   }

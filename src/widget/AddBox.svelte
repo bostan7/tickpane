@@ -1,11 +1,17 @@
 <script lang="ts">
-  import { onMount } from "svelte";
+  // The add box under the widget's header, and the field of the quick-add
+  // popup: a task, typed into one field; or, when the box is given calendars
+  // to add to, a calendar event in the event form, chosen with the Task |
+  // Event switch at its top.
+  import { onMount, tick, untrack } from "svelte";
   import { addExtra, idleLines, planAdd } from "../lib/add-preview";
-  import { getLabels, type AddExtra, type Capabilities, type SourceKind } from "../lib/backend";
+  import { getLabels, type AddExtra, type CalendarInfo, type Capabilities, type NewEvent, type SourceKind } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
+  import { blankDraft, checkDraft, localZone, newEventOf, type AddMode, type EventDraft } from "../lib/event-edits";
   import { colorOf, type DueInput, type Project } from "../lib/todoist";
   import { addBoxDue, chosenAddProject } from "../lib/source";
   import DuePicker from "./DuePicker.svelte";
+  import EventForm from "./EventForm.svelte";
 
   let {
     onadd,
@@ -22,6 +28,10 @@
     title = "Todoist reads dates, #project, @label and p1 to p4 from the text.",
     placeholder = "Add a task, e.g. Dentist tomorrow 9am p1",
     reading = null,
+    eventCalendars = [],
+    onaddevent,
+    eventDraft = null,
+    mode = $bindable("task"),
   }: {
     /**
      * Resolves to a line saying what was added; rejects with a message for the
@@ -55,7 +65,69 @@
      * Null leaves the text as it is typed. Needs `plainDate`.
      */
     reading?: { caps: Capabilities; kind: SourceKind; name: string } | null;
+    /**
+     * The calendars an event can be added to, primary first (`getEventCalendars`).
+     * With some, and `onaddevent`, a Task | Event switch shows; without, the box adds tasks only.
+     */
+    eventCalendars?: CalendarInfo[];
+    /** Adds the event. Resolves to a line saying what was added; rejects with a message for the user, which shows in the form. */
+    onaddevent?: (event: NewEvent) => Promise<string>;
+    /** When set (or set again), the box shows Event with this filled in: "Add to calendar" for a task. */
+    eventDraft?: EventDraft | null;
+    /** What the box adds now. Event only counts while there are `eventCalendars`. */
+    mode?: AddMode;
   } = $props();
+
+  // Adding an event.
+  const eventMode = $derived(mode === "event" && eventCalendars.length > 0 && onaddevent !== undefined);
+  /** The calendar chosen in the event form, kept for the next event. */
+  let calendarId = $state<string | null>(null);
+  /** What the event form starts with; a new one, with `formSerial` moved on, starts the form again. */
+  let startDraft = $state.raw<EventDraft>(untrack(() => eventDraft ?? blankDraft(today || dayOf(new Date()), new Date())));
+  let formSerial = $state(0);
+  let eventForm = $state<ReturnType<typeof EventForm>>();
+
+  // "Add to calendar": the task's event, in Event mode, in place of whatever the form held.
+  $effect(() => {
+    const next = eventDraft;
+    if (!next) return;
+    untrack(() => {
+      mode = "event";
+      // The draft the form opened with needs no new start.
+      if (next === startDraft) return;
+      startDraft = next;
+      formSerial++;
+      dropNote();
+    });
+  });
+
+  /** Starts the event form again, empty, at the next half hour. */
+  function freshEventForm() {
+    startDraft = blankDraft(today || dayOf(new Date()), new Date());
+    formSerial++;
+  }
+
+  function setMode(next: AddMode) {
+    if (mode === next) return;
+    mode = next;
+    dropNote();
+    // An empty form starts at the next half hour from now, not from when the box opened.
+    if (next === "event" && startDraft.title === "") freshEventForm();
+    // The task field comes back; the event form takes the cursor itself.
+    if (next === "task") void tick().then(() => field?.focus());
+  }
+
+  async function addEvent(draft: EventDraft, chosen: string | null) {
+    if (!onaddevent) return;
+    const made = chosen ? newEventOf(draft, chosen, localZone()) : null;
+    if (!made) throw checkDraft(draft) ?? "Choose a calendar for the event.";
+    dropNote();
+    const added = await onaddevent(made);
+    note = { tone: "ok", text: added };
+    noteTimer = setTimeout(() => (note = null), CONFIRMATION_MS);
+    // Ready for the next one; the form keeps what was typed if adding failed.
+    freshEventForm();
+  }
 
   /** The day and the time chosen under the field, with `plainDate`. */
   let day = $state<Day | null>(null);
@@ -118,18 +190,20 @@
     return () => clearTimeout(noteTimer);
   });
 
-  /** Puts the cursor in the field. */
+  /** Puts the cursor in the field, or in the event form's name field. */
   export function focus() {
-    field?.focus();
+    if (eventMode) eventForm?.focus();
+    else field?.focus();
   }
 
-  /** Forgets what was typed and what was said about it. */
+  /** Forgets what was typed and what was said about it, in the event form too. */
   export function clear() {
     text = "";
     day = null;
     time = "";
     picked = null;
     dropNote();
+    freshEventForm();
   }
 
   /** Takes "Added to …" away. A failure stays, with the text it is about. */
@@ -181,76 +255,94 @@
   }
 
   function closeOnEscape(event: KeyboardEvent) {
-    if (event.key !== "Escape") return;
+    // The event form sees to its own Esc (it closes the box through `oncancel`).
+    if (event.key !== "Escape" || event.defaultPrevented) return;
     // Said to be dealt with, so that the same Esc does not also end a peek.
     event.preventDefault();
     onclose();
   }
 </script>
 
-<!-- svelte-ignore a11y_no_noninteractive_element_interactions -->
-<form class="add" onsubmit={submit} onkeydown={closeOnEscape}>
-  <div class="row">
-    <input
-      bind:this={field}
-      bind:value={text}
-      type="text"
-      aria-label="New task"
-      {placeholder}
-      {title}
-      autocomplete="off"
-      spellcheck="false"
-      readonly={busy}
-      aria-describedby={plan && !showNote ? "add-preview" : undefined}
-    />
-    <button class="go" type="submit" aria-label="Add" title="Add task (Enter)" aria-busy={busy} disabled={text.trim() === ""}>
-      <svg class:busy width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-        <path d="M13 3.5v4a2 2 0 0 1-2 2H3.5" />
-        <path d="M6.5 6.5l-3 3 3 3" />
-      </svg>
-    </button>
-  </div>
-  {#if plainDate}
-    <div class="when">
-      <DuePicker {day} {today} {weekStart} onpick={(next) => (day = next)} />
-      {#if chooseProject && projects.length > 0}
-        <select class="list" aria-label="List" title="The list the task goes to" value={listId} onchange={(event) => (picked = event.currentTarget.value)} disabled={busy}>
-          {#each projects as project (project.id)}
-            <option value={project.id}>{project.name}</option>
-          {/each}
-        </select>
-      {/if}
-      {#if timesOfDay}
-        <input class="time" bind:value={time} type="text" aria-label="Due time" placeholder="time" title="For example 14:30 or 2pm. Leave empty for no time." autocomplete="off" spellcheck="false" readonly={busy} />
-      {/if}
+<!-- svelte-ignore a11y_no_static_element_interactions -->
+<div class="add" onkeydown={closeOnEscape}>
+  {#if eventCalendars.length > 0 && onaddevent}
+    <div class="modes" role="group" aria-label="What to add" data-keys="own">
+      <button class="mode" type="button" aria-pressed={!eventMode} onclick={() => setMode("task")}>Task</button>
+      <button class="mode" type="button" aria-pressed={eventMode} title="An event in Google Calendar" onclick={() => setMode("event")}>Event</button>
     </div>
   {/if}
-  {#if note && showNote}
-    <p class="note {note.tone}" role={note.tone === "error" ? "alert" : "status"}>{note.text}</p>
-  {:else if plan}
-    <div class="preview" id="add-preview">
-      {#if plan.idle}
-        {#each idleLines(hint) as line (line)}
-          <p class="note hint">{line}</p>
-        {/each}
-      {:else}
-        {#if plan.chips.length > 0}
-          <ul class="chips" aria-label="Read from the text">
-            {#each plan.chips as chip, index (index)}
-              <li class="chip {chip.kind}" class:p1={chip.level === 1} class:p2={chip.level === 2} class:p3={chip.level === 3} class:p4={chip.level === 4} title={chip.title}>
-                {#if chip.project}<span class="dot" style:background={colorOf(chip.project.color)}></span>{/if}{chip.text}
-              </li>
+  {#if eventMode}
+    {#key formSerial}
+      <EventForm bind:this={eventForm} draft={startDraft} calendars={eventCalendars} bind:calendarId saveLabel="Add" onsave={addEvent} oncancel={onclose} />
+    {/key}
+    {#if note?.tone === "ok"}
+      <p class="note ok" role="status" title={note.text}>{note.text}</p>
+    {/if}
+  {:else}
+    <form onsubmit={submit}>
+      <div class="row">
+        <input
+          bind:this={field}
+          bind:value={text}
+          type="text"
+          aria-label="New task"
+          {placeholder}
+          {title}
+          autocomplete="off"
+          spellcheck="false"
+          readonly={busy}
+          aria-describedby={plan && !showNote ? "add-preview" : undefined}
+        />
+        <button class="go" type="submit" aria-label="Add" title="Add task (Enter)" aria-busy={busy} disabled={text.trim() === ""}>
+          <svg class:busy width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M13 3.5v4a2 2 0 0 1-2 2H3.5" />
+            <path d="M6.5 6.5l-3 3 3 3" />
+          </svg>
+        </button>
+      </div>
+      {#if plainDate}
+        <div class="when">
+          <DuePicker {day} {today} {weekStart} onpick={(next) => (day = next)} />
+          {#if chooseProject && projects.length > 0}
+            <select class="list" aria-label="List" title="The list the task goes to" value={listId} onchange={(event) => (picked = event.currentTarget.value)} disabled={busy}>
+              {#each projects as project (project.id)}
+                <option value={project.id}>{project.name}</option>
+              {/each}
+            </select>
+          {/if}
+          {#if timesOfDay}
+            <input class="time" bind:value={time} type="text" aria-label="Due time" placeholder="time" title="For example 14:30 or 2pm. Leave empty for no time." autocomplete="off" spellcheck="false" readonly={busy} />
+          {/if}
+        </div>
+      {/if}
+      {#if note && showNote}
+        <p class="note {note.tone}" role={note.tone === "error" ? "alert" : "status"}>{note.text}</p>
+      {:else if plan}
+        <div class="preview" id="add-preview">
+          {#if plan.idle}
+            {#each idleLines(hint) as line (line)}
+              <p class="note hint">{line}</p>
             {/each}
-          </ul>
-        {/if}
-        {#if plan.summary}<p class="note summary">{plan.summary}</p>{/if}
-        {#if plan.hints.length > 0}<p class="note hint wrap" title={plan.hints.join(" ")}>{plan.hints.join(" ")}</p>{/if}
+          {:else}
+            {#if plan.chips.length > 0}
+              <ul class="chips" aria-label="Read from the text">
+                {#each plan.chips as chip, index (index)}
+                  <li class="chip {chip.kind}" class:p1={chip.level === 1} class:p2={chip.level === 2} class:p3={chip.level === 3} class:p4={chip.level === 4} title={chip.title}>
+                    {#if chip.project}<span class="dot" style:background={colorOf(chip.project.color)}></span>{/if}{chip.text}
+                  </li>
+                {/each}
+              </ul>
+            {/if}
+            {#if plan.summary}<p class="note summary">{plan.summary}</p>{/if}
+            {#if plan.hints.length > 0}<p class="note hint wrap" title={plan.hints.join(" ")}>{plan.hints.join(" ")}</p>{/if}
+          {/if}
+        </div>
+      {:else if hint}
+        <p class="note hint">{hint}</p>
       {/if}
-    </div>
-  {:else if hint}
-    <p class="note hint">{hint}</p>
+    </form>
   {/if}
-</form>
+</div>
 
 <style>
   /* The variables let the quick-add popup, which shows this box larger, set its own measures. */
@@ -261,6 +353,43 @@
   .row {
     display: flex;
     gap: 5px;
+  }
+
+  /* Task | Event, over the field, when events can be added. */
+  .modes {
+    display: flex;
+    gap: var(--add-mode-gap);
+    margin-bottom: var(--add-mode-margin);
+  }
+
+  .mode {
+    padding: var(--add-mode-padding);
+    border: 1px solid transparent;
+    border-radius: var(--add-mode-radius);
+    background: transparent;
+    font-size: var(--text-size-smaller);
+    line-height: 1.4;
+    color: var(--text-3);
+    cursor: default;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .mode:hover {
+    background: var(--fill-hover);
+    color: var(--text);
+  }
+
+  .mode[aria-pressed="true"] {
+    border-color: var(--add-mode-selected-edge);
+    background: var(--add-mode-selected);
+    color: var(--accent);
+  }
+
+  .mode:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 1px;
   }
 
   input {

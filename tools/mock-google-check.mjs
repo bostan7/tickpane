@@ -40,6 +40,7 @@ const PRIMARY = "tickpane-test@example.com";
 const WORK = "work-test@group.calendar.google.com";
 const HOLIDAYS = "en.romanian#holiday@group.v.calendar.google.com";
 const BUSY = "colleague-busy@group.calendar.google.com";
+const TEAM = "team-shared@group.calendar.google.com";
 const BUC = "Europe/Bucharest";
 
 let passed = 0;
@@ -434,18 +435,18 @@ try {
   // ============================================================ Calendar list
   const ctok = await fresh();
   const cl = await api("GET", "/calendar/v3/users/me/calendarList?minAccessRole=reader&maxResults=250", { token: ctok });
-  check("calendarList: kind and three entries (the free/busy one is left out)", cl.status === 200 && cl.json.kind === "calendar#calendarList" && cl.json.items.map((c) => c.id).join() === [PRIMARY, WORK, HOLIDAYS].join(), cl.json.items?.map((c) => c.id).join());
+  check("calendarList: kind and four entries (the free/busy one is left out)", cl.status === 200 && cl.json.kind === "calendar#calendarList" && cl.json.items.map((c) => c.id).join() === [PRIMARY, WORK, HOLIDAYS, TEAM].join(), cl.json.items?.map((c) => c.id).join());
   const clAll = await api("GET", "/calendar/v3/users/me/calendarList", { token: ctok });
-  check("calendarList: without minAccessRole the free/busy one is there", clAll.json.items.length === 4 && clAll.json.items.find((c) => c.id === BUSY)?.accessRole === "freeBusyReader");
+  check("calendarList: without minAccessRole the free/busy one is there", clAll.json.items.length === 5 && clAll.json.items.find((c) => c.id === BUSY)?.accessRole === "freeBusyReader");
   const e0 = cl.json.items[0];
   check("calendarList: entry fields", e0.kind === "calendar#calendarListEntry" && e0.summary === "Personal" && e0.primary === true && e0.timeZone === BUC && /^#[0-9a-f]{6}$/.test(e0.backgroundColor) && /^#[0-9a-f]{6}$/.test(e0.foregroundColor) && e0.accessRole === "owner" && e0.selected === true);
   const wk = cl.json.items[1];
   check("calendarList: summaryOverride on Work", wk.summaryOverride === "Work" && wk.summary !== "Work");
   check("calendarList: Holidays is a reader", cl.json.items[2].accessRole === "reader");
   check("calendarList: nextSyncToken on the only page", typeof cl.json.nextSyncToken === "string" && cl.json.nextPageToken === undefined);
-  const clPaged = await api("GET", "/calendar/v3/users/me/calendarList?maxResults=2", { token: ctok });
-  check("calendarList: paging has nextPageToken and no nextSyncToken on page one", clPaged.json.items.length === 2 && !!clPaged.json.nextPageToken && !clPaged.json.nextSyncToken);
-  const clPaged2 = await api("GET", `/calendar/v3/users/me/calendarList?maxResults=2&pageToken=${enc(clPaged.json.nextPageToken)}`, { token: ctok });
+  const clPaged = await api("GET", "/calendar/v3/users/me/calendarList?maxResults=3", { token: ctok });
+  check("calendarList: paging has nextPageToken and no nextSyncToken on page one", clPaged.json.items.length === 3 && !!clPaged.json.nextPageToken && !clPaged.json.nextSyncToken);
+  const clPaged2 = await api("GET", `/calendar/v3/users/me/calendarList?maxResults=3&pageToken=${enc(clPaged.json.nextPageToken)}`, { token: ctok });
   check("calendarList: the last page has nextSyncToken", clPaged2.json.items.length === 2 && !!clPaged2.json.nextSyncToken && !clPaged2.json.nextPageToken);
   const clInc = await api("GET", `/calendar/v3/users/me/calendarList?syncToken=${enc(cl.json.nextSyncToken)}`, { token: ctok });
   check("calendarList: an incremental read with no change is empty with a new token", clInc.status === 200 && clInc.json.items.length === 0 && !!clInc.json.nextSyncToken);
@@ -754,6 +755,218 @@ try {
     check("demo: a handful of ordinary events this week, none cancelled or odd", dEvents.length >= 8 && dEvents.length <= 30 && dEvents.every((e) => e.status === "confirmed" && e.eventType === "default" && e.summary && !e.attendees?.some((a) => a.responseStatus === "declined")), String(dEvents.length));
     check("demo: the state says demo", (await ctl("state")).demo === true);
     BASE = saved;
+  }
+  // --- milestone 15: Calendar writes (insert, patch, delete), scopes, the write log, new demo data
+  {
+    await ctl("reset");
+    await ctl("authorize?mode=approve");
+    const CW = G + "calendar.events.owned";
+    const full = await signIn({ scopes: [T, CL, CE, CW] });
+    const wt = full.access;
+    check("approve grants the write scope when asked", full.scope.split(" ").includes(CW), full.scope);
+    const today = (await state()).today;
+    const dd = (k) => new Date(Date.parse(today + "T00:00:00Z") + k * 86400000).toISOString().slice(0, 10);
+    const item = (cal, id) => `${evPath(cal)}/${enc(id)}`;
+    const wr = (method, cal, id, body, su = "none", tok = wt) => api(method, `${id ? item(cal, id) : evPath(cal)}${su ? "?sendUpdates=" + su : ""}`, { token: tok, body });
+    const timed = (d, hm, tz = BUC) => ({ dateTime: `${d}T${hm}:00`, timeZone: tz });
+
+    // calendar list: owned or not
+    const cls = (await api("GET", "/calendar/v3/users/me/calendarList", { token: wt })).json.items;
+    const calOf = (id) => cls.find((c) => c.id === id);
+    check("calendarList: Team (shared) is owner role but its dataOwner is somebody else", calOf(TEAM)?.accessRole === "owner" && calOf(TEAM).dataOwner === "colleague@example.com" && calOf(TEAM).summary === "Team (shared)");
+    check("calendarList: Work is owned (dataOwner is the user), Personal is primary without dataOwner", calOf(WORK).dataOwner === PRIMARY && calOf(PRIMARY).primary === true && calOf(PRIMARY).dataOwner === undefined);
+    check("calendarList: Holidays stays a reader", calOf(HOLIDAYS).accessRole === "reader");
+
+    // organizer, creator, attendees on the new demo data
+    const win = `singleEvents=true&timeMin=${enc(new Date(Date.now() - 86400000).toISOString())}&timeMax=${enc(new Date(Date.now() + 10 * 86400000).toISOString())}`;
+    const pw = (await eventsAll(wt, PRIMARY, win)).items;
+    const named = (t) => pw.find((e) => e.summary === t);
+    check("events: every event has an organizer and a creator with an email", pw.length > 8 && pw.every((e) => e.organizer?.email && e.creator?.email && typeof e.organizer.self === "boolean"));
+    const dsync = named("Design sync");
+    check("events: a meeting organised by someone else (organizer.self false) with the user's own entry self:true accepted", dsync?.organizer.self === false && dsync.organizer.email === "sam@example.com" && dsync.attendees.some((a) => a.self === true && a.email === PRIMARY && a.responseStatus === "accepted") && dsync.attendees.length >= 3);
+    const chat = named("Planning chat with Alex");
+    check("events: the user's own event with a guest", chat?.organizer.self === true && chat.attendees.some((a) => a.email === "alex@example.com") && chat.attendees.some((a) => a.self));
+    const weekly = pw.filter((e) => e.summary === "Weekly review");
+    check("events: an own weekly repeating event with instance ids <series>_<stamp>, recurringEventId and originalStartTime", weekly.length >= 1 && weekly.every((e) => /^[a-v0-9]{26}_\d{8}T\d{6}Z$/.test(e.id) && e.id.startsWith(e.recurringEventId + "_") && !!e.originalStartTime?.dateTime && e.organizer.self === true));
+    check("events: an own all-day event and plain own events today and in the next days", pw.some((e) => e.summary === "Day off" && e.start.date) && named("Focus block")?.start.dateTime.startsWith(today) && !!named("Call with Dana") && !!named("Pick up the parcel"));
+    const team = (await eventsAll(wt, TEAM, win)).items;
+    check("events: the Team (shared) calendar has events", team.length >= 2 && team.some((e) => e.summary === "Team retro"));
+
+    // sync base for the write checks
+    const base = await eventsAll(wt, PRIMARY, "");
+    let tok = base.sync;
+    const syncRead = async (cal = PRIMARY) => {
+      const r = await events(wt, cal, `syncToken=${enc(tok)}`);
+      if (r.status === 200) tok = r.json.nextSyncToken;
+      return r;
+    };
+    await ctl("writes?clear=1");
+
+    // insert
+    const d5 = dd(5);
+    const ins = await wr("POST", PRIMARY, null, { summary: "Written by a test", description: "keep me", start: timed(d5, "09:00"), end: timed(d5, "10:00") });
+    const ev = ins.json;
+    check("insert: 200 with a new id, confirmed, htmlLink, iCalUID, organizer and creator self", ins.status === 200 && ev.kind === "calendar#event" && /^[a-v0-9]{26}$/.test(ev.id) && ev.status === "confirmed" && ev.htmlLink.startsWith("https://www.google.com/calendar/event?eid=") && ev.iCalUID.endsWith("@google.com") && ev.organizer.self === true && ev.creator.self === true && ev.summary === "Written by a test", ins.text);
+    check("insert: start/end come back with the offset and zone", ev.start.dateTime.startsWith(`${d5}T09:00:00`) && /[+-]\d{2}:\d{2}$/.test(ev.start.dateTime) && ev.start.timeZone === BUC && ev.end.dateTime.startsWith(`${d5}T10:00:00`));
+    const sInsert = await syncRead();
+    check("sync: the insert comes in the incremental read", sInsert.status === 200 && sInsert.json.items.length === 1 && sInsert.json.items[0].id === ev.id);
+    check("insert: GET finds it", (await api("GET", item(PRIMARY, ev.id), { token: wt })).json.summary === "Written by a test");
+
+    // patch: title only
+    const p1 = await wr("PATCH", PRIMARY, ev.id, { summary: "Renamed" });
+    check("patch title: 200, only the title changed", p1.status === 200 && p1.json.summary === "Renamed" && p1.json.description === "keep me" && p1.json.start.dateTime === ev.start.dateTime && p1.json.end.dateTime === ev.end.dateTime && p1.json.id === ev.id);
+    const sP1 = await syncRead();
+    check("sync: the patched title comes in the incremental read", sP1.json.items.length === 1 && sP1.json.items[0].summary === "Renamed");
+    // move
+    const d6 = dd(6);
+    const p2 = await wr("PATCH", PRIMARY, ev.id, { start: timed(d6, "14:00"), end: timed(d6, "15:30") });
+    check("patch move: start and end moved, the title stays", p2.status === 200 && p2.json.start.dateTime.startsWith(`${d6}T14:00:00`) && p2.json.end.dateTime.startsWith(`${d6}T15:30:00`) && p2.json.summary === "Renamed");
+    // a bad merge: a date next to the dateTime
+    const pBad = await wr("PATCH", PRIMARY, ev.id, { start: { date: d6 } });
+    check("patch: a date left beside the dateTime -> 400 invalid Invalid start time.", isGErr(pBad, 400, "invalid", "INVALID_ARGUMENT") && pBad.json.error.message === "Invalid start time.", pBad.text);
+    // timed -> all-day
+    const p3 = await wr("PATCH", PRIMARY, ev.id, { start: { date: d6, dateTime: null, timeZone: null }, end: { date: dd(7), dateTime: null, timeZone: null } });
+    check("patch timed -> all-day: null clears dateTime and timeZone", p3.status === 200 && p3.json.start.date === d6 && p3.json.start.dateTime === undefined && p3.json.start.timeZone === undefined && p3.json.end.date === dd(7) && p3.json.summary === "Renamed", p3.text);
+    const sP3 = await syncRead();
+    check("sync: the all-day change comes in the incremental read", sP3.json.items.length === 1 && sP3.json.items[0].start.date === d6 && sP3.json.items[0].start.dateTime === undefined);
+    // checks
+    check("insert: start date with end dateTime -> 400 invalid Invalid start time.", ((r) => isGErr(r, 400, "invalid") && r.json.error.message === "Invalid start time.")(await wr("POST", PRIMARY, null, { summary: "x", start: { date: d6 }, end: timed(d6, "10:00") })));
+    const empty = await wr("POST", PRIMARY, null, { summary: "x", start: timed(d6, "10:00"), end: timed(d6, "10:00") });
+    check("insert: end not after start -> 400 timeRangeEmpty", isGErr(empty, 400, "timeRangeEmpty") && empty.json.error.message === "The specified time range is empty.");
+    check("insert: all-day end not after start -> 400 timeRangeEmpty", isGErr(await wr("POST", PRIMARY, null, { summary: "x", start: { date: d6 }, end: { date: d6 } }), 400, "timeRangeEmpty"));
+    const miss = await wr("POST", PRIMARY, null, { summary: "x" });
+    check("insert: no start/end -> 400 required Missing end time.", isGErr(miss, 400, "required") && miss.json.error.message === "Missing end time.");
+    check("rejected writes created nothing", (await syncRead()).json.items.length === 0);
+
+    // instance exception and cancel
+    const inst = (await eventsAll(wt, PRIMARY, win)).items.filter((e) => e.summary === "Weekly review");
+    const [i1, i2] = inst;
+    const iD = i1.start.dateTime.slice(0, 10);
+    await syncRead();
+    const pi = await wr("PATCH", PRIMARY, i1.id, { summary: "Review (special)", start: timed(iD, "18:00"), end: timed(iD, "18:45") });
+    check("instance patch: 200, same id, recurringEventId and originalStartTime kept", pi.status === 200 && pi.json.id === i1.id && pi.json.recurringEventId === i1.recurringEventId && pi.json.originalStartTime.dateTime === i1.originalStartTime.dateTime && pi.json.summary === "Review (special)" && pi.json.start.dateTime.startsWith(`${iD}T18:00:00`), pi.text);
+    const master = await api("GET", item(PRIMARY, i1.recurringEventId), { token: wt });
+    check("instance patch: the series itself is unchanged", master.json.summary === "Weekly review" && master.json.recurrence?.[0].startsWith("RRULE:FREQ=WEEKLY") && master.json.start.dateTime.slice(11, 16) === "17:00");
+    const after = (await eventsAll(wt, PRIMARY, win)).items.filter((e) => e.recurringEventId === i1.recurringEventId);
+    check("instance patch: other occurrences keep their title and time", after.length === inst.length && after.filter((e) => e.summary === "Review (special)").length === 1 && (!i2 || after.find((e) => e.id === i2.id).start.dateTime === i2.start.dateTime));
+    const sI = await syncRead();
+    check("sync (singleEvents false): the changed instance comes as its own item", sI.json.items.some((e) => e.id === i1.id && e.summary === "Review (special)") && !sI.json.items.some((e) => e.id === i1.recurringEventId));
+    if (i2) {
+      const pc = await wr("PATCH", PRIMARY, i2.id, { status: "cancelled" });
+      check("instance cancel: 200 status cancelled, recurringEventId kept", pc.status === 200 && pc.json.status === "cancelled" && pc.json.id === i2.id && pc.json.recurringEventId === i2.recurringEventId, pc.text);
+      const left = (await eventsAll(wt, PRIMARY, win)).items.filter((e) => e.recurringEventId === i1.recurringEventId);
+      check("instance cancel: only that occurrence is gone", left.length === inst.length - 1 && !left.some((e) => e.id === i2.id));
+      const sC = await syncRead();
+      check("sync: the cancelled instance comes as cancelled", sC.json.items.some((e) => e.id === i2.id && e.status === "cancelled" && e.recurringEventId === i2.recurringEventId));
+    }
+    const i3 = inst[2];
+    if (i3) {
+      const di = await wr("DELETE", PRIMARY, i3.id);
+      check("instance delete: 204, then that occurrence is cancelled and a second delete is 410", di.status === 204 && di.text === "" && isGErr(await wr("DELETE", PRIMARY, i3.id), 410, "deleted"));
+    }
+
+    // delete
+    const del = await wr("DELETE", PRIMARY, ev.id);
+    check("delete: 204 with an empty body", del.status === 204 && del.text === "");
+    const sD = await syncRead();
+    check("sync: the deleted event comes as {id, status: cancelled}", sD.json.items.some((e) => e.id === ev.id && e.status === "cancelled" && e.summary === undefined));
+    const del2 = await wr("DELETE", PRIMARY, ev.id);
+    check("delete again -> 410 deleted Resource has been deleted", isGErr(del2, 410, "deleted", "GONE") && del2.json.error.message === "Resource has been deleted");
+    check("delete / patch of an unknown id -> 404 notFound", isGErr(await wr("DELETE", PRIMARY, "zzzzzzzzzzzzzzzzzzzzzzzzzz"), 404, "notFound") && isGErr(await wr("PATCH", PRIMARY, "nothere", { summary: "x" }), 404, "notFound"));
+    check("write to an unknown calendar -> 404", isGErr(await wr("POST", "nobody@example.com", null, { summary: "x", start: { date: d6 }, end: { date: dd(7) } }), 404, "notFound"));
+
+    // If-Match: a change or delete only of the event as it was read
+    const matching = (method, id, etag, body) => api(method, `${item(PRIMARY, id)}?sendUpdates=none`, { token: wt, body, headers: { "if-match": etag } });
+    const current = async (id) => (await api("GET", item(PRIMARY, id), { token: wt })).json;
+    const et = (await wr("POST", PRIMARY, null, { summary: "Etag test", start: timed(d5, "11:00"), end: timed(d5, "12:00") })).json;
+    const e0 = et.etag;
+    check("etag: an event carries one, the same in a read and in the list", typeof e0 === "string" && e0.length > 2 && (await current(et.id)).etag === e0 && (await eventsAll(wt, PRIMARY, win)).items.find((e) => e.id === et.id)?.etag === e0);
+    const m1 = await matching("PATCH", et.id, e0, { summary: "Etag test, renamed" });
+    check("If-Match with the event's etag: 200, and the answer has a new etag", m1.status === 200 && m1.json.summary === "Etag test, renamed" && typeof m1.json.etag === "string" && m1.json.etag !== e0, m1.text);
+    check("etag: a read gives the new one", (await current(et.id)).etag === m1.json.etag);
+    const stale = await matching("PATCH", et.id, e0, { summary: "Stale" });
+    check("If-Match with an etag from before: 412 conditionNotMet Precondition Failed (FAILED_PRECONDITION, location If-Match)", isGErr(stale, 412, "conditionNotMet", "FAILED_PRECONDITION") && stale.json.error.message === "Precondition Failed" && stale.json.error.errors[0].location === "If-Match" && stale.json.error.errors[0].locationType === "header", stale.text);
+    check("412: nothing changed, the etag neither", ((e) => e.summary === "Etag test, renamed" && e.etag === m1.json.etag)(await current(et.id)));
+    const elsewhere = await ctl(`event-edit?cal=${enc(PRIMARY)}&id=${enc(et.id)}&title=${enc("Changed elsewhere")}`);
+    check("event-edit (a change made elsewhere) moves the etag and says the new one", elsewhere.ok === true && typeof elsewhere.etag === "string" && elsewhere.etag !== m1.json.etag && (await current(et.id)).etag === elsewhere.etag, JSON.stringify(elsewhere));
+    check("after a change elsewhere: a patch with the etag read before -> 412", isGErr(await matching("PATCH", et.id, m1.json.etag, { summary: "Mine" }), 412, "conditionNotMet") && (await current(et.id)).summary === "Changed elsewhere");
+    check("after a change elsewhere: a delete with the etag read before -> 412, the event stays", isGErr(await matching("DELETE", et.id, m1.json.etag), 412, "conditionNotMet") && (await current(et.id)).status === "confirmed");
+    check("If-Match with a list holding the etag, or *, matches", (await matching("PATCH", et.id, `"nope", ${elsewhere.etag}`, { summary: "Listed" })).status === 200 && (await matching("PATCH", et.id, "*", { summary: "Any" })).status === 200);
+    check("without If-Match: as before", (await wr("PATCH", PRIMARY, et.id, { summary: "No etag" })).status === 200);
+    const walkOne = (await eventsAll(wt, PRIMARY, win)).items.find((e) => e.summary === "Morning walk" && e.start.dateTime.startsWith(dd(4)));
+    if (walkOne) {
+      const wStale = await matching("PATCH", walkOne.id, '"0"', { summary: "Walk (stale)" });
+      const wOk = await matching("PATCH", walkOne.id, walkOne.etag, { summary: "Walk (mine)" });
+      check("an instance: a stale etag -> 412, its own -> 200 with a new etag, the series unchanged", isGErr(wStale, 412, "conditionNotMet") && wOk.status === 200 && wOk.json.etag !== walkOne.etag && wOk.json.recurringEventId === walkOne.recurringEventId && (await current(walkOne.recurringEventId)).summary === "Morning walk", wOk.text);
+      check("an instance: a cancel with the etag from before its change -> 412", isGErr(await matching("PATCH", walkOne.id, walkOne.etag, { status: "cancelled" }), 412, "conditionNotMet"));
+    } else check("an instance of the daily walk four days ahead for the If-Match checks", false);
+    const fresh = (await current(et.id)).etag;
+    const gone = await matching("DELETE", et.id, fresh);
+    check("a delete with the event's etag: 204", gone.status === 204 && gone.text === "");
+    check("deleted already: 410 comes before the precondition", isGErr(await matching("DELETE", et.id, '"stale"'), 410, "deleted"));
+    check("unknown: 404 comes before the precondition", isGErr(await matching("PATCH", "nothere", '"stale"', { summary: "x" }), 404, "notFound"));
+    const etWrites = (await ctl("writes")).filter((w) => w.eventId === et.id);
+    check("writes: each patch and delete logs its If-Match, null without one", etWrites.some((w) => w.ifMatch === e0 && w.status === 200) && etWrites.some((w) => w.ifMatch === e0 && w.status === 412) && etWrites.some((w) => w.ifMatch === null && w.status === 200) && etWrites.some((w) => w.method === "DELETE" && w.ifMatch === fresh && w.status === 204), JSON.stringify(etWrites.map((w) => [w.method, w.ifMatch, w.status])));
+    check("writes: an insert logs ifMatch null", (await ctl("writes")).filter((w) => w.method === "POST").every((w) => w.ifMatch === null));
+
+    // scopes
+    const noWrite = await signIn({ scopes: [T, CL, CE] });
+    const allDay = { summary: "Owned scope", start: { date: d6 }, end: { date: dd(7) } };
+    const rs = await wr("POST", PRIMARY, null, allDay, "none", noWrite.access);
+    check("scope: no write scope -> 403 insufficientPermissions PERMISSION_DENIED", isGErr(rs, 403, "insufficientPermissions", "PERMISSION_DENIED") && rs.json.error.message === "Request had insufficient authentication scopes.", rs.text);
+    check("scope: no write scope -> patch and delete 403 too", isGErr(await wr("PATCH", PRIMARY, i1.id, { summary: "x" }, "none", noWrite.access), 403, "insufficientPermissions") && isGErr(await wr("DELETE", PRIMARY, i1.id, undefined, "none", noWrite.access), 403, "insufficientPermissions"));
+    const ownedOnly = await signIn({ scopes: [CL, CE, CW] });
+    check("scope owned-only: primary and Work (owned) are writable", (await wr("POST", PRIMARY, null, allDay, "none", ownedOnly.access)).status === 200 && (await wr("POST", WORK, null, allDay, "none", ownedOnly.access)).status === 200);
+    const rt = await wr("POST", TEAM, null, allDay, "none", ownedOnly.access);
+    check("scope owned-only: Team (shared), not owned -> 403 forbidden writer access", isGErr(rt, 403, "forbidden", "PERMISSION_DENIED") && rt.json.error.message === "You need to have writer access to this calendar.", rt.text);
+    check("scope owned-only: patch and delete on a not owned calendar -> 403 forbidden", isGErr(await wr("PATCH", TEAM, team[0].id, { summary: "x" }, "none", ownedOnly.access), 403, "forbidden") && isGErr(await wr("DELETE", TEAM, team[0].id, undefined, "none", ownedOnly.access), 403, "forbidden"));
+    const rh = await wr("POST", HOLIDAYS, null, allDay, "none", wt);
+    check("a reader calendar -> 403 forbidden with any scope", isGErr(rh, 403, "forbidden") && rh.json.error.message === "You need to have writer access to this calendar." && isGErr(await wr("POST", HOLIDAYS, null, allDay, "none", ownedOnly.access), 403, "forbidden"));
+    check("a free/busy calendar -> 403 forbidden for a write", isGErr(await wr("POST", BUSY, null, allDay), 403, "forbidden"));
+    const broad = await signIn({ scopes: [CL, CE, G + "calendar.events"] });
+    check("scope calendar.events: the owner role writes on Team (shared) too", (await wr("POST", TEAM, null, allDay, "none", broad.access)).status === 200);
+    check("sendUpdates other than all|externalOnly|none -> 400", isGErr(await wr("POST", PRIMARY, null, allDay, "bogus"), 400, "invalid"));
+
+    // authorize mode calendar-read-only
+    await ctl("authorize?mode=calendar-read-only");
+    const ro = await signIn({ scopes: [T, CL, CE, CW] });
+    check("calendar-read-only: everything asked but calendar.events.owned", ro.scope === [T, CL, CE].join(" "), ro.scope);
+    check("calendar-read-only: the token reads but a write -> 403 insufficientPermissions", (await events(ro.access, PRIMARY)).status === 200 && isGErr(await wr("POST", PRIMARY, null, allDay, "none", ro.access), 403, "insufficientPermissions"));
+    check("state shows the new authorize mode", (await state()).authorizeMode === "calendar-read-only");
+    await ctl("authorize?mode=approve");
+    check("approve after it grants the write scope again", (await signIn({ scopes: [T, CL, CE, CW] })).scope.split(" ").includes(CW));
+
+    // the write log
+    const writes = await ctl("writes");
+    const wIns = writes.find((w) => w.method === "POST" && w.body?.summary === "Written by a test");
+    check("writes: insert logged with the decoded calendar id, no event id, sendUpdates and the body", Array.isArray(writes) && wIns?.calendarId === PRIMARY && wIns.eventId === null && wIns.sendUpdates === "none" && wIns.body.start.timeZone === BUC && wIns.status === 200);
+    const wPatch = writes.find((w) => w.method === "PATCH" && w.eventId === ev.id && w.body?.summary === "Renamed");
+    check("writes: patch logged with the event id and body", wPatch?.calendarId === PRIMARY && wPatch.sendUpdates === "none");
+    check("writes: delete logged, rejected writes too (with their status)", writes.some((w) => w.method === "DELETE" && w.eventId === ev.id && w.status === 204) && writes.some((w) => w.calendarId === HOLIDAYS && w.status === 403));
+    check("writes: no GET is in it", writes.every((w) => w.method !== "GET"));
+    await wr("POST", PRIMARY, null, { summary: "No sendUpdates given", start: { date: d6 }, end: { date: dd(7) } }, null);
+    check("writes: a write without sendUpdates logs null", (await ctl("writes")).at(-1).sendUpdates === null);
+    const rlog = await ctl("log");
+    check("log: writes are in the request log with method, path, query and body", rlog.some((e) => e.method === "PATCH" && e.path.endsWith("/events/" + ev.id) && e.query.sendUpdates === "none" && e.body?.summary === "Renamed") && rlog.some((e) => e.method === "DELETE" && e.status === 204));
+    check("log: tokens stay masked", !JSON.stringify(rlog).includes(wt) && !JSON.stringify(await ctl("writes")).includes(wt));
+    await ctl("writes?clear=1");
+    check("writes?clear=1 empties the write log", (await ctl("writes")).length === 0);
+
+    // failures and offline act on writes
+    const before = (await eventsAll(wt, PRIMARY, "")).items.length;
+    await ctl("fail?api=calendar&mode=http500&times=1");
+    check("fail calendar http500: the next write fails and changes nothing", (await wr("POST", PRIMARY, null, allDay)).status === 500 && (await eventsAll(wt, PRIMARY, "")).items.length === before);
+    check("fail calendar: used up, the next write works", (await wr("POST", PRIMARY, null, allDay)).status === 200);
+    await ctl("fail?api=calendar&mode=scope&times=1");
+    check("fail calendar scope: a write answers 403 insufficientPermissions", isGErr(await wr("POST", PRIMARY, null, allDay), 403, "insufficientPermissions"));
+    await ctl("offline?on=1");
+    let dropped = false;
+    try { await wr("POST", PRIMARY, null, allDay); } catch { dropped = true; }
+    await ctl("offline?on=0");
+    check("offline: a write gets no answer and changes nothing", dropped && (await eventsAll(wt, PRIMARY, "")).items.length === before + 1);
+    check("offline: the dropped write shows in the write log without a status", (await ctl("writes")).some((w) => w.status === null));
+    await ctl("reset");
+    check("reset clears the write log", (await ctl("writes")).length === 0);
   }
   // --- offline, lost inserts and finding an added task again (milestone 12)
   {
