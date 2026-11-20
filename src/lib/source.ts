@@ -158,9 +158,9 @@ export function chosenAddProject(caps: Pick<Capabilities, "chooseProjectOnAdd">,
 
 /**
  * The sources the connect screen offers in place of the one being connected:
- * the others that are not in use. Google Tasks is left out until it can be
+ * the others that are not in use. Google Tasks and Microsoft To Do are left out until they can be
  * used, as it has nothing to switch to before a sign-in and its setup is done.
  */
 export function switchOptions(sources: SourceInfo[], kind: SourceInfo["kind"]): SourceInfo[] {
-  return sources.filter((each) => each.kind !== kind && !each.active && (each.kind !== "googletasks" || (each.connected && !each.setup)));
+  return sources.filter((each) => each.kind !== kind && !each.active && ((each.kind !== "googletasks" && each.kind !== "microsofttodo") || (each.connected && !each.setup)));
 }

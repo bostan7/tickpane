@@ -78,3 +78,12 @@ export function googleTasksCardNote(source: Pick<SourceInfo, "kind" | "connected
   if (!source.connected || !status.tasksAllowed) return "Sign in with Google in the Google section below.";
   return null;
 }
+
+/**
+ * Whether the Google Tasks card may say "Connected.": not while the sign-in
+ * stands without Google Tasks allowed (for Google Calendar alone), where the
+ * card's sentence says Google Tasks was not allowed instead.
+ */
+export function googleTasksShowsConnected(status: Pick<GoogleStatus, "signedIn" | "tasksAllowed">): boolean {
+  return !(status.signedIn && !status.tasksAllowed);
+}

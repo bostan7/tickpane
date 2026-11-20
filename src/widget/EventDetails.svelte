@@ -70,7 +70,7 @@
   <div class="buttons">
     {#if event.hasLink}
       <button class="open" type="button" disabled={opening} onclick={openInCalendar}>
-        Open in Google Calendar
+        {event.key.startsWith("outlook|") ? "Open in Outlook" : "Open in Google Calendar"}
         <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
           <path d="M9.5 2.5h4v4" />
           <path d="M13.5 2.5 7.5 8.5" />

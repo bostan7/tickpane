@@ -19,7 +19,9 @@ mod hotkey;
 mod identity;
 mod links;
 mod local_start;
+mod loopback;
 mod markdown;
+mod microsoft;
 mod notion;
 mod quick_add;
 mod registry;
@@ -45,6 +47,9 @@ use crate::calendar::CalendarEngine;
 use crate::google::calendar::CalendarInfo;
 use crate::google::oauth::{self, GoogleSignIn, Outcome, SignInState};
 use crate::google::GoogleAuth;
+use crate::microsoft::calendar::OutlookEngine;
+use crate::microsoft::oauth::MicrosoftSignIn;
+use crate::microsoft::MicrosoftAuth;
 use crate::reminders::Reminders;
 use crate::source::markdown::MarkdownOptions;
 use crate::source::model::{DueInput, Project, Task};
@@ -64,6 +69,8 @@ const QUIT_SWITCH: &str = "--quit";
 const REMOVE_TOKEN_SWITCH: &str = "--remove-token";
 /// Tells the pages how a Google sign-in ended (`GoogleSignIn`).
 const GOOGLE_SIGN_IN_EVENT: &str = "google-sign-in";
+/// Tells the pages how a Microsoft sign-in ended (`MicrosoftSignIn`).
+const MICROSOFT_SIGN_IN_EVENT: &str = "microsoft-sign-in";
 
 #[tauri::command]
 fn get_ui_state(app: AppHandle) -> app::UiState {
@@ -122,6 +129,10 @@ async fn connect(app: AppHandle, kind: SourceKind, token: String) -> Result<(), 
     // Google Tasks' secret is the Google sign-in, which only `google_sign_in` makes.
     if kind == SourceKind::GoogleTasks {
         return Err("Sign in with Google in Settings → Google.".to_string());
+    }
+    // Microsoft To Do's is the Microsoft sign-in, which only `microsoft_sign_in` makes.
+    if kind == SourceKind::MicrosoftTodo {
+        return Err("Sign in with Microsoft in Settings → Microsoft.".to_string());
     }
     app.state::<SyncEngine>().connect_source(&app, kind, token).await?;
     // The pages show which sources are connected; a first start has chosen now.
@@ -210,22 +221,24 @@ async fn disconnect(app: AppHandle) -> Result<Option<String>, String> {
 async fn forget_account(app: AppHandle, kind: SourceKind) -> Result<Option<String>, String> {
     // For Google Tasks this is signing out of Google: the ticked tasks are
     // sent, the sign-in is revoked at Google and its entry and the Google
-    // Tasks cache are removed (`GoogleTasksSource::forget_account`).
+    // Tasks cache are removed (`GoogleTasksSource::forget_account`). For
+    // Microsoft To Do it is signing out of Microsoft, the same without a
+    // revoke, which Microsoft has none of (`MicrosoftTodoSource::forget_account`).
     let (note, was_active) = app.state::<SyncEngine>().disconnect_source(&app, kind).await?;
     if was_active {
         app.state::<Reminders>().forget();
     }
     // The settings and the widget window belong to the main thread.
     let handle = app.clone();
-    let google = kind == SourceKind::GoogleTasks;
     app.run_on_main_thread(move || {
         if was_active {
             app::after_disconnect(&handle);
         }
-        if google {
-            app::after_google_sign_out(&handle);
-        } else if !was_active {
-            app::broadcast(&handle);
+        match kind {
+            SourceKind::GoogleTasks => app::after_google_sign_out(&handle),
+            SourceKind::MicrosoftTodo => app::after_microsoft_sign_out(&handle),
+            _ if !was_active => app::broadcast(&handle),
+            _ => {}
         }
     })
     .map_err(|error| error.to_string())?;
@@ -329,20 +342,110 @@ fn get_calendar_events(app: AppHandle) -> calendar::CalendarData {
     app.state::<CalendarEngine>().data()
 }
 
+/// Saves the user's own app registration (a public client: the Application
+/// (client) ID and the directory, empty for `common`) in Credential Manager.
+/// Refused while signed in. The error is a message for the user.
+#[tauri::command]
+fn microsoft_save_client(app: AppHandle, client_id: String, tenant: String) -> Result<(), String> {
+    app.state::<Arc<MicrosoftAuth>>().save_client(&client_id, &tenant)
+}
+
+/// Forgets the saved app registration. Refused while signed in.
+#[tauri::command]
+fn microsoft_forget_client(app: AppHandle) -> Result<(), String> {
+    app.state::<Arc<MicrosoftAuth>>().forget_client()
+}
+
+/// Starts a Microsoft sign-in for To Do, Outlook Calendar or both: the
+/// consent page opens in the browser and the address of it is returned, to
+/// offer opening it again. How it ends comes as `microsoft-sign-in`. The
+/// error is a message for the user.
+#[tauri::command]
+async fn microsoft_sign_in(app: AppHandle, tasks: bool, calendar: bool) -> Result<String, String> {
+    let microsoft = app.state::<Arc<MicrosoftAuth>>().inner().clone();
+    let pending = microsoft::oauth::SignIn::start(microsoft, tasks, calendar).await?;
+    let url = pending.url().to_string();
+    let handle = app.clone();
+    tauri::async_runtime::spawn(async move { finish_microsoft_sign_in(handle, pending).await });
+    // A test run opens nothing: it says on the console what it would have opened.
+    match links::checked(&url, None) {
+        Ok(link) => {
+            if let Err(error) = links::open(link).await {
+                eprintln!("microsoft: the sign-in page could not be opened ({error})");
+            }
+        }
+        Err(error) => eprintln!("microsoft: the sign-in page is not an address to open ({error})"),
+    }
+    Ok(url)
+}
+
+/// Waits for the browser's answer, then hands the sign-in to Microsoft To Do
+/// (when To Do was allowed) and tells the pages how it ended.
+async fn finish_microsoft_sign_in(app: AppHandle, pending: microsoft::oauth::SignIn) {
+    let asked = pending.asked();
+    let ended = match pending.finish().await {
+        microsoft::oauth::Outcome::Done(done) => {
+            // To Do takes the new sign-in whether or not it may read tasks with
+            // it (the entry it reads at the next start is this one either way);
+            // what stands in its way is said when To Do was ticked.
+            let problem = app.state::<SyncEngine>().take_secret(&app, SourceKind::MicrosoftTodo, done.secret).await;
+            let (handle, granted) = (app.clone(), done.granted);
+            if let Err(error) = app.run_on_main_thread(move || app::after_microsoft_sign_in(&handle, granted)) {
+                eprintln!("microsoft: {error}");
+            }
+            MicrosoftSignIn { state: SignInState::Done, message: problem.filter(|_| asked.tasks), tasks_allowed: done.granted.tasks, calendar_allowed: done.granted.calendar }
+        }
+        microsoft::oauth::Outcome::Failed(message) => MicrosoftSignIn { state: SignInState::Failed, message: Some(message), tasks_allowed: false, calendar_allowed: false },
+        microsoft::oauth::Outcome::Cancelled => MicrosoftSignIn { state: SignInState::Cancelled, message: None, tasks_allowed: false, calendar_allowed: false },
+        // Another sign-in took its place, and will say how it ends.
+        microsoft::oauth::Outcome::Superseded => return,
+    };
+    if let Err(error) = app.emit(MICROSOFT_SIGN_IN_EVENT, ended) {
+        eprintln!("could not send {MICROSOFT_SIGN_IN_EVENT} to the pages: {error}");
+    }
+}
+
+/// Stops a Microsoft sign-in that is waiting for the browser.
+#[tauri::command]
+fn microsoft_cancel_sign_in(app: AppHandle) {
+    app.state::<Arc<MicrosoftAuth>>().cancel_sign_in();
+}
+
+/// Signs out of Microsoft, the same as Disconnect on the Microsoft To Do
+/// card: tasks just ticked are sent first, then the sign-in and the copies on
+/// this PC are removed (Outlook's too). The app registration stays. Returns
+/// the note that Microsoft keeps the permission until the user removes it.
+#[tauri::command]
+async fn microsoft_sign_out(app: AppHandle) -> Result<Option<String>, String> {
+    forget_account(app, SourceKind::MicrosoftTodo).await
+}
+
+/// Chooses the Outlook calendars whose events the widget shows, by id.
+#[tauri::command]
+fn set_microsoft_calendars(app: AppHandle, ids: Vec<String>) {
+    app::set_microsoft_calendars(&app, ids);
+}
+
 /// Opens an event in Google Calendar in the browser: only an event the
-/// widget holds, and only at a Google Calendar address. The error is a
-/// message for the user.
+/// widget holds, and only at a Google Calendar address. An Outlook event
+/// (its key starts with `outlook|`) opens in Outlook on the web, only at an
+/// Outlook address. The error is a message for the user.
 #[tauri::command]
 async fn open_event(app: AppHandle, key: String) -> Result<(), String> {
-    let link = app.state::<CalendarEngine>().event_link(&key)?;
+    let link = if key.starts_with(microsoft::calendar::KEY_PREFIX) {
+        app.state::<OutlookEngine>().event_link(&key)?
+    } else {
+        app.state::<CalendarEngine>().event_link(&key)?
+    };
     links::open(links::checked(&link, None)?).await
 }
 
-/// The widget's Refresh: the tasks, and the calendar (at most every 30 seconds).
+/// The widget's Refresh: the tasks, and the calendars (at most every 30 seconds).
 #[tauri::command]
 fn refresh(app: AppHandle) {
     app.state::<SyncEngine>().refresh();
     app.state::<CalendarEngine>().refresh();
+    app.state::<OutlookEngine>().refresh();
 }
 
 /// Hides the task as done; Todoist is told a few seconds later unless `undo_complete` comes first.
@@ -791,6 +894,14 @@ fn main() {
             set_google_calendars,
             google_calendars,
             get_calendar_events,
+            microsoft_save_client,
+            microsoft_forget_client,
+            microsoft_sign_in,
+            microsoft_cancel_sign_in,
+            microsoft_sign_out,
+            set_microsoft_calendars,
+            microsoft::calendar::microsoft_calendars,
+            microsoft::calendar::get_outlook_calendar_events,
             open_event,
             refresh,
             complete_task,
@@ -986,6 +1097,28 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // its cache (`calendar::CACHE_FILE`) is in the cache folder too.
     app.manage(CalendarEngine::new(google.clone(), &cache_dir, loaded.settings.google.calendars.clone()));
 
+    // The Microsoft sign-in, for Microsoft To Do and Outlook Calendar, kept
+    // in the same Credential Manager. Whatever it changes, the pages are told,
+    // Outlook's events too: when Microsoft signs Tickpane out while To Do is
+    // reading, Outlook says so at once rather than at its next read.
+    let microsoft = Arc::new(MicrosoftAuth::new(Arc::new(credentials::CredentialManager), source::mock_mode())?);
+    let listener_app = app.clone();
+    microsoft.on_change(move || {
+        let handle = listener_app.clone();
+        let _ = listener_app.run_on_main_thread(move || {
+            if let Some(outlook) = handle.try_state::<OutlookEngine>() {
+                outlook.auth_changed(&handle);
+            }
+            if handle.try_state::<app::AppState>().is_some() && handle.try_state::<SyncEngine>().is_some() {
+                app::broadcast(&handle);
+            }
+        });
+    });
+    app.manage(microsoft.clone());
+    // Outlook Calendar's events, read-only, beside whatever source is in use;
+    // its cache (`microsoft::calendar::CACHE_FILE`) is in the cache folder too.
+    app.manage(OutlookEngine::new(microsoft.clone(), &cache_dir, loaded.settings.microsoft.calendars.clone()));
+
     // Each source's cache file is in the cache folder (`SourceKind::cache_file`),
     // and the Markdown notes' index too; their folder is kept in the config folder.
     let engine = SyncEngine::new(
@@ -996,6 +1129,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
         loaded.settings.notion.mapping.clone(),
         loaded.settings.markdown.clone(),
         google,
+        microsoft,
     )?;
     // A first start offers the chooser until a source is connected; a saved
     // secret of any source, or a file from before the choice, means chosen.
@@ -1060,6 +1194,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
 
     sync::start(app);
     calendar::start(app);
+    microsoft::calendar::start(app);
     app::reveal_after(app, REVEAL_TIMEOUT);
     Ok(())
 }

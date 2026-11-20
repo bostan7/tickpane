@@ -1,4 +1,4 @@
-# Starts and stops this checkout's test setup: the three mock APIs and, if asked,
+# Starts and stops this checkout's test setup: the four mock APIs and, if asked,
 # this checkout's debug build of Tickpane, wired to them. Every debug build has a
 # "test identity" (its own data folders, single-instance key, credential entries
 # and toast app ID, named after the checkout), so test copies of different
@@ -10,8 +10,10 @@
 #   identity [-Json]   this checkout's test identity, read from its debug exe
 #   build              npx tauri build --debug --no-bundle (Rust on PATH for that call only)
 #   start [-Build] [-Demo] [-NoCopy] [-AllowNoIdentity]
-#                      picks four free ports (Todoist mock, Notion mock, Google mock,
-#                      DevTools), starts the mocks, then the copy with the mock
+#                      picks five free ports (Todoist mock, Notion mock, Google mock,
+#                      DevTools, Microsoft mock: the first four are a block of four and
+#                      the Microsoft one is the block's first port plus four), starts the
+#                      mocks, then the copy with the mock
 #                      addresses and the DevTools port in ITS environment only, and
 #                      writes .tickpane-test\rig.json (ports, PIDs, logs). -NoCopy starts
 #                      only the mocks. Prints the line `$env:CDP_PORT='...'` for the tools.
@@ -74,7 +76,7 @@ function Get-ExeIdentity([string]$path) {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE') { $psi.Environment[$v] = $closed }
+    foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE', 'TICKPANE_MICROSOFT_API_BASE') { $psi.Environment[$v] = $closed }
     $p = [System.Diagnostics.Process]::Start($psi)
     $out = $p.StandardOutput.ReadToEndAsync()
     [void]$p.StandardError.ReadToEndAsync()
@@ -173,7 +175,10 @@ function Start-Rig {
         @{ key = 'todoist'; file = 'mock-todoist.mjs' }
         @{ key = 'notion'; file = 'mock-notion.mjs' }
         @{ key = 'google'; file = 'mock-google.mjs' }
+        @{ key = 'microsoft'; file = 'mock-microsoft.mjs' }
     )
+    # Which of the five ports (todoist, notion, google, devtools, microsoft) each mock listens on.
+    $portIndex = @{ todoist = 0; notion = 1; google = 2; microsoft = 4 }
     $saved = Read-State
     $demoWord = if ($Demo) { 'demo' } else { '' }
 
@@ -188,16 +193,23 @@ function Start-Rig {
     $savedDevtoolsHeld = $saved -and $copies.Count -gt 0
 
     # Ports: the saved ones if each is free or held by this rig's own process, else the next free block.
+    # The block is four ports (todoist, notion, google, devtools: derived as before, so running rigs and
+    # saved rig.json files keep working) plus the Microsoft mock's port, the block's first port + 4 (blocks
+    # are ten apart, so it never meets another block). A rig.json from before the Microsoft mock has no
+    # microsoft port: it is taken as todoist + 4 when that is free, else a new block is picked.
+    $portKeys = @('todoist', 'notion', 'google', 'devtools', 'microsoft')
     function Test-BlockOk([int[]]$ports) {
-        for ($i = 0; $i -lt 4; $i++) {
-            $own = ($i -lt 3 -and $alive.ContainsKey($mocks[$i].key)) -or ($i -eq 3 -and $savedDevtoolsHeld)
+        for ($i = 0; $i -lt 5; $i++) {
+            $key = $portKeys[$i]
+            $own = if ($key -eq 'devtools') { $savedDevtoolsHeld } else { $alive.ContainsKey($key) }
             if (-not $own -and -not (Test-PortFree $ports[$i])) { return $false }
         }
         return $true
     }
     $ports = $null
     if ($saved -and $saved.ports) {
-        $sp = @([int]$saved.ports.todoist, [int]$saved.ports.notion, [int]$saved.ports.google, [int]$saved.ports.devtools)
+        $msPort = if ($saved.ports.microsoft) { [int]$saved.ports.microsoft } else { [int]$saved.ports.todoist + 4 }
+        $sp = @([int]$saved.ports.todoist, [int]$saved.ports.notion, [int]$saved.ports.google, [int]$saved.ports.devtools, $msPort)
         if (Test-BlockOk $sp) { $ports = $sp }
     }
     if (-not $ports) {
@@ -205,25 +217,25 @@ function Start-Rig {
         $base = 20000 + ([int]((Get-Fnv1a $name) % 1000)) * 10
         for ($k = 0; $k -lt 1000 -and -not $ports; $k++) {
             $b = 20000 + ((($base - 20000) + $k * 10) % 10000)
-            $cand = @($b, ($b + 1), ($b + 2), ($b + 3))
-            # A block that is not one of the saved ones must have all four ports free of our own mocks too.
+            $cand = @($b, ($b + 1), ($b + 2), ($b + 3), ($b + 4))
+            # A block that is not one of the saved ones must have all five ports free of our own mocks too.
             $held = $false
             foreach ($m in $mocks) { if ($alive.ContainsKey($m.key)) { $held = $true } }
             if ($held) { foreach ($m in $mocks) { if ($alive.ContainsKey($m.key)) { Stop-Saved $alive[$m.key] $m.file; $alive.Remove($m.key) } } }
             $savedDevtoolsHeld = $false
             if (Test-BlockOk $cand) { $ports = $cand }
         }
-        if (-not $ports) { Fail 'found no free block of four ports between 20000 and 29999.' }
+        if (-not $ports) { Fail 'found no free block of five ports between 20000 and 29999.' }
     }
 
     $state = [ordered]@{
         checkout = $root; identity = $id; demo = [bool]$Demo
-        ports = [ordered]@{ todoist = $ports[0]; notion = $ports[1]; google = $ports[2]; devtools = $ports[3] }
+        ports = [ordered]@{ todoist = $ports[0]; notion = $ports[1]; google = $ports[2]; devtools = $ports[3]; microsoft = $ports[4] }
         mocks = [ordered]@{}; copy = $null; startedAt = (Get-Date).ToString('o')
     }
     $i = 0
     foreach ($m in $mocks) {
-        $port = $ports[$i]; $i++
+        $port = $ports[$portIndex[$m.key]]; $i++
         $out = Join-Path $stateDir "mock-$($m.key).out.log"; $err = Join-Path $stateDir "mock-$($m.key).err.log"
         if ($alive.ContainsKey($m.key)) { $procId = $alive[$m.key] }
         else {
@@ -260,6 +272,7 @@ function Start-Rig {
             TICKPANE_API_BASE = "http://127.0.0.1:$($ports[0])"
             TICKPANE_NOTION_API_BASE = "http://127.0.0.1:$($ports[1])"
             TICKPANE_GOOGLE_API_BASE = "http://127.0.0.1:$($ports[2])"
+            TICKPANE_MICROSOFT_API_BASE = "http://127.0.0.1:$($ports[4])"
             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$($ports[3])"
             TICKPANE_MARKDOWN_ROOT = $vaultsDir
         }
@@ -289,6 +302,7 @@ function Start-Rig {
     "  todoist mock  http://127.0.0.1:$($ports[0])"
     "  notion mock   http://127.0.0.1:$($ports[1])"
     "  google mock   http://127.0.0.1:$($ports[2])"
+    "  microsoft mock http://127.0.0.1:$($ports[4])"
     "  devtools      $($ports[3])$(if ($NoCopy) { ' (no copy started)' })"
     "  markdown root $vaultsDir$(if ($NoCopy) { ' (not passed: no copy started)' })"
     "  state file    $stateFile"
@@ -344,7 +358,9 @@ function Stop-Rig {
             $psi.Environment['TICKPANE_API_BASE'] = "http://127.0.0.1:$($saved.ports.todoist)"
             $psi.Environment['TICKPANE_NOTION_API_BASE'] = "http://127.0.0.1:$($saved.ports.notion)"
             $psi.Environment['TICKPANE_GOOGLE_API_BASE'] = "http://127.0.0.1:$($saved.ports.google)"
-        } else { foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE') { $psi.Environment[$v] = $closed } }
+            # A rig.json from before the Microsoft mock has no port for it: the closed address.
+            $psi.Environment['TICKPANE_MICROSOFT_API_BASE'] = if ($saved.ports.microsoft) { "http://127.0.0.1:$($saved.ports.microsoft)" } else { $closed }
+        } else { foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE', 'TICKPANE_MICROSOFT_API_BASE') { $psi.Environment[$v] = $closed } }
         $q = [System.Diagnostics.Process]::Start($psi)
         if (-not $q.WaitForExit(10000)) { try { $q.Kill($true) } catch {} }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -353,7 +369,7 @@ function Stop-Rig {
         'copy stopped'
     } else { 'no copy of this checkout is running' }
     if ($saved) {
-        foreach ($k in 'todoist', 'notion', 'google') {
+        foreach ($k in 'todoist', 'notion', 'google', 'microsoft') {
             $m = $saved.mocks.$k
             if ($m -and (Test-MockAlive $m.pid $m.file)) { Stop-Saved $m.pid $m.file; "$k mock stopped" }
         }
@@ -374,9 +390,10 @@ function Show-Status {
     $s = Read-State
     if (-not $s) { 'no rig state (tools\rig.ps1 start has not run in this checkout)'; return }
     "identity:  $($s.identity.name)    started: $($s.startedAt)"
-    foreach ($k in 'todoist', 'notion', 'google') {
+    foreach ($k in 'todoist', 'notion', 'google', 'microsoft') {
         $m = $s.mocks.$k
-        "$($k.PadRight(8)) port $($m.port)  pid $($m.pid)  $(if (Test-MockAlive $m.pid $m.file) { 'alive' } else { 'not running' })"
+        if (-not $m) { "$($k.PadRight(9)) (not in this rig.json: it was written before this mock existed; run start)"; continue }
+        "$($k.PadRight(9)) port $($m.port)  pid $($m.pid)  $(if (Test-MockAlive $m.pid $m.file) { 'alive' } else { 'not running' })"
     }
     $c = Get-CopyProcesses
     "copy      $(if ($c.Count) { "pid $($c[0].ProcessId) alive" } else { 'not running' })"
@@ -397,6 +414,7 @@ switch ($Command) {
         "`$env:TICKPANE_API_BASE='http://127.0.0.1:$($s.ports.todoist)'"
         "`$env:TICKPANE_NOTION_API_BASE='http://127.0.0.1:$($s.ports.notion)'"
         "`$env:TICKPANE_GOOGLE_API_BASE='http://127.0.0.1:$($s.ports.google)'"
+        if ($s.ports.microsoft) { "`$env:TICKPANE_MICROSOFT_API_BASE='http://127.0.0.1:$($s.ports.microsoft)'" } else { "# no Microsoft mock in this rig.json; run tools\rig.ps1 start" }
         "`$env:TICKPANE_MARKDOWN_ROOT='$vaultsDir'"
     }
 }

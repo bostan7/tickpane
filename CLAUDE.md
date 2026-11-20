@@ -2,9 +2,9 @@
 
 Tickpane is a Windows 11 desktop to-do widget. It is pinned directly above the
 desktop icons so it never covers the user's windows, and it shows the user's
-tasks from one source at a time (Todoist, Notion, Google Tasks or a folder of
-Markdown notes such as an Obsidian vault), with Google Calendar events
-read-only beside them. Stack: Tauri 2.11.6 (pinned) + Svelte 5
+tasks from one source at a time (Todoist, Notion, Google Tasks, Microsoft To Do
+or a folder of Markdown notes such as an Obsidian vault), with Google Calendar
+and Outlook events read-only beside them. Stack: Tauri 2.11.6 (pinned) + Svelte 5
 + TypeScript; Rust 1.89. All service calls are made in Rust. The service is
 the single source of truth; the widget keeps only a cache. Branch `main`
 (plus one worktree branch per milestone during a parallel wave), private
@@ -18,12 +18,14 @@ brief.
 ## Safety rules (not negotiable, for sessions and subagents alike)
 
 - **The user's real Todoist and Notion accounts are connected, and their
-  Google account may be signed in (Google Tasks and Google Calendar).** Never
+  Google account (Google Tasks and Google Calendar) and Microsoft account
+  (Microsoft To Do and Outlook Calendar) may be signed in.** Never
   create, change, complete or restore tasks, pages or events in them, and
-  never read their Google data, by any route, including the Todoist, Notion,
-  Gmail and Google Calendar connectors. Never open a real Google sign-in page
-  from a test. Test against the mocks only (`tools/mock-todoist.mjs`,
-  `tools/mock-notion.mjs`, `tools/mock-google.mjs`; see `/tickpane-test-rig`).
+  never read their Google or Microsoft data, by any route, including the
+  Todoist, Notion, Gmail and Google Calendar connectors. Never open a real
+  Google or Microsoft sign-in page from a test. Test against the mocks only
+  (`tools/mock-todoist.mjs`, `tools/mock-notion.mjs`, `tools/mock-google.mjs`,
+  `tools/mock-microsoft.mjs`; see `/tickpane-test-rig`).
 - **Never read or write the user's real notes folders, Obsidian vaults or
   documents**, by any route (the app, a script, a test, a file tool). Test the
   Markdown source only with vaults generated into this checkout's git-ignored
@@ -33,15 +35,17 @@ brief.
 - **Never ask for or handle a token or a client secret.** Never read out,
   change or delete the Credential Manager entries "Tickpane: Todoist API
   token", "Tickpane: Notion integration token", "Tickpane: Google OAuth
-  client" and "Tickpane: Google refresh token". Listing entry *names* with
-  `cmdkey /list` is fine.
+  client", "Tickpane: Google refresh token", "Tickpane: Microsoft app
+  registration" and "Tickpane: Microsoft refresh token". Listing entry
+  *names* with `cmdkey /list` is fine.
 - **Never start a debug build without `TICKPANE_API_BASE`,
-  `TICKPANE_NOTION_API_BASE` and `TICKPANE_GOOGLE_API_BASE`** pointing at the
+  `TICKPANE_NOTION_API_BASE`, `TICKPANE_GOOGLE_API_BASE` and
+  `TICKPANE_MICROSOFT_API_BASE`** pointing at the
   mocks, and `TICKPANE_MARKDOWN_ROOT` pointing at `.tickpane-test\vaults`.
   With only some, the sources without a mock refuse every request, and a test
   run without the Markdown root refuses every notes folder (with it, every
   folder outside it). Start test copies only with `tools\rig.ps1 start`,
-  which picks this checkout's ports and passes all four.
+  which picks this checkout's ports and passes all five.
 - **Each checkout's debug build has a test identity of its own**
   (`src-tauri/src/identity.rs`, named by `build.rs`: `main`, or the worktree's
   folder name): identifier `com.bostan7.tickpane.test-<name>`, so its own data
@@ -123,9 +127,11 @@ brief.
   `tools\verify-pinning.ps1`; it must report `directly-above-host=True`.
 - Every service is reached only from Rust. The core (`sync.rs`, `sync/`)
   talks to task services through the `Source` trait (`src-tauri/src/source/`:
-  Todoist, Notion, Google Tasks, Markdown notes); Google sign-in is
-  `src-tauri/src/google/`, Google Calendar's read-only events are
-  `src-tauri/src/calendar.rs`, and the Markdown notes format, files, index
+  Todoist, Notion, Google Tasks, Microsoft To Do, Markdown notes); Google
+  sign-in is `src-tauri/src/google/`, Google Calendar's read-only events are
+  `src-tauri/src/calendar.rs`, Microsoft sign-in, Graph calls and Outlook's
+  read-only events are `src-tauri/src/microsoft/` (its loopback listener is
+  `src-tauri/src/loopback.rs`), and the Markdown notes format, files, index
   and watcher are `src-tauri/src/markdown/`. The pages call Tauri commands.
   Keep service-specific rules out of `sync/`.
 - A write to a Markdown note changes only the bytes of the lines it means to

@@ -93,6 +93,9 @@ struct State {
     forget_note: Option<Result<Option<String>, String>>,
 }
 
+/// The secret the stand-in for Microsoft To Do accepts, where the tests put one in its place.
+pub const MICROSOFT_SECRET: &str = "microsoft-test-secret";
+
 /// A task as the services describe one.
 pub fn task(id: &str, content: &str) -> Task {
     serde_json::from_value(serde_json::json!({ "id": id, "content": content, "project_id": "home" })).unwrap()

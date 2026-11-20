@@ -85,9 +85,64 @@ goes for the Google Calendar API, whose message names it.
 **"Google Tasks was not allowed when you signed in."** Sign in with Google again
 and leave **Google Tasks** ticked on Google's page (step 9).
 
+<a id="microsoft"></a>
+
+**Microsoft shows "AADSTS50011" in the browser.** The redirect address does
+not match one in your app registration. In the Microsoft Entra admin center,
+open the registration, then **Authentication**, and under **Mobile and desktop
+applications** add `http://localhost` (with no port). If the address is there
+under another platform, such as **Web**, remove it from there. Then sign in
+again. Tickpane keeps waiting until you cancel or five minutes pass; press
+**Cancel** first if you prefer.
+
+**"Microsoft wants a client secret ..." or "AADSTS7000218".** The redirect
+address is set up under **Web**, which needs a secret. Add `http://localhost`
+under **Mobile and desktop applications** instead (see step 4 of [Using
+Microsoft](sources.md#using-microsoft-to-do-and-outlook)), remove it from
+**Web**, and sign in again. Do not make a secret.
+
+**"Microsoft did not accept the app registration. Check the Application
+(client) ID and the directory in Settings → Microsoft."** The ID is wrong or
+the registration was deleted, or **Supported account types** does not match
+the account you signed in with. Check the ID (**Overview → Application
+(client) ID**) and the directory box, then use **Forget app registration**
+(after signing out) and save it again.
+
+**"Microsoft signed Tickpane out. Sign in with Microsoft again (Settings →
+Microsoft)."** Microsoft ended the sign-in: you removed the permission, changed
+your password, or an administrator did. Sign in with Microsoft again in
+Settings. Until then the widget shows its connect screen, and Outlook events
+say you are signed out.
+
+**"Microsoft To Do was not allowed when you signed in."** (or Outlook
+Calendar). Sign in with Microsoft again and leave that box ticked on
+Microsoft's page. A work or school account may need an administrator to allow
+the permission.
+
+**The sign-in waits and nothing happens in Tickpane.** The browser may be
+showing a Microsoft error page, which Tickpane cannot see (AADSTS50011 above is
+the usual one). Read the page, fix what it says, then press **Open the sign-in
+page again** in Settings, or **Cancel** and start over.
+
+**The app registrations page is not available to my personal account.** Some
+personal Microsoft accounts have no directory. Microsoft's community answers
+say a free Azure account, made with the same Microsoft account, gives it one.
+This may change; see [Using Microsoft](sources.md#making-your-own-app-registration).
+
+**App registrations says "You don't have access" with a school or work
+account.** Your school or company does not let its users register apps. Make
+the registration with a personal Microsoft account instead (a private browser
+window helps); a school or work account can then sign in with it only if its
+organisation allows outside apps. See
+[Using Microsoft](sources.md#making-your-own-app-registration).
+
+**Microsoft To Do will not move a task to another list.** Microsoft gives other
+apps no way to do it. Move the task in Microsoft To Do.
+
 **The browser did not open when you signed in.** Settings shows "Open the
 sign-in page again" while the sign-in waits, which opens it. A firewall prompt
-is not expected: the sign-in listens only on 127.0.0.1, on your own PC.
+is not expected: the sign-in listens only on your own PC (127.0.0.1 for
+Google, localhost for Microsoft).
 
 ## Sending a useful report
 

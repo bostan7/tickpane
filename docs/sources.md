@@ -1,4 +1,4 @@
-# Sources: On this PC, Todoist, Notion and Google
+# Sources: On this PC, Todoist, Notion, Google and Microsoft
 
 [← Back to the README](../README.md)
 
@@ -7,8 +7,8 @@
 **No account is needed.** The first time Tickpane starts, the widget asks "Where
 should Tickpane keep your tasks?". **On this PC** is the first choice: press
 **Keep my tasks on this PC** and Tickpane keeps your tasks in a text file on this
-PC (see [On this PC](#using-markdown-notes-on-this-pc)). Todoist, Notion and
-Google Tasks are offered under it as accounts, under "Or use an account". A
+PC (see [On this PC](#using-markdown-notes-on-this-pc)). Todoist, Notion,
+Google Tasks and Microsoft To Do are offered under it as accounts, under "Or use an account". A
 copy of Tickpane that already had a source, for example after an update from an
 earlier version, opens as before and never asks.
 
@@ -19,7 +19,9 @@ token. To use Notion instead, see [Using Notion](#using-notion). To use Google
 Tasks, the widget's connect screen says "Sign in to Google" with a button
 **Sign in with Google**, or see [Using Google](#using-google-tasks-and-calendar).
 If Google is not set up yet, it says "Set up Google in Settings first." with
-**Open Settings**.
+**Open Settings**. For Microsoft To Do, the connect screen says "Sign in with
+Microsoft in Settings → Microsoft" with a button that opens Settings; see
+[Using Microsoft](#using-microsoft-to-do-and-outlook).
 
 1. In Todoist, open **Settings → Integrations → Developer** and copy your API
    token.
@@ -37,21 +39,24 @@ shows within a minute.
 ## Sources
 
 Tickpane shows the tasks of one source at a time: Todoist, Notion, Google
-Tasks or Markdown notes, which is "On this PC": a text file or a folder of notes
+Tasks, Microsoft To Do or Markdown notes, which is "On this PC": a text file or a folder of notes
 (such as an Obsidian vault) that needs no account (see
 [On this PC: Markdown notes and Obsidian](markdown.md)). Choose it in **Settings → Source**, under **Show tasks from**. Choosing
 another one switches the widget to it at once. Any ticked task of the source
 you leave is sent first.
 
-Google Calendar is not a task source. Its events show in Today and Upcoming
-whichever source is active, read only, beside the tasks (see
-[Using Google](#using-google-tasks-and-calendar)).
+Google Calendar and Outlook Calendar are not task sources. Their events show in
+Today and Upcoming whichever source is active, read only, beside the tasks (see
+[Using Google](#using-google-tasks-and-calendar) and
+[Using Microsoft](#using-microsoft-to-do-and-outlook)).
 
 Each source keeps its own things:
 
 - its own token, in Windows Credential Manager: "Tickpane: Todoist API token"
   for Todoist, "Tickpane: Notion integration token" for Notion, and
-  "Tickpane: Google refresh token" for Google Tasks (the Google sign-in);
+  "Tickpane: Google refresh token" for Google Tasks (the Google sign-in), and
+  "Tickpane: Microsoft refresh token" for Microsoft To Do (the Microsoft
+  sign-in);
 - its own copy of the tasks, kept on this PC, so switching back shows them at
   once, before the service has answered.
 
@@ -60,7 +65,9 @@ copy of the tasks. Nothing changes in the service, and the other sources stay
 connected. The Notion mapping (the database and the properties it uses) is not
 secret and stays in the settings, so connecting Notion again with a new token
 goes straight back to the same database. On the Google Tasks card, Disconnect
-signs you out of Google (see [Signing out of Google](#signing-out-of-google)).
+signs you out of Google (see [Signing out of Google](#signing-out-of-google)),
+  and on the Microsoft To Do card it signs you out of Microsoft (see
+  [Signing out of Microsoft](#signing-out-of-microsoft)).
 
 ## Using Notion
 
@@ -223,6 +230,175 @@ Google account's tasks or calendars. Your OAuth client stays saved. To remove
 it as well, use **Forget client** in Settings, which is only possible while
 you are signed out.
 
+## Using Microsoft To Do and Outlook
+
+Tickpane signs in to Microsoft for two things: Microsoft To Do, as a task
+source, and Outlook Calendar, whose events it shows read only. Both use one
+sign-in, with a personal Microsoft account (outlook.com, hotmail.com, live.com)
+or a work or school account.
+
+**What you get from Microsoft To Do:**
+
+- Your To Do lists, as lists (projects) in the widget. Your default list comes
+  first.
+- Due dates, as days without a time of day.
+- **Important** as priority. P1, P2 and P3 all mark a task Important; no
+  priority clears it. Tasks marked Important show as P1.
+- Notes, which you can read and edit in the widget.
+- Steps, shown as subtasks. You can tick them and rename them, but not add
+  them.
+- Done today, with Restore.
+- Adding, renaming, ticking and rescheduling tasks, in any list.
+
+**What Microsoft To Do cannot do here:**
+
+- **No moving a task between lists.** Microsoft gives other apps no way to do
+  it. Move the task in Microsoft To Do instead. Tickpane says "Microsoft To Do
+  cannot move a task to another list from another app. Move it in Microsoft To
+  Do."
+- No times of day and no reminders, only a day. A time you type is left out.
+- No repeating tasks that Tickpane can make or change.
+- No labels and no filters. The add box and quick add have a date field and a
+  **List** chooser. Like Google Tasks, the text of a new task is read by
+  Tickpane itself for a day, `#list` and p1 to p3 (Important), and `@label`
+  stays in the name.
+- **Flagged email** is a list that Outlook fills with the emails you flag. You
+  can tick and rename those tasks, but you cannot add a task to it.
+- A step has only a name. A date, priority or notes cannot be set on one.
+
+**What Outlook Calendar gives you:** your events in Today and Upcoming, read
+only, beside your tasks. You choose which of your Outlook calendars show.
+Tickpane never changes your calendar. Declined and cancelled events are left
+out, and repeating events show each time they happen.
+
+### Making your own app registration
+
+Tickpane does not ship a Microsoft app of its own. You make one for yourself,
+once, free, and paste its ID into Tickpane. It has no secret and no password.
+The steps follow Microsoft's admin centre as it is at the time of writing; its
+layout may differ a little, and the names are the ones to look for. Tickpane is
+not affiliated with Microsoft.
+
+1. **Open the admin centre.** Go to `https://entra.microsoft.com/` and sign in
+   with the Microsoft account whose tasks and calendar you want. Under
+   **Entra ID** (or **Identity**), choose **App registrations**.
+2. **Make a registration.** Choose **New registration**. Give it a name, such as
+   Tickpane.
+3. **Choose who can sign in.** Under **Supported account types**, choose
+   **Accounts in any organizational directory and personal Microsoft
+   accounts**. This is the choice that lets a personal account and a work or
+   school account both sign in.
+4. **Add the redirect address.** Under **Redirect URI**, choose the platform
+   **Public client/native (mobile & desktop)** and type `http://localhost`
+   (just that, with no port and nothing after it). Tickpane picks a free port
+   each time you sign in, and Microsoft ignores the port for `localhost`.
+5. **Register.** Choose **Register**. On the page that opens, copy the
+   **Application (client) ID**. It looks like
+   `00000000-0000-0000-0000-000000000000`.
+6. **Do not make a client secret.** Tickpane is a public client and needs
+   none.
+7. **API permissions are optional.** Tickpane asks for what it needs when you
+   sign in, and only for what you tick: `Tasks.ReadWrite` (see and change your
+   To Do tasks), `Calendars.Read` (see your calendars and events, read only),
+   `offline_access` (stay signed in) and `openid` (to tell a personal account
+   from a work one). It asks for nothing else. If you like, add them under
+   **API permissions → Add a permission → Microsoft Graph → Delegated
+   permissions**, so the consent page is clearer. A work or school account may
+   need an administrator to allow them.
+8. **Paste it in Tickpane.** Go to **Settings → Microsoft**, paste the ID into
+   **Application (client) ID**, leave **Directory (tenant)** empty (Tickpane
+   then uses "common", which accepts both kinds of account), and press **Save
+   app registration**.
+9. **Sign in.** Tick **Microsoft To Do** and/or **Outlook Calendar (read
+   only)**, and press **Sign in with Microsoft**. Your browser opens Microsoft's
+   page. Choose your account and allow what it lists. Microsoft sends the
+   browser back to Tickpane on your own PC (an address starting
+   `http://localhost:`). The tab says "Tickpane is signed in to Microsoft. You
+   can close this tab.", and Settings says "Signed in to Microsoft (personal
+   account)" or "(work or school account)" with what was allowed. While it
+   waits, Settings says "Finish signing in in your browser." with **Open the
+   sign-in page again** and **Cancel**.
+10. **Show the lists.** For Microsoft To Do, go to **Settings → Source** and,
+    under "Show tasks from", choose **Microsoft To Do**. For events, go to
+    **Settings → Microsoft** and, under "Outlook calendars in the widget", tick
+    the calendars you want. The text there says "Tickpane only reads them.
+    Their events show in Today and Upcoming." All are off until you tick them.
+
+**If a personal account cannot open App registrations.** Some personal
+Microsoft accounts have no directory, and the portal then refuses App
+registrations. The advice that Microsoft's community answers give is to first
+make a free Azure account with the same Microsoft account (at
+`https://azure.microsoft.com/free/`), which gives it a directory. Read what that
+sign-up asks of you before you agree to it. This comes from
+those community answers, not from Microsoft's documentation, and it may
+change.
+
+**If a school or work account says "You don't have access".** Most schools and
+companies do not let their users register apps in their directory, so App
+registrations answers with "You don't have access" (error 401). Make the
+registration with a personal Microsoft account instead: sign out, or use a
+private browser window, and open the admin centre with the personal account.
+That registration can sign in personal accounts at once. A school or work
+account can use it too only if its organisation lets users allow outside apps;
+many do not, and Microsoft then shows "Need admin approval", which only the
+organisation's IT can lift.
+
+**The directory (tenant) box.** Leave it empty for almost everyone. If your
+registration accepts only work or school accounts, or only personal ones, type
+`organizations` or `consumers`. Your own directory's ID or domain also works.
+Tickpane refuses anything else: "That is not a directory Tickpane knows: leave
+it empty, or use common, consumers, organizations, a directory ID or a
+domain."
+
+### How the Microsoft parts behave
+
+- **One sign-in for both.** To add the one you did not tick, sign out of
+  Microsoft and sign in again with it ticked.
+- **To Do tasks** are read every 45 seconds or so, kept on this PC so they show
+  offline, and read in full again every 10 minutes. A change you make is sent at
+  once; while Microsoft cannot be reached it waits and is sent later.
+- **Outlook events** are read every few minutes, and kept on this PC so they
+  show when you are offline. Times follow your PC's time zone.
+- **Open in Outlook** in an event's details opens it in your browser (Outlook
+  on the web).
+- **Events are not tasks.** They are not counted in the counts, in Done today,
+  in the tray tooltip or in reminders, and no key acts on them.
+- If the same event is on two calendars you chose, it shows once.
+- Tickpane does not notify you about events. Outlook already sends its own.
+- A task opens in the To Do web app's start page; Microsoft documents no link
+  to a single task.
+
+### Signing out of Microsoft
+
+**Sign out of Microsoft** (in **Settings → Microsoft**, or **Disconnect…** on
+the Microsoft To Do card: they are the same, because there is one sign-in) does
+this, in order:
+
+1. It sends any ticked task that is still waiting.
+2. It removes the sign-in from Credential Manager, and the copies of the To Do
+   tasks, the waiting changes and the Outlook events kept on this PC.
+
+Your app registration stays saved. To remove it as well, use **Forget app
+registration**, which is only possible while you are signed out ("Sign out of
+Microsoft first." otherwise). Nothing changes in your Microsoft account's tasks
+or calendars.
+
+**Microsoft keeps the permission.** Microsoft gives an app no way to end its
+own sign-in, so after signing out Tickpane says: "Signed out on this PC.
+Microsoft keeps Tickpane's permission until you remove it:
+account.live.com/consent/Manage for a personal account, myapps.microsoft.com
+for a work or school account." To remove it, open the address that fits your
+account and remove the app there. Those addresses come from Microsoft community
+answers and may change.
+
+### If Microsoft stops the sign-in
+
+If Microsoft ends the sign-in (you removed the permission, changed your
+password or an administrator did), Tickpane says "Microsoft signed Tickpane
+out. Sign in with Microsoft again (Settings → Microsoft)." Sign in again; your
+app registration is kept. Other messages, such as the ones for a wrong ID, are
+in [Troubleshooting](troubleshooting.md#microsoft).
+
 ## Using Markdown notes (On this PC)
 
 "On this PC" is a source with no account and no token. In **Settings → Source**,
@@ -238,22 +414,23 @@ the safety rules are in [Markdown notes and Obsidian](markdown.md).
 
 ## What each source can do
 
-| | Todoist | Notion | Google Tasks | Markdown notes (On this PC) |
-| --- | --- | --- | --- | --- |
-| Projects | Yes | Yes, when the mapping has a project (a select or a relation) | Yes: task lists | Yes: a note is a project, a heading is a section; a task cannot be moved to another note from the widget |
-| Labels and tags | Yes, labels | Yes, when the mapping has tags (a multi-select) | No | Yes: `#tags` |
-| Priorities | P1 to P4 | P1 to P4, when the mapping has a priority property: each option gets its level | No | P1 to P4: 🔺 ⏫ 🔼 and none |
-| Times of day | Yes | Yes | No: a day only, so no reminders | No: a day only, so no reminders |
-| Repeating tasks | Yes | No | No (repeats made in Google's apps show as ordinary tasks) | Yes, for the common rules of the Tasks plugin; the rest are refused |
-| Subtasks | Yes | No | Yes, shown; adding them is not possible | Yes, shown: tasks indented under a task; adding them is not possible |
-| Descriptions | Shown when you open a task | Read from the page's text when you open a task, read-only; **Open in Notion** is there too | Notes, shown and editable from the widget; **Open in Google Tasks** is there too | No; **Open in Obsidian** is there |
-| Adding a task | Quick Add: the date, project, priority and labels are read from the text | The name and a date field; Tickpane also reads a day, time, p1 to p4, `#project` and `@label` from the text | The name, a date field and a **List** chooser; Tickpane also reads a day, `#list` and the rest from the text (see [Typing a task](using.md#typing-a-task-dates-priority-project-and-labels)) | A new line in the inbox note, or in the note of the project showing; Tickpane reads a day, p1 to p4 and `#tags` from the text |
-| Done today, with Restore | Yes | Yes; the time shown is when the page was last edited, because Notion records no completion time | Yes | Yes, from the ✅ date on the line |
-| Saved filters and filter queries | Yes | No | No | No |
+| | Todoist | Notion | Google Tasks | Microsoft To Do | Markdown notes (On this PC) |
+| --- | --- | --- | --- | --- | --- |
+| Projects | Yes | Yes, when the mapping has a project (a select or a relation) | Yes: task lists | Yes: lists; a task cannot be moved to another list from the widget | Yes: a note is a project, a heading is a section; a task cannot be moved to another note from the widget |
+| Labels and tags | Yes, labels | Yes, when the mapping has tags (a multi-select) | No | No | Yes: `#tags` |
+| Priorities | P1 to P4 | P1 to P4, when the mapping has a priority property: each option gets its level | No | Important only: P1, P2 and P3 all mark a task Important | P1 to P4: 🔺 ⏫ 🔼 and none |
+| Times of day | Yes | Yes | No: a day only, so no reminders | No: a day only, so no reminders | No: a day only, so no reminders |
+| Repeating tasks | Yes | No | No (repeats made in Google's apps show as ordinary tasks) | No | Yes, for the common rules of the Tasks plugin; the rest are refused |
+| Subtasks | Yes | No | Yes, shown; adding them is not possible | Yes: steps, which you can tick and rename; adding them is not possible | Yes, shown: tasks indented under a task; adding them is not possible |
+| Descriptions | Shown when you open a task | Read from the page's text when you open a task, read-only; **Open in Notion** is there too | Notes, shown and editable from the widget; **Open in Google Tasks** is there too | Notes, shown and editable from the widget | No; **Open in Obsidian** is there |
+| Adding a task | Quick Add: the date, project, priority and labels are read from the text | The name and a date field; Tickpane also reads a day, time, p1 to p4, `#project` and `@label` from the text | The name, a date field and a **List** chooser; Tickpane also reads a day, `#list` and the rest from the text (see [Typing a task](using.md#typing-a-task-dates-priority-project-and-labels)) | The name, a date field and a **List** chooser; Tickpane also reads a day, `#list` and p1 to p3 from the text | A new line in the inbox note, or in the note of the project showing; Tickpane reads a day, p1 to p4 and `#tags` from the text |
+| Done today, with Restore | Yes | Yes; the time shown is when the page was last edited, because Notion records no completion time | Yes | Yes | Yes, from the ✅ date on the line |
+| Saved filters and filter queries | Yes | No | No | No | No |
 
 The widget hides what the chosen source cannot do, so with Notion there are no
 repeat, subtask or filter controls, and no "In Todoist" line. With Google Tasks
-there are no priority, label, repeat or filter controls either.
+there are no priority, label, repeat or filter controls either. With Microsoft
+To Do there are no label, repeat or filter controls, and no times of day.
 
 ---
 

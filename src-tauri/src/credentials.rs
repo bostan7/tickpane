@@ -38,7 +38,8 @@ pub trait SecretStore: Send + Sync {
 }
 
 /// The entries `--remove-token` removes: every source's (the Google sign-in
-/// is Google Tasks'), and the Google OAuth client, of the build's mode. It
+/// is Google Tasks', the Microsoft sign-in Microsoft To Do's), the Google
+/// OAuth client and the Microsoft app registration, of the build's mode. It
 /// does not revoke the Google sign-in: an uninstall goes without the network.
 /// The Markdown notes' folder is not in Credential Manager (`LocalStore`):
 /// "Delete the application data" removes the file it is in.
@@ -46,6 +47,7 @@ pub fn removal_targets(mock: bool) -> Vec<&'static str> {
     let mut targets: Vec<&'static str> =
         SourceKind::ALL.iter().filter(|kind| !kind.keeps_secret_locally()).map(|kind| kind.credential_target(mock)).collect();
     targets.push(crate::google::client_entry(mock));
+    targets.push(crate::microsoft::client_entry(mock));
     targets
 }
 
@@ -258,6 +260,8 @@ struct MemoryState {
     entries: std::collections::HashMap<String, (String, String)>,
     /// Entries that cannot be removed.
     stuck: std::collections::HashSet<String>,
+    /// Every save fails, as Credential Manager may.
+    saves_fail: bool,
     /// "save <entry>" and "delete <entry>", in order.
     log: Vec<String>,
 }
@@ -285,6 +289,11 @@ impl MemoryStore {
         self.held().stuck.insert(target.to_string());
     }
 
+    /// From now on every save fails (`true`), or works again (`false`).
+    pub fn fail_saves(&self, fail: bool) {
+        self.held().saves_fail = fail;
+    }
+
     /// What was saved and deleted, as "save <entry>" and "delete <entry>".
     pub fn log(&self) -> Vec<String> {
         self.held().log.clone()
@@ -300,6 +309,9 @@ impl SecretStore for MemoryStore {
     fn save(&self, target: &str, user: &str, secret: &str) -> Result<(), String> {
         let mut state = self.held();
         state.log.push(format!("save {target}"));
+        if state.saves_fail {
+            return Err("could not save the token to Credential Manager (error 1312)".to_string());
+        }
         state.entries.insert(target.to_string(), (user.to_string(), secret.to_string()));
         Ok(())
     }
@@ -323,7 +335,14 @@ mod tests {
     fn removing_the_tokens_takes_every_source_s_entry_of_the_build_s_mode() {
         assert_eq!(
             removal_targets(false),
-            ["Tickpane: Todoist API token", "Tickpane: Notion integration token", "Tickpane: Google refresh token", "Tickpane: Google OAuth client"]
+            [
+                "Tickpane: Todoist API token",
+                "Tickpane: Notion integration token",
+                "Tickpane: Google refresh token",
+                "Tickpane: Microsoft refresh token",
+                "Tickpane: Google OAuth client",
+                "Tickpane: Microsoft app registration"
+            ]
         );
         assert_eq!(
             removal_targets(true),
@@ -331,13 +350,17 @@ mod tests {
                 "Tickpane (mock API): Todoist API token",
                 "Tickpane (mock API): Notion integration token",
                 "Tickpane (mock API): Google refresh token",
-                "Tickpane (mock API): Google OAuth client"
+                "Tickpane (mock API): Microsoft refresh token",
+                "Tickpane (mock API): Google OAuth client",
+                "Tickpane (mock API): Microsoft app registration"
             ]
         );
 
         let store = MemoryStore::default();
         let targets = removal_targets(true);
-        for (target, secret) in targets.iter().zip(["todoist-secret", "notion-secret", "google-sign-in", "google-client"]) {
+        for (target, secret) in
+            targets.iter().zip(["todoist-secret", "notion-secret", "google-sign-in", "microsoft-sign-in", "google-client", "microsoft-registration"])
+        {
             store.put(target, secret);
         }
         // An entry of the other mode is not this run's to remove.

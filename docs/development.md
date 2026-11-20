@@ -20,7 +20,7 @@ To build the installer:
 npm run tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.16.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.18.0_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
@@ -98,18 +98,30 @@ the top.
   permission and events that are declined or cancelled. Its own credential entries and
   settings folder are separate from the real ones, as the other stand-ins' are.
 - `mock-google-check.mjs` tests the Google stand-in itself.
-- All three stand-ins have two controls for the offline queue:
+- `mock-microsoft.mjs` is a stand-in for Microsoft's sign-in, Microsoft To Do
+  and Outlook Calendar (Microsoft Graph), all in one file. Start it with `node
+  tools/mock-microsoft.mjs 8790`; a debug build started with
+  `TICKPANE_MICROSOFT_API_BASE` (pointing at `http://127.0.0.1:8790`) talks to
+  it. It has its own app registration ID (no secret, as for a real public
+  client), and answers the sign-in with a redirect to `http://localhost:<port>`,
+  so no browser opens and no real Microsoft page is shown. Its lists, tasks,
+  steps, calendars and events are made for trying the cases above, such as
+  paging, a sign-in that Microsoft ends, a refused permission, and events
+  that are declined or cancelled.
+- `mock-microsoft-check.mjs` tests the Microsoft stand-in itself.
+- All four stand-ins have two controls for the offline queue:
   `/control/offline?on=1` makes every request fail as if the network were down
   (`on=0` ends it), and `/control/fail?mode=lost` (Google: `api=tasks&mode=lost`)
   makes the next adds be applied but their answer be lost, so the
   "may have arrived" path can be tried. The Todoist stand-in also records the
   `X-Request-Id` header that a quick add now carries.
-- A debug build that talks to a stand-in needs all three addresses, `TICKPANE_API_BASE`,
-  `TICKPANE_NOTION_API_BASE` and `TICKPANE_GOOGLE_API_BASE`. With only some of
+- A debug build that talks to a stand-in needs all four addresses, `TICKPANE_API_BASE`,
+  `TICKPANE_NOTION_API_BASE`, `TICKPANE_GOOGLE_API_BASE` and
+  `TICKPANE_MICROSOFT_API_BASE`. With only some of
   them, the sources without a stand-in refuse every request.
 - `rig.ps1` starts and stops a whole test setup for this checkout: `start`
   (with `-Build` to build first, `-Demo` for the demo tasks, `-NoCopy` for the
-  stand-ins only) picks free ports, starts the three stand-ins and this
+  stand-ins only) picks free ports, starts the four stand-ins and this
   checkout's debug build wired to them, and writes `.tickpane-test\rig.json`;
   `status`, `env` (the port and address lines for your own shell), `identity`
   (the test identity, below), `build`, and `stop` (`-Clean` also removes the
@@ -124,7 +136,7 @@ the top.
   corner of the screen, and taken away afterwards. A running Tickpane has to
   be closed first (`-CloseRunningCopy` does it).
 - `gifs.ps1` records the README's animated pictures, `docs/gifs/*.gif`, the
-  same way: a debug build against the three stand-ins' demo data, in front of
+  same way: a debug build against the four stand-ins' demo data, in front of
   the plain backdrop, every action sent through the DevTools port, with a drawn
   pointer in the widget and no real key or mouse input. `-Only hero,skins`
   records some of them; `-Exe` uses a debug build from another target folder.
@@ -139,9 +151,9 @@ the top.
   `tools/installer-test`: called "Tickpane Installer Test", with its own
   identifier, program file and startup entry ("Tickpane (mock API)"), and the
   stand-ins' addresses built into its program (`TICKPANE_BUILT_IN_API_BASE`,
-  `TICKPANE_BUILT_IN_NOTION_API_BASE` and `TICKPANE_BUILT_IN_GOOGLE_API_BASE`,
-  which only debug builds read), so a copy it installs uses the stand-ins
-  however it is started. `-Build` makes two versions (0.16.0 and 0.16.1); without
+  `TICKPANE_BUILT_IN_NOTION_API_BASE`, `TICKPANE_BUILT_IN_GOOGLE_API_BASE` and
+  `TICKPANE_BUILT_IN_MICROSOFT_API_BASE`, which only debug builds read), so a copy it installs uses the stand-ins
+  however it is started. `-Build` makes two versions (0.18.0 and 0.18.1); without
   switches it installs into a folder of its own over a copy run from another
   folder, starts the installed copy as Windows would at sign-in, updates it
   without being told the folder, tries the startup entry in each state and
@@ -165,7 +177,7 @@ Everything is tested on generated vaults inside the checkout's git-ignored
   `--pristine` writes an identical copy next to each, as `<name>.pristine`.
   The script refuses any folder outside the checkout.
 - `tools\rig.ps1 start` passes `TICKPANE_MARKDOWN_ROOT` (the vaults folder) to
-  the debug copy, with the three stand-ins' addresses. In a test run (any
+  the debug copy, with the four stand-ins' addresses. In a test run (any
   stand-in address set) the Markdown source opens only folders inside that
   folder, and every folder is refused when it is not set. Release builds have no
   such limit. `stop -Clean` leaves the vaults; add `-CleanVaults` to remove them.

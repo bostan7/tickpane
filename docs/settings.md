@@ -58,13 +58,29 @@ settings" in the taskbar.
   setup guide, docs/sources.md on Tickpane’s GitHub page, walks you through
   it." See
   [Using Google](sources.md#using-google-tasks-and-calendar).
-- **Source**: chooses Todoist, Notion, Google Tasks or Markdown notes ("On this
+- **Microsoft**: the app registration (**Application (client) ID** and
+  **Directory (tenant)**, empty meaning "common"; **Save app registration** and
+  **Forget app registration**), the ticks **Microsoft To Do** and **Outlook
+  Calendar (read only)**, **Sign in with Microsoft**, and the calendars for
+  the widget. While the sign-in waits it says "Finish signing in in your
+  browser." with **Open the sign-in page again** and **Cancel**. Once signed
+  in it says "Signed in to Microsoft (personal account)" or "(work or school
+  account)" and what was allowed, and has **Sign out of Microsoft**, after which
+  it shows the note about removing Tickpane's permission at Microsoft. Under
+  "Outlook calendars in the widget" you tick the calendars you want; it says
+  "Tickpane only reads them. Their events show in Today and Upcoming." The
+  section starts with a short numbered list for making your own app
+  registration, with a link to
+  [Using Microsoft](sources.md#using-microsoft-to-do-and-outlook).
+- **Source**: chooses Todoist, Notion, Google Tasks, Microsoft To Do or Markdown notes ("On this
   PC", no account) under **Show tasks from**, and has a card for each: the entry in Credential Manager that holds its token
   or sign-in, **Disconnect…** (see
   [Disconnecting and uninstalling](install.md#disconnecting-and-uninstalling)), and for
   Notion the database and the mapping (see [Using Notion](sources.md#using-notion)). The
   Google Tasks card says "Sign in with Google in the Google section below." while
-  you are not signed in. While a source is not connected you can connect it here.
+  you are not signed in, and the Microsoft To Do card sends you to the Microsoft
+  section the same way. **Disconnect…** on the Microsoft To Do card signs you out
+  of Microsoft. While a source is not connected you can connect it here.
   The **Markdown notes** card says "On this PC, no account". While it is not
   connected, **Keep my tasks on this PC** makes the `Tickpane` folder in your
   Documents with `Tickpane.md` in it (an existing folder is used as it is) and
@@ -89,7 +105,7 @@ Under "Back up and restore", **Export…** saves one file, `Tickpane
 backup <date>.tickpane-backup.json`, wherever you choose. It holds your
 settings (hotkeys, appearance, reminders, the view, the widget's place), the
 Notion mapping, your chosen calendars and the skins you installed. It never
-holds a sign-in, a token or the Google client ID and secret: connect those
+holds a sign-in, a token or the Google client ID and secret or the Microsoft app registration: connect those
 again on the new PC.
 
 **Import…** opens a file and first shows a preview of what would

@@ -118,6 +118,9 @@ pub struct Settings {
     /// What Tickpane keeps about Google that is not secret.
     #[serde(deserialize_with = "google_or_default")]
     pub google: GoogleSettings,
+    /// What Tickpane keeps about Microsoft that is not secret.
+    #[serde(deserialize_with = "microsoft_or_default")]
+    pub microsoft: MicrosoftSettings,
     /// The Markdown notes' options (the folder itself is not here: it is the
     /// source's secret, in `local-sources.json`).
     #[serde(deserialize_with = "markdown_or_default")]
@@ -168,6 +171,21 @@ pub struct GoogleSettings {
 
 /// Settings for Google that cannot be read are the defaults; the rest stays.
 fn google_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<GoogleSettings, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+pub struct MicrosoftSettings {
+    /// The Outlook calendars whose events the widget shows, by Graph's id.
+    /// They stay when signing out, so that signing in again shows the same ones.
+    #[serde(deserialize_with = "calendars_or_none")]
+    pub calendars: Vec<String>,
+}
+
+/// Settings for Microsoft that cannot be read are the defaults; the rest stays.
+fn microsoft_or_default<'de, D: Deserializer<'de>>(deserializer: D) -> Result<MicrosoftSettings, D::Error> {
     let value = Option::<serde_json::Value>::deserialize(deserializer)?;
     Ok(value.and_then(|value| serde_json::from_value(value).ok()).unwrap_or_default())
 }
@@ -278,6 +296,7 @@ impl Default for Settings {
             source: SourceKind::Todoist,
             notion: NotionSettings::default(),
             google: GoogleSettings::default(),
+            microsoft: MicrosoftSettings::default(),
             markdown: MarkdownOptions::default(),
             parse_add_text: true,
             // The defaults stand in for an unreadable file too, which is an
@@ -630,6 +649,25 @@ mod tests {
         let given = ["work@example.com", " work@example.com ", "", "a\nb", &"x".repeat(1_025), "home@example.com"].map(str::to_string).to_vec();
         assert_eq!(calendar_ids(given), ["work@example.com", "home@example.com"]);
         assert_eq!(calendar_ids((0..150).map(|index| format!("c{index}")).collect()).len(), 100);
+    }
+
+    #[test]
+    fn the_chosen_outlook_calendars_are_kept_and_odd_values_lose_nothing_else() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        // A file from before Microsoft: no calendars, and Microsoft To Do can be the source.
+        assert_eq!(read(r#"{"locked":true}"#).microsoft, MicrosoftSettings::default());
+        assert_eq!(read(r#"{"source":"microsofttodo"}"#).source, SourceKind::MicrosoftTodo);
+        let chosen = read(r#"{"microsoft":{"calendars":["AAMkAGI2TGuLAAA=","AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD"]},"google":{"calendars":["g@example.com"]}}"#);
+        assert_eq!(chosen.microsoft.calendars, ["AAMkAGI2TGuLAAA=", "AQMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD"]);
+        assert_eq!(chosen.google.calendars, ["g@example.com"]);
+        for odd in [r#"{"calendars":"x"}"#, r#"{"calendars":null}"#, "[]", "null", "7", r#""microsoft""#] {
+            let settings = read(&format!(r#"{{"locked":true,"source":"notion","google":{{"calendars":["g"]}},"microsoft":{odd}}}"#));
+            assert!(settings.microsoft.calendars.is_empty(), "{odd}");
+            assert!(settings.locked && settings.source == SourceKind::Notion && settings.google.calendars == ["g"], "{odd}");
+        }
+        assert_eq!(read(r#"{"microsoft":{"calendars":["a",7,null,"b"]}}"#).microsoft.calendars, ["a", "b"]);
+        let written = serde_json::to_string(&Settings::default()).unwrap();
+        assert!(written.contains(r#""google":{"calendars":[]},"microsoft":{"calendars":[]}"#), "{written}");
     }
 
     #[test]

@@ -315,6 +315,8 @@ impl ApiError {
         match self {
             // Google refused the sign-in: a sentence of its own, saying what to do.
             ApiError::Unauthorized if source == SourceKind::GoogleTasks => crate::google::GOOGLE_SIGNED_OUT.to_string(),
+            // Microsoft refused the sign-in: the same, for Microsoft.
+            ApiError::Unauthorized if source == SourceKind::MicrosoftTodo => crate::microsoft::MICROSOFT_SIGNED_OUT.to_string(),
             ApiError::Unauthorized => format!("{name} did not accept the {}", source.token_word()),
             ApiError::RateLimited(_) => format!("{name} is limiting requests; trying again shortly"),
             ApiError::Rejected { status, message } => format!("{name} refused the request ({status}): {message}"),
@@ -479,6 +481,14 @@ mod tests {
         );
         assert_eq!(ApiError::Network("no connection".into()).describe(SourceKind::GoogleTasks), "could not reach Google Tasks: no connection");
         assert_eq!(ApiError::Server("it answered 503".into()).describe(SourceKind::GoogleTasks), "Google Tasks had a problem: it answered 503");
+    }
+
+    #[test]
+    fn microsoft_refusing_the_sign_in_says_what_to_do_and_the_rest_names_microsoft_to_do() {
+        assert_eq!(ApiError::Unauthorized.describe(SourceKind::MicrosoftTodo), "Microsoft signed Tickpane out. Sign in with Microsoft again (Settings → Microsoft).");
+        assert_eq!(ApiError::Network("no connection".into()).describe(SourceKind::MicrosoftTodo), "could not reach Microsoft To Do: no connection");
+        assert_eq!(ApiError::Server("it answered 503".into()).describe(SourceKind::MicrosoftTodo), "Microsoft To Do had a problem: it answered 503");
+        assert_eq!(ApiError::RateLimited(Some(4)).describe(SourceKind::MicrosoftTodo), "Microsoft To Do is limiting requests; trying again shortly");
     }
 
     #[test]

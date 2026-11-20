@@ -2,7 +2,8 @@
 //! payloads) talks to a task service only through the `Source` trait, and
 //! one source is active at a time. Todoist is the first, and sends exactly
 //! the requests it always has; Notion is the second, Google Tasks the third,
-//! and a folder of Markdown notes (an Obsidian vault) the fourth.
+//! a folder of Markdown notes (an Obsidian vault) the fourth, and Microsoft
+//! To Do the fifth.
 //!
 //! Each source keeps its own secret (in Credential Manager; the Markdown
 //! notes' "secret" is the folder's path, which is no secret, and is kept in a
@@ -11,6 +12,7 @@
 
 pub mod google_tasks;
 pub mod markdown;
+pub mod microsoft_todo;
 pub mod model;
 pub mod notion;
 pub mod todoist;
@@ -29,10 +31,12 @@ use uuid::Uuid;
 
 use self::google_tasks::GoogleTasksSource;
 use self::markdown::MarkdownSource;
+use self::microsoft_todo::MicrosoftTodoSource;
 use self::model::{ApiError, CompletedTask, DueInput, Refusals, SyncDelta, Task};
 use self::notion::{NotionMapping, NotionSource};
 use self::todoist::TodoistSource;
 use crate::google::GoogleAuth;
+use crate::microsoft::MicrosoftAuth;
 
 /// What a source's requests return: a boxed future, so that the trait can be
 /// used as `dyn Source`.
@@ -50,12 +54,14 @@ pub enum SourceKind {
     /// A folder of Markdown notes, such as an Obsidian vault; its secret is
     /// the folder's path (`markdown`).
     Markdown,
+    /// Signed in with Microsoft rather than given a token (`microsofttodo`).
+    MicrosoftTodo,
 }
 
 impl SourceKind {
     /// Every source, in the order the pages list them. A new one goes last,
     /// so that the places of the others never move.
-    pub const ALL: [SourceKind; 4] = [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks, SourceKind::Markdown];
+    pub const ALL: [SourceKind; 5] = [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks, SourceKind::Markdown, SourceKind::MicrosoftTodo];
 
     pub fn name(self) -> &'static str {
         match self {
@@ -63,6 +69,7 @@ impl SourceKind {
             SourceKind::Notion => "Notion",
             SourceKind::GoogleTasks => "Google Tasks",
             SourceKind::Markdown => "Markdown notes",
+            SourceKind::MicrosoftTodo => "Microsoft To Do",
         }
     }
 
@@ -73,6 +80,7 @@ impl SourceKind {
             SourceKind::Notion => "integration token",
             SourceKind::GoogleTasks => "sign-in",
             SourceKind::Markdown => "notes folder",
+            SourceKind::MicrosoftTodo => "sign-in",
         }
     }
 
@@ -87,6 +95,8 @@ impl SourceKind {
     pub fn move_refusal(self) -> Option<&'static str> {
         match self {
             SourceKind::Markdown => Some("Move the line to another note in Obsidian."),
+            // Graph has no way to move a task to another list.
+            SourceKind::MicrosoftTodo => Some("Microsoft To Do cannot move a task to another list from another app. Move it in Microsoft To Do."),
             _ => None,
         }
     }
@@ -112,7 +122,8 @@ impl SourceKind {
     /// own and never touches the real ones, and a debug build's test identity
     /// names its own too (identity.rs). Todoist's names are the ones every
     /// earlier version used. Google Tasks' is the Google sign-in, which the
-    /// calendar shares.
+    /// calendar shares; Microsoft To Do's the Microsoft sign-in, which Outlook
+    /// Calendar shares.
     pub fn credential_target(self, mock: bool) -> &'static str {
         let what = match self {
             SourceKind::Todoist => "Todoist API token",
@@ -120,6 +131,7 @@ impl SourceKind {
             SourceKind::GoogleTasks => "Google refresh token",
             // Never in Credential Manager: the key of its entry in local-sources.json.
             SourceKind::Markdown => "Markdown notes folder",
+            SourceKind::MicrosoftTodo => "Microsoft refresh token",
         };
         crate::identity::credential(mock, what)
     }
@@ -129,6 +141,7 @@ impl SourceKind {
         match self {
             SourceKind::GoogleTasks => "Google",
             SourceKind::Markdown => "Markdown",
+            SourceKind::MicrosoftTodo => "Microsoft",
             other => other.name(),
         }
     }
@@ -140,6 +153,7 @@ impl SourceKind {
             SourceKind::Notion => "cache-notion.json",
             SourceKind::GoogleTasks => "cache-google-tasks.json",
             SourceKind::Markdown => "cache-markdown.json",
+            SourceKind::MicrosoftTodo => "cache-microsoft-todo.json",
         }
     }
 
@@ -150,6 +164,7 @@ impl SourceKind {
             SourceKind::Notion => "queue-notion.json",
             SourceKind::GoogleTasks => "queue-google-tasks.json",
             SourceKind::Markdown => "queue-markdown.json",
+            SourceKind::MicrosoftTodo => "queue-microsoft-todo.json",
         }
     }
 
@@ -160,6 +175,7 @@ impl SourceKind {
             SourceKind::Notion => "Notion did not accept the integration token. Check that you copied all of it.".to_string(),
             SourceKind::GoogleTasks => "Google did not accept the sign-in. Sign in with Google again.".to_string(),
             SourceKind::Markdown => "Tickpane cannot read that folder. Choose the folder that holds your notes.".to_string(),
+            SourceKind::MicrosoftTodo => "Microsoft did not accept the sign-in. Sign in with Microsoft again.".to_string(),
         }
     }
 }
@@ -390,6 +406,7 @@ pub struct Sources {
     notion: Arc<dyn Source>,
     google_tasks: Arc<dyn Source>,
     markdown: Arc<dyn Source>,
+    microsoft_todo: Arc<dyn Source>,
     /// The same Notion source, for what only it does: its databases, their
     /// schemas and the mapping. `None` when tests put a stand-in in its place.
     notion_source: Option<Arc<NotionSource>>,
@@ -399,14 +416,17 @@ pub struct Sources {
 }
 
 impl Sources {
-    /// `google` is the Google sign-in, which Google Tasks shares with the calendar.
-    pub fn new(notion_mapping: Option<NotionMapping>, google: Arc<GoogleAuth>, markdown: Arc<MarkdownSource>) -> Result<Sources, String> {
+    /// `google` is the Google sign-in, which Google Tasks shares with the
+    /// calendar; `microsoft` the Microsoft sign-in, which Microsoft To Do
+    /// shares with Outlook Calendar.
+    pub fn new(notion_mapping: Option<NotionMapping>, google: Arc<GoogleAuth>, markdown: Arc<MarkdownSource>, microsoft: Arc<MicrosoftAuth>) -> Result<Sources, String> {
         let notion = Arc::new(NotionSource::new(notion_mapping)?);
         Ok(Sources {
             todoist: Arc::new(TodoistSource::new()?),
             notion: notion.clone(),
             google_tasks: Arc::new(GoogleTasksSource::new(google)),
             markdown: markdown.clone(),
+            microsoft_todo: Arc::new(MicrosoftTodoSource::new(microsoft)),
             notion_source: Some(notion),
             markdown_source: Some(markdown),
         })
@@ -419,16 +439,30 @@ impl Sources {
         Sources::of_all(todoist, notion, google_tasks, markdown)
     }
 
-    /// Stand-ins for every source, Markdown's given too.
+    /// Stand-ins for every source, Markdown's given too (Microsoft To Do's is a plain fake).
     #[cfg(test)]
     pub fn of_all(todoist: Arc<dyn Source>, notion: Arc<dyn Source>, google_tasks: Arc<dyn Source>, markdown: Arc<dyn Source>) -> Sources {
-        Sources { todoist, notion, google_tasks, markdown, notion_source: None, markdown_source: None }
+        let microsoft_todo = Arc::new(fake::FakeSource::plain(SourceKind::MicrosoftTodo, fake::MICROSOFT_SECRET));
+        Sources::of_five(todoist, notion, google_tasks, markdown, microsoft_todo)
+    }
+
+    /// Stand-ins for every source, each given.
+    #[cfg(test)]
+    pub fn of_five(
+        todoist: Arc<dyn Source>,
+        notion: Arc<dyn Source>,
+        google_tasks: Arc<dyn Source>,
+        markdown: Arc<dyn Source>,
+        microsoft_todo: Arc<dyn Source>,
+    ) -> Sources {
+        Sources { todoist, notion, google_tasks, markdown, microsoft_todo, notion_source: None, markdown_source: None }
     }
 
     /// Stand-ins for the services, and this build's Markdown source.
     #[cfg(test)]
     pub fn with_markdown(todoist: Arc<dyn Source>, notion: Arc<dyn Source>, google_tasks: Arc<dyn Source>, markdown: Arc<MarkdownSource>) -> Sources {
-        Sources { todoist, notion, google_tasks, markdown: markdown.clone(), notion_source: None, markdown_source: Some(markdown) }
+        let microsoft_todo = Arc::new(fake::FakeSource::plain(SourceKind::MicrosoftTodo, fake::MICROSOFT_SECRET));
+        Sources { todoist, notion, google_tasks, markdown: markdown.clone(), microsoft_todo, notion_source: None, markdown_source: Some(markdown) }
     }
 
     /// A stand-in for Todoist and Google Tasks, and this build's Notion source.
@@ -436,7 +470,8 @@ impl Sources {
     pub fn with_notion(todoist: Arc<dyn Source>, notion: Arc<NotionSource>) -> Sources {
         let google_tasks = Arc::new(fake::FakeSource::plain(SourceKind::GoogleTasks, "google-test-secret"));
         let markdown = Arc::new(fake::FakeSource::plain(SourceKind::Markdown, "markdown-test-folder"));
-        Sources { todoist, notion: notion.clone(), google_tasks, markdown, notion_source: Some(notion), markdown_source: None }
+        let microsoft_todo = Arc::new(fake::FakeSource::plain(SourceKind::MicrosoftTodo, fake::MICROSOFT_SECRET));
+        Sources { todoist, notion: notion.clone(), google_tasks, markdown, microsoft_todo, notion_source: Some(notion), markdown_source: None }
     }
 
     pub fn get(&self, kind: SourceKind) -> Arc<dyn Source> {
@@ -445,6 +480,7 @@ impl Sources {
             SourceKind::Notion => self.notion.clone(),
             SourceKind::GoogleTasks => self.google_tasks.clone(),
             SourceKind::Markdown => self.markdown.clone(),
+            SourceKind::MicrosoftTodo => self.microsoft_todo.clone(),
         }
     }
 
@@ -474,12 +510,14 @@ pub struct SourceInfo {
 }
 
 /// The addresses of the stand-ins a debug build was pointed at, one per
-/// service: Google's stands in for all of Google (Tasks, Calendar, sign-in).
+/// service: Google's stands in for all of Google (Tasks, Calendar, sign-in),
+/// Microsoft's for all of Microsoft (To Do, Outlook Calendar, sign-in).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MockAddresses {
     pub todoist: Option<String>,
     pub notion: Option<String>,
     pub google: Option<String>,
+    pub microsoft: Option<String>,
 }
 
 impl MockAddresses {
@@ -496,12 +534,13 @@ impl MockAddresses {
             todoist: pick(option_env!("TICKPANE_BUILT_IN_API_BASE"), std::env::var("TICKPANE_API_BASE").ok()),
             notion: pick(option_env!("TICKPANE_BUILT_IN_NOTION_API_BASE"), std::env::var("TICKPANE_NOTION_API_BASE").ok()),
             google: pick(option_env!("TICKPANE_BUILT_IN_GOOGLE_API_BASE"), std::env::var("TICKPANE_GOOGLE_API_BASE").ok()),
+            microsoft: pick(option_env!("TICKPANE_BUILT_IN_MICROSOFT_API_BASE"), std::env::var("TICKPANE_MICROSOFT_API_BASE").ok()),
         }
     }
 
     /// A test run: any service has a stand-in.
     pub fn any(&self) -> bool {
-        self.todoist.is_some() || self.notion.is_some() || self.google.is_some()
+        self.todoist.is_some() || self.notion.is_some() || self.google.is_some() || self.microsoft.is_some()
     }
 
     /// Where a source's requests go: the real service outside a test run; in
@@ -515,6 +554,7 @@ impl MockAddresses {
             SourceKind::Todoist => (&self.todoist, "Todoist"),
             SourceKind::Notion => (&self.notion, "Notion"),
             SourceKind::GoogleTasks => (&self.google, "Google"),
+            SourceKind::MicrosoftTodo => (&self.microsoft, "Microsoft"),
             // Notes are read from a folder, never over the network.
             SourceKind::Markdown => return Err("notes are not read over the network".to_string()),
         };
@@ -580,7 +620,33 @@ mod tests {
         assert_eq!(SourceKind::Notion.credential_target(true), "Tickpane (mock API): Notion integration token");
         assert_eq!((SourceKind::Todoist.credential_user(), SourceKind::Notion.credential_user()), ("Todoist", "Notion"));
         assert_eq!((SourceKind::Todoist.cache_file(), SourceKind::Notion.cache_file()), ("cache.json", "cache-notion.json"));
-        assert_eq!(SourceKind::ALL, [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks, SourceKind::Markdown]);
+        // A new source goes last, so that the places of the others never move.
+        assert_eq!(SourceKind::ALL, [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks, SourceKind::Markdown, SourceKind::MicrosoftTodo]);
+    }
+
+    #[test]
+    fn microsoft_to_do_keeps_the_microsoft_sign_in_and_files_of_its_own() {
+        let microsoft = SourceKind::MicrosoftTodo;
+        assert_eq!(microsoft.credential_target(false), "Tickpane: Microsoft refresh token");
+        assert_eq!(microsoft.credential_target(true), "Tickpane (mock API): Microsoft refresh token");
+        assert_eq!((microsoft.name(), microsoft.token_word(), microsoft.credential_user()), ("Microsoft To Do", "sign-in", "Microsoft"));
+        assert_eq!((microsoft.cache_file(), microsoft.queue_file()), ("cache-microsoft-todo.json", "queue-microsoft-todo.json"));
+        assert_eq!(microsoft.rejected_on_connect(), "Microsoft did not accept the sign-in. Sign in with Microsoft again.");
+        assert_eq!(
+            microsoft.move_refusal(),
+            Some("Microsoft To Do cannot move a task to another list from another app. Move it in Microsoft To Do.")
+        );
+        assert!(!microsoft_todo::capabilities().move_tasks && !microsoft.keeps_secret_locally());
+        assert_eq!(serde_json::to_value(microsoft).unwrap(), "microsofttodo");
+        assert_eq!(serde_json::from_str::<SourceKind>(r#""microsofttodo""#).unwrap(), microsoft);
+        // Its stand-in is Microsoft's, and a test run without one reaches nothing.
+        let only_microsoft = MockAddresses { microsoft: Some("http://127.0.0.1:8790".into()), ..MockAddresses::default() };
+        assert!(only_microsoft.any());
+        assert_eq!(only_microsoft.base(microsoft, "https://graph.microsoft.com").unwrap(), "http://127.0.0.1:8790");
+        assert_eq!(only_microsoft.base(SourceKind::GoogleTasks, "https://tasks.googleapis.com").unwrap_err(), "this test run has no mock address for Google");
+        let without = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), ..MockAddresses::default() };
+        assert_eq!(without.base(microsoft, "https://graph.microsoft.com").unwrap_err(), "this test run has no mock address for Microsoft");
+        assert_eq!(crate::microsoft::MicrosoftUrls::of(&without).unwrap_err(), "this test run has no mock address for Microsoft");
     }
 
     #[test]
@@ -610,13 +676,18 @@ mod tests {
         // The engine's refusal of a move agrees with what each source says it can do.
         assert_eq!(markdown.move_refusal(), Some("Move the line to another note in Obsidian."));
         assert!(!markdown::capabilities().move_tasks);
-        assert_eq!(SourceKind::ALL.into_iter().filter(|kind| kind.move_refusal().is_some()).collect::<Vec<_>>(), [SourceKind::Markdown]);
+        assert_eq!(SourceKind::ALL.into_iter().filter(|kind| kind.move_refusal().is_some()).collect::<Vec<_>>(), [SourceKind::Markdown, SourceKind::MicrosoftTodo]);
         assert!(todoist::capabilities().move_tasks && google_tasks::capabilities().move_tasks && notion::capabilities_of(None).move_tasks);
         assert_eq!(SourceKind::Todoist.missing_secret(), "Paste your API token first.");
         assert!(markdown.unreachable_on_connect().starts_with("Tickpane cannot reach that folder."));
         assert_eq!(SourceKind::Notion.unreachable_on_connect(), "Could not reach Notion. Check your connection and try again.");
         // Notes are never fetched over the network, not even from a stand-in.
-        let all = MockAddresses { todoist: Some("http://127.0.0.1:1".into()), notion: Some("http://127.0.0.1:2".into()), google: Some("http://127.0.0.1:3".into()) };
+        let all = MockAddresses {
+            todoist: Some("http://127.0.0.1:1".into()),
+            notion: Some("http://127.0.0.1:2".into()),
+            google: Some("http://127.0.0.1:3".into()),
+            microsoft: Some("http://127.0.0.1:4".into()),
+        };
         assert!(all.base(markdown, "https://example.com").is_err());
     }
 
@@ -667,7 +738,7 @@ mod tests {
     #[test]
     fn each_source_keeps_its_waiting_changes_in_a_file_of_its_own() {
         let files: Vec<&str> = SourceKind::ALL.into_iter().map(SourceKind::queue_file).collect();
-        assert_eq!(files, ["queue-todoist.json", "queue-notion.json", "queue-google-tasks.json", "queue-markdown.json"]);
+        assert_eq!(files, ["queue-todoist.json", "queue-notion.json", "queue-google-tasks.json", "queue-markdown.json", "queue-microsoft-todo.json"]);
         assert!(SourceKind::ALL.into_iter().all(|kind| kind.queue_file() != kind.cache_file()));
     }
 
@@ -726,14 +797,14 @@ mod tests {
 
     #[test]
     fn a_test_run_with_only_a_notion_stand_in_keeps_todoist_off_the_real_service() {
-        let only_notion = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()), google: None };
+        let only_notion = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()), google: None, microsoft: None };
         assert!(only_notion.any());
         assert_eq!(only_notion.base(SourceKind::Notion, "https://api.notion.com").unwrap(), "http://127.0.0.1:8788");
         assert_eq!(
             only_notion.base(SourceKind::Todoist, "https://api.todoist.com").unwrap_err(),
             "this test run has no mock address for Todoist"
         );
-        let only_todoist = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: None, google: None };
+        let only_todoist = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: None, google: None, microsoft: None };
         assert_eq!(only_todoist.base(SourceKind::Notion, "https://api.notion.com").unwrap_err(), "this test run has no mock address for Notion");
         // Not a test run: the real services.
         let none = MockAddresses::default();
@@ -744,7 +815,7 @@ mod tests {
     #[test]
     fn a_test_run_without_a_google_stand_in_keeps_google_off_the_real_service() {
         // A test run that set only the Todoist and Notion stand-ins.
-        let without_google = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: Some("http://127.0.0.1:8788".into()), google: None };
+        let without_google = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: Some("http://127.0.0.1:8788".into()), google: None, microsoft: None };
         assert_eq!(
             without_google.base(SourceKind::GoogleTasks, "https://tasks.googleapis.com").unwrap_err(),
             "this test run has no mock address for Google"

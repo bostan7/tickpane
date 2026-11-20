@@ -3,8 +3,9 @@
   // and one card per service with its token, its state and, for Notion, the
   // database and the mapping. Every action takes effect at once, through the
   // backend, and the state that comes back is what this shows.
-  import { connectSource, disconnectSource, googleSignOut, openMarkdownFolder, pickMarkdownFolder, setParseAddText, setSource, useThisPc, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
-  import { googleTasksCardNote, SIGN_OUT_TEXT } from "../lib/google";
+  import { connectSource, disconnectSource, googleSignOut, microsoftSignOut, openMarkdownFolder, pickMarkdownFolder, setParseAddText, setSource, useThisPc, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
+  import { googleTasksCardNote, googleTasksShowsConnected, SIGN_OUT_TEXT } from "../lib/google";
+  import { MICROSOFT_SIGN_OUT_TEXT, microsoftTodoCardNote, microsoftTodoShowsConnected } from "../lib/microsoft";
   import { testRunNote, THIS_PC_LIMITS, thisPcNote, thisPcPlace } from "../lib/local-start";
   import MarkdownSetup from "./MarkdownSetup.svelte";
   import NotionSetup from "./NotionSetup.svelte";
@@ -124,7 +125,8 @@
     notes[source.kind] = null;
     try {
       // One Google sign-in serves Tasks and Calendar, so disconnecting Google Tasks signs both out.
-      const note = source.kind === "googletasks" ? await googleSignOut() : await disconnectSource(source.kind);
+      // Likewise one Microsoft sign-in serves To Do and Outlook.
+      const note = source.kind === "googletasks" ? await googleSignOut() : source.kind === "microsofttodo" ? await microsoftSignOut() : await disconnectSource(source.kind);
       notes[source.kind] = note ? { tone: "note", text: note } : null;
       confirming = null;
     } catch (reason) {
@@ -158,9 +160,13 @@
 
   {#each cards as source (source.kind)}
     {@const others = ui.sources.filter((each) => each.kind !== source.kind).map((each) => each.name)}
-    {@const google = source.kind === "googletasks"}
+    {@const microsoft = source.kind === "microsofttodo"}
+    <!-- "google" is any source that signs in elsewhere (in its own section) and has no token to paste. -->
+    {@const google = source.kind === "googletasks" || microsoft}
     {@const markdown = source.kind === "markdown"}
-    {@const signInNote = googleTasksCardNote(source, ui.google)}
+    {@const signInNote = microsoft ? microsoftTodoCardNote(source, ui.microsoft) : googleTasksCardNote(source, ui.google)}
+    <!-- Signed in for the calendar alone: not "Connected."; the sentence that the tasks were not allowed says what to do. -->
+    {@const showsConnected = microsoft ? microsoftTodoShowsConnected(ui.microsoft) : !google || googleTasksShowsConnected(ui.google)}
     <div class="card" class:active={source.active}>
       <div class="head">
         <p class="name">{source.name}</p>
@@ -173,7 +179,7 @@
           <p class="name" id="confirm-title-{source.kind}">Disconnect from {source.name}?</p>
           <p class="note" id="confirm-text-{source.kind}">
             {#if google}
-              {SIGN_OUT_TEXT}
+              {microsoft ? MICROSOFT_SIGN_OUT_TEXT : SIGN_OUT_TEXT}
             {:else if markdown}
               Only the copy of the task lines kept on this PC is removed. Your notes are not touched{others.length > 0 ? `, and ${others.join(" and ")} ${others.length > 1 ? "stay" : "stays"} as ${others.length > 1 ? "they are" : "it is"}` : ""}.
             {:else}
@@ -189,9 +195,12 @@
           </div>
         </div>
       {:else}
-        {#if source.connected}
+        {#if source.connected && !showsConnected && !rejected(source)}
+          <!-- Nothing here: the not-allowed sentence below stands in for it. -->
+        {:else if source.connected}
           <p class="note">
-            {#if google && rejected(source)}{ui.google.problem ?? "Google no longer accepts the saved sign-in. Sign in with Google again in the Google section below."}
+            {#if microsoft && rejected(source)}{ui.microsoft.problem ?? "Microsoft no longer accepts the saved sign-in. Sign in with Microsoft again in the Microsoft section below."}
+            {:else if google && rejected(source)}{ui.google.problem ?? "Google no longer accepts the saved sign-in. Sign in with Google again in the Google section below."}
             {:else if markdown && rejected(source)}Tickpane cannot read the notes folder{ui.markdown.folder ? ` ${ui.markdown.folder}` : ""}. Choose it again below.
             {:else if markdown}Connected. Folder: {ui.markdown.folder ?? "unknown"}
             {:else if rejected(source)}{source.name} no longer accepts the saved token. Paste a new one below.
@@ -204,7 +213,7 @@
         {#if source.setup && (source.connected || google) && !(source.kind === "notion" && !rejected(source))}<p class="note warn">{source.setup}</p>{/if}
 
         {#if google}
-          <!-- No token to paste: the sign-in is in the Google section. -->
+          <!-- No token to paste: the sign-in is in the Google or Microsoft section. -->
           {#if signInNote}<p class="note">{signInNote}</p>{/if}
         {:else if markdown}
           {#if !source.connected || rejected(source)}
@@ -281,7 +290,7 @@
   <div class="row switch">
     <div>
       <p class="name">Read the text of a new task</p>
-      <p class="note">Tickpane reads a day, p1 to p4, #project and @label from what you type, in English, for Notion, Google Tasks and Markdown notes. Todoist reads the text itself. Turn it off to add each task exactly as typed.</p>
+      <p class="note">Tickpane reads a day, p1 to p4, #project and @label from what you type, in English, for Notion, Google Tasks, Markdown notes and Microsoft To Do. Todoist reads the text itself. Turn it off to add each task exactly as typed.</p>
     </div>
     <Toggle checked={ui.parseAddText} label="Read the text of a new task" onchange={(next) => void switchParse(next)} />
   </div>

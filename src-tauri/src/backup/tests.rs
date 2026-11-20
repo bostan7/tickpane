@@ -343,6 +343,33 @@ fn calendar_ids_are_checked_for_shape() {
 }
 
 #[test]
+fn the_outlook_calendars_are_restored_beside_google_s_and_checked_the_same_way() {
+    let checked = read(
+        json!({ "google": { "calendars": ["g@example.com"] }, "microsoft": { "calendars": ["AAMkAGI2=", " AAMkAGI2= ", "", "x\ny", "AQMkADAw="] } }),
+        json!([]),
+    );
+    assert_eq!(checked.patch.microsoft.calendars, ["AAMkAGI2=", "AQMkADAw="]);
+    let current = Settings::default();
+    let next = checked.merged(&current);
+    assert_eq!((next.google.calendars.len(), next.microsoft.calendars.len()), (1, 2));
+    let shown = preview_of(&current, &checked);
+    assert_eq!(change(&shown, "Outlook calendars shown").map(|change| (change.from.as_str(), change.to.as_str())), Some(("0", "2")));
+    assert_eq!(change(&shown, "Calendars shown").map(|change| change.to.as_str()), Some("1"));
+    // The count is both of them.
+    assert_eq!(shown.calendars, 3);
+    // An id that is not text: the Outlook choice is listed and left as it is; Google's is not touched.
+    let mut current = Settings::default();
+    current.microsoft.calendars = vec!["keep".into()];
+    let odd = read(json!({ "microsoft": { "calendars": ["a", 7] }, "google": { "calendars": ["g"] } }), json!([]));
+    assert!(odd.ignored.contains(&"Outlook calendars shown".to_string()));
+    assert!(!odd.ignored.contains(&"Calendars shown".to_string()));
+    assert_eq!(odd.merged(&current).microsoft.calendars, ["keep"]);
+    assert_eq!(odd.merged(&current).google.calendars, ["g"]);
+    // A backup from before Microsoft leaves the Outlook calendars as they are.
+    assert_eq!(read(json!({ "opacity": 50 }), json!([])).merged(&current).microsoft.calendars, ["keep"]);
+}
+
+#[test]
 fn a_file_that_changed_after_the_preview_is_refused() {
     let bytes = file(json!({ "opacity": 50 }), json!([]));
     let mut changed = bytes.clone();
@@ -371,7 +398,7 @@ fn an_export_holds_no_token_client_or_secret() {
     // whether it can hold a secret.
     let allowed = [
         "locked", "visible", "geometry", "placements", "view", "collapsedGroups", "hotkey", "peekHotkey", "opacity", "textSize",
-        "compact", "reminders", "reminderLead", "skin", "source", "notion", "google", "markdown", "parseAddText",
+        "compact", "reminders", "reminderLead", "skin", "source", "notion", "google", "microsoft", "markdown", "parseAddText",
     ];
     let document = export_document(&custom(), Vec::new(), SystemTime::now());
     let fields: BTreeSet<&str> = document["settings"].as_object().unwrap().keys().map(String::as_str).collect();

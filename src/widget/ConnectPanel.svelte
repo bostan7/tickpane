@@ -40,6 +40,7 @@
 
   const notion = $derived(kind === "notion");
   const google = $derived(kind === "googletasks");
+  const microsoft = $derived(kind === "microsofttodo");
   const markdown = $derived(kind === "markdown");
   /** The window state, for the place "On this PC" uses and the test run's folder. */
   let ui = $state<UiState | null>(null);
@@ -156,7 +157,7 @@
   }
 </script>
 
-<form class="connect" onsubmit={google || markdown ? (event) => event.preventDefault() : submit}>
+<form class="connect" onsubmit={google || microsoft || markdown ? (event) => event.preventDefault() : submit}>
   {#if onback && ui?.chooseSource}
     <button class="quiet back" type="button" onclick={onback}>← Other ways to keep tasks</button>
   {/if}
@@ -182,6 +183,12 @@
       </p>
       <button class="primary" type="button" onclick={() => void signIn()}>Sign in with Google</button>
     {/if}
+  {:else if microsoft}
+    <h2>{invalid ? "Sign in to Microsoft again" : "Sign in to Microsoft"}</h2>
+    <p class="help">
+      {#if invalid}{ui?.microsoft.problem ?? "Microsoft signed Tickpane out. Sign in with Microsoft again."}{:else}Sign in with Microsoft in Settings → Microsoft to see your Microsoft To Do tasks here.{/if}
+    </p>
+    <button class="primary" type="button" onclick={() => void openSettings()}>Open Settings</button>
   {:else if markdown}
     <h2>{invalid ? "Reconnect your notes folder" : "Keep your tasks on this PC"}</h2>
     <LocalStart {ui} {invalid} />
@@ -199,7 +206,7 @@
     </p>
   {/if}
 
-  {#if !google && !markdown}
+  {#if !google && !microsoft && !markdown}
     <input type="password" bind:value={token} placeholder={notion ? "Integration token" : "API token"} aria-label={notion ? "Notion integration token" : "Todoist API token"} autocomplete="off" spellcheck="false" disabled={busy} />
     <button class="primary" type="submit" disabled={busy || token.trim() === ""}>
       {busy ? "Connecting…" : "Connect"}
@@ -216,7 +223,7 @@
   {#if pending > 0}
     <p class="help">{waitingForAccount(pending)}</p>
   {/if}
-  <p class="note">{google ? "The sign-in is stored in Windows Credential Manager on this PC." : markdown ? "No account and no internet needed: your tasks stay on this PC, unless you keep the folder in OneDrive or Dropbox." : "The token is stored in Windows Credential Manager on this PC."}</p>
+  <p class="note">{google || microsoft ? "The sign-in is stored in Windows Credential Manager on this PC." : markdown ? "No account and no internet needed: your tasks stay on this PC, unless you keep the folder in OneDrive or Dropbox." : "The token is stored in Windows Credential Manager on this PC."}</p>
   {#each others as other (other.kind)}
     <button class="quiet" type="button" disabled={switching || busy || signingIn} onclick={() => void useOther(other)}>{other.kind === "markdown" ? "Keep tasks on this PC instead" : `Use ${other.name} instead`}</button>
   {/each}

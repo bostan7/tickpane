@@ -36,6 +36,7 @@ use self::queue::Queued;
 use crate::credentials::{CredentialManager, LocalStore, SecretStore, LOCAL_FILE};
 use crate::diagnostics;
 use crate::google::GoogleAuth;
+use crate::microsoft::MicrosoftAuth;
 use crate::source::markdown::{Folders, MarkdownOptions, MarkdownSource};
 use crate::source::model::{self, ApiError, Project, SyncDelta, Task, FULL_SYNC_TOKEN};
 use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema, NOT_AVAILABLE};
@@ -357,7 +358,10 @@ impl Inner {
 
 impl SyncEngine {
     /// `google` is the Google sign-in, which Google Tasks shares with the
-    /// calendar. The Markdown notes' folder is kept in the config folder.
+    /// calendar; `microsoft` the Microsoft sign-in, which Microsoft To Do
+    /// shares with Outlook Calendar. The Markdown notes' folder is kept in
+    /// the config folder.
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         cache_dir: PathBuf,
         config_dir: &Path,
@@ -366,9 +370,10 @@ impl SyncEngine {
         notion_mapping: Option<NotionMapping>,
         markdown_options: MarkdownOptions,
         google: Arc<GoogleAuth>,
+        microsoft: Arc<MicrosoftAuth>,
     ) -> Result<SyncEngine, String> {
         let markdown = Arc::new(MarkdownSource::new(cache_dir.clone(), markdown_options, Folders::of_this_run()));
-        let sources = Sources::new(notion_mapping, google, markdown)?;
+        let sources = Sources::new(notion_mapping, google, markdown, microsoft)?;
         let local = Arc::new(LocalStore::new(config_dir.join(LOCAL_FILE)));
         Ok(SyncEngine::with_parts(sources, Arc::new(CredentialManager), local, source::mock_mode(), cache_dir, active, filter_query, Timings::default()))
     }

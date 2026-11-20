@@ -8,6 +8,7 @@ import {
   canSignIn,
   googleStage,
   googleTasksCardNote,
+  googleTasksShowsConnected,
   signInOutcome,
   sortedCalendars,
   toggledCalendars,
@@ -107,5 +108,12 @@ describe("the Google Tasks card", () => {
     expect(googleTasksCardNote(card(true), { tasksAllowed: false })).toBe("Sign in with Google in the Google section below.");
     expect(googleTasksCardNote(card(true), { tasksAllowed: true })).toBeNull();
     expect(googleTasksCardNote({ kind: "notion", connected: false, setup: null }, { tasksAllowed: false })).toBeNull();
+  });
+
+  it("does not say Connected while signed in for Google Calendar alone", () => {
+    expect(googleTasksShowsConnected(status({ signedIn: true, tasksAllowed: false, calendarAllowed: true }))).toBe(false);
+    expect(googleTasksShowsConnected(status({ signedIn: true, tasksAllowed: true }))).toBe(true);
+    // Signed out by Google, the card says so in its own words.
+    expect(googleTasksShowsConnected(status({ signedIn: false, tasksAllowed: false }))).toBe(true);
   });
 });

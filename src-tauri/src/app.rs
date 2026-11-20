@@ -17,6 +17,8 @@ use crate::geometry::{self, Monitor, SavedGeometry};
 use crate::google::{GoogleAuth, GoogleStatus};
 use crate::hotkey::{self, Action, HotkeyEvent, HotkeyStatus};
 use crate::local_start;
+use crate::microsoft::calendar::OutlookEngine;
+use crate::microsoft::{GrantedScopes, MicrosoftAuth, MicrosoftStatus};
 use crate::quick_add;
 use crate::reminders::Reminders;
 use crate::settings::{self, Loaded, Settings, View};
@@ -203,6 +205,8 @@ pub struct UiState {
     pub sources: Vec<SourceInfo>,
     /// The Google sign-in, for Google Tasks and Google Calendar.
     pub google: GoogleStatus,
+    /// The Microsoft sign-in, for Microsoft To Do and Outlook Calendar.
+    pub microsoft: MicrosoftStatus,
     /// Quick add reads dates and the like out of the text, for a source that
     /// does not read it itself.
     pub parse_add_text: bool,
@@ -229,6 +233,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
     let sources = engine.source_infos();
     let source = sources.iter().find(|each| each.active).or(sources.first()).cloned().expect("there is always a source");
     let google = GoogleStatus { calendars: settings.google.calendars.clone(), ..app.state::<Arc<GoogleAuth>>().status() };
+    let microsoft = MicrosoftStatus { calendars: settings.microsoft.calendars.clone(), ..app.state::<Arc<MicrosoftAuth>>().status() };
     let folder = engine.local_secret(SourceKind::Markdown);
     // Asked of Windows once a run, without checking the folder (local_start).
     let this_pc_folder = local_start::shown_folder();
@@ -266,6 +271,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         source,
         sources,
         google,
+        microsoft,
         parse_add_text: settings.parse_add_text,
         markdown,
         choose_source: !settings.source_chosen,
@@ -476,6 +482,9 @@ pub fn restore_backup(app: &AppHandle, restore: Restore) -> Vec<String> {
     }
     if old.google.calendars != new.google.calendars {
         set_google_calendars(app, new.google.calendars.clone());
+    }
+    if old.microsoft.calendars != new.microsoft.calendars {
+        set_microsoft_calendars(app, new.microsoft.calendars.clone());
     }
     if restore.keep_notion_mapping && old.notion.mapping != new.notion.mapping {
         update(app, |settings| settings.notion.mapping = new.notion.mapping.clone());
@@ -771,9 +780,10 @@ fn start_peek(app: &AppHandle) {
     // which the widget then takes it, so that it goes back there after the peek.
     quick_add::close(app);
     if desktop_pin::peek() {
-        // The list is being looked at: worth asking the source and the calendar for what changed.
+        // The list is being looked at: worth asking the source and the calendars for what changed.
         app.state::<SyncEngine>().refresh();
         app.state::<CalendarEngine>().refresh();
+        app.state::<OutlookEngine>().refresh();
     }
 }
 
@@ -884,6 +894,46 @@ pub fn set_google_calendars(app: &AppHandle, ids: Vec<String>) {
     let ids = settings::calendar_ids(ids);
     update(app, |settings| settings.google.calendars = ids.clone());
     app.state::<CalendarEngine>().choose(app, ids);
+    broadcast(app);
+}
+
+/// A Microsoft sign-in went through, for To Do, Outlook Calendar or both
+/// (`granted`). Microsoft To Do has the new sign-in by now
+/// (`SyncEngine::take_secret`); where the tasks are kept counts as chosen
+/// when To Do was allowed, and the pages are told.
+pub fn after_microsoft_sign_in(app: &AppHandle, granted: GrantedScopes) {
+    // Outlook reads its calendar list and the chosen calendars in full, if Outlook Calendar was allowed.
+    app.state::<OutlookEngine>().signed_in(app);
+    if chooses_to_do(granted) {
+        source_connected(app);
+    }
+    broadcast(app);
+}
+
+/// Whether a Microsoft sign-in counts as choosing where the tasks are kept:
+/// only one that lets Microsoft To Do read them. One for Outlook Calendar
+/// alone leaves the first start's chooser as it was.
+fn chooses_to_do(granted: GrantedScopes) -> bool {
+    granted.tasks
+}
+
+/// Microsoft was signed out of (Settings → Microsoft, or Disconnect on the
+/// Microsoft To Do card, which mean the same): the sign-in entry is gone, and
+/// so is the To Do cache (`SyncEngine::disconnect_source`). The app
+/// registration stays, and so do the chosen Outlook calendars in the settings.
+pub fn after_microsoft_sign_out(app: &AppHandle) {
+    // Outlook's events leave memory and its cache file (calendar-outlook.json)
+    // goes; the pages are told it is off. The chosen calendars stay in the settings.
+    app.state::<OutlookEngine>().signed_out(app);
+    broadcast(app);
+}
+
+/// Keeps the Outlook calendars chosen for the widget, has Outlook read them
+/// in full, and tells the pages.
+pub fn set_microsoft_calendars(app: &AppHandle, ids: Vec<String>) {
+    let ids = settings::calendar_ids(ids);
+    update(app, |settings| settings.microsoft.calendars = ids.clone());
+    app.state::<OutlookEngine>().choose(app, ids);
     broadcast(app);
 }
 
@@ -1071,6 +1121,14 @@ mod tests {
         settings_with_place(&mut settings, None, place("A", 400.0));
         assert_eq!(settings.placements.len(), 1);
         assert_eq!(settings.geometry.as_ref().map(|geometry| geometry.width), Some(400.0));
+    }
+
+    #[test]
+    fn only_a_microsoft_sign_in_that_allows_to_do_counts_as_choosing_where_the_tasks_are_kept() {
+        assert!(chooses_to_do(GrantedScopes { tasks: true, calendar: false }));
+        assert!(chooses_to_do(GrantedScopes { tasks: true, calendar: true }));
+        // Outlook Calendar alone: the first start's chooser is still offered.
+        assert!(!chooses_to_do(GrantedScopes { tasks: false, calendar: true }));
     }
 
     #[test]

@@ -8,7 +8,7 @@ describe("THIS_PC_LIMITS", () => {
     expect(THIS_PC_LIMITS).toEqual([
       "Dates only, no times of day.",
       "Each file is a list. To move a task to another list, move its line in a text editor.",
-      "Calendar events still need a Google sign-in.",
+      "Calendar events still need a Google or Microsoft sign-in.",
       "To see your tasks on your phone, keep the folder in OneDrive or Dropbox.",
     ]);
   });

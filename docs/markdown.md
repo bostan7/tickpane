@@ -59,7 +59,7 @@ did and never ask.
 - **Dates only, no times of day.** So there are no reminders for these tasks.
 - **Each file is a list.** To move a task to another list, move its line in a
   text editor.
-- **Calendar events still need a Google sign-in.** "On this PC" has no calendar
+- **Calendar events still need a Google or Microsoft sign-in.** "On this PC" has no calendar
   of its own.
 - **To see your tasks on your phone,** keep the folder in OneDrive or Dropbox,
   and open the file with any Markdown app there.

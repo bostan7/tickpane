@@ -30,7 +30,7 @@ use crate::app::{self, AppState, Restore};
 use crate::diagnostics;
 use crate::geometry::{Placement, SavedGeometry};
 use crate::hotkey;
-use crate::settings::{self, GoogleSettings, Settings, View};
+use crate::settings::{self, GoogleSettings, MicrosoftSettings, Settings, View};
 use crate::settings_window;
 use crate::skins;
 use crate::source::markdown::{self, MarkdownOptions};
@@ -145,7 +145,7 @@ pub struct Checked {
 /// tray's business, and folded groups are ids of the service's projects. The
 /// Markdown notes' folder is not in the settings at all (it is the source's
 /// secret); their options are.
-const FIELDS: [(&str, &str); 16] = [
+const FIELDS: [(&str, &str); 17] = [
     ("locked", "Locked"),
     ("geometry", "Place on screen"),
     ("placements", "Places for other monitors"),
@@ -160,6 +160,7 @@ const FIELDS: [(&str, &str); 16] = [
     ("skin", "Skin"),
     ("notion", "Notion mapping"),
     ("google", "Calendars shown"),
+    ("microsoft", "Outlook calendars shown"),
     ("markdown", "Markdown notes options"),
     ("parseAddText", "Reading the add text"),
 ];
@@ -322,6 +323,7 @@ fn read_settings(
     patch.hotkey = tidy_hotkey(&patch.hotkey);
     patch.peek_hotkey = tidy_hotkey(&patch.peek_hotkey);
     patch.google.calendars = settings::calendar_ids(patch.google.calendars);
+    patch.microsoft.calendars = settings::calendar_ids(patch.microsoft.calendars);
     let file_source = file.get("source").and_then(|value| serde_json::from_value::<SourceKind>(value.clone()).ok());
     (present, patch, notion, file_source)
 }
@@ -356,7 +358,7 @@ fn field_ok(key: &str, value: &Value) -> bool {
         "placements" => value.as_array().is_some_and(|list| {
             list.iter().all(|entry| serde_json::from_value::<Placement>(entry.clone()).is_ok_and(|each| geometry_ok(&each.geometry)))
         }),
-        "google" => value.is_null()
+        "google" | "microsoft" => value.is_null()
             || value.as_object().is_some_and(|object| match object.get("calendars") {
                 None | Some(Value::Null) => true,
                 Some(Value::Array(ids)) => ids.iter().all(Value::is_string),
@@ -474,6 +476,9 @@ impl Checked {
         if has("google") && patch.google != GoogleSettings::default() {
             next.google.calendars = patch.google.calendars.clone();
         }
+        if has("microsoft") && patch.microsoft != MicrosoftSettings::default() {
+            next.microsoft.calendars = patch.microsoft.calendars.clone();
+        }
         if has("markdown") {
             if let Ok(options) = markdown::checked_options(patch.markdown.clone()) {
                 next.markdown = options;
@@ -523,8 +528,10 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
     if place_differs(current, &next) {
         push("Place on screen", "now".into(), "changes".into());
     }
-    let (calendars_from, calendars_to) = calendars_pair(current, &next);
+    let (calendars_from, calendars_to) = calendars_pair(&current.google.calendars, &next.google.calendars);
     push("Calendars shown", calendars_from, calendars_to);
+    let (outlook_from, outlook_to) = calendars_pair(&current.microsoft.calendars, &next.microsoft.calendars);
+    push("Outlook calendars shown", outlook_from, outlook_to);
     push("Locked", on_off(current.locked), on_off(next.locked));
     push("Reading the add text", on_off(current.parse_add_text), on_off(next.parse_add_text));
     push("Markdown notes options", markdown_text(&current.markdown), markdown_text(&next.markdown));
@@ -553,7 +560,12 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
         changes,
         skins,
         notion_mapping,
-        calendars: if checked.present.contains("google") { checked.patch.google.calendars.len() as u32 } else { 0 },
+        // Google's and Outlook's together.
+        calendars: [("google", &checked.patch.google.calendars), ("microsoft", &checked.patch.microsoft.calendars)]
+            .iter()
+            .filter(|(key, _)| checked.present.contains(key))
+            .map(|(_, ids)| ids.len() as u32)
+            .sum(),
         ignored: checked.ignored.clone(),
         source_note: Some(format!(
             "The tasks stay with {}: a backup never changes the source or a sign-in.",
@@ -637,9 +649,9 @@ fn place_differs(from: &Settings, to: &Settings) -> bool {
 
 /// How many calendars are shown now and after: "2" and "3"; when the count
 /// stays and the calendars do not, the second reads "2 (other ones)".
-fn calendars_pair(from: &Settings, to: &Settings) -> (String, String) {
-    let (before, after) = (from.google.calendars.len(), to.google.calendars.len());
-    let same_list = from.google.calendars == to.google.calendars;
+fn calendars_pair(from: &[String], to: &[String]) -> (String, String) {
+    let (before, after) = (from.len(), to.len());
+    let same_list = from == to;
     let after_text = if before == after && !same_list { format!("{after} (other ones)") } else { after.to_string() };
     (before.to_string(), after_text)
 }

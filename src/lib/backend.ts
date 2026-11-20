@@ -65,7 +65,7 @@ export interface PendingItem {
 }
 
 /** Where the tasks come from. Mirrors `SourceKind` in src-tauri/src/source/mod.rs. */
-export type SourceKind = "todoist" | "notion" | "googletasks" | "markdown";
+export type SourceKind = "todoist" | "notion" | "googletasks" | "markdown" | "microsofttodo";
 /** How a source gives a task's description: with the task, when the task is opened, or not at all. */
 export type Descriptions = "inline" | "onDemand" | "none";
 
@@ -114,6 +114,40 @@ export interface GoogleStatus {
   tokenEntry: string;
   /** The calendars chosen for the widget, by id. */
   calendars: string[];
+}
+
+/**
+ * The Microsoft sign-in, shared by Microsoft To Do and Outlook Calendar. Mirrors
+ * `MicrosoftStatus` in src-tauri/src/microsoft/mod.rs. Never holds a token.
+ */
+export interface MicrosoftStatus {
+  /** An app registration (Application (client) ID and directory) is saved. */
+  clientSaved: boolean;
+  /** The start and end of the Application (client) ID. */
+  clientIdHint: string | null;
+  /** "common" unless another directory was saved. */
+  tenant: string;
+  signedIn: boolean;
+  tasksAllowed: boolean;
+  calendarAllowed: boolean;
+  account: "personal" | "work" | null;
+  /** A sign-in is waiting for the browser. */
+  signingIn: boolean;
+  /** Why Microsoft cannot be used now, as a sentence; null when nothing. */
+  problem: string | null;
+  /** The Credential Manager entry names, for Settings to show. */
+  clientEntry: string;
+  tokenEntry: string;
+  /** The Outlook calendars chosen for the widget, by id. */
+  calendars: string[];
+}
+
+/** How a Microsoft sign-in ended. Sent as `microsoft-sign-in`. */
+export interface MicrosoftSignIn {
+  state: "done" | "failed" | "cancelled";
+  message: string | null;
+  tasksAllowed: boolean;
+  calendarAllowed: boolean;
 }
 
 /** How a sign-in ended. Sent as `google-sign-in`. */
@@ -283,6 +317,8 @@ export interface UiState {
   sources: SourceInfo[];
   /** The Google sign-in, for Google Tasks and Google Calendar. */
   google: GoogleStatus;
+  /** The Microsoft sign-in, for Microsoft To Do and Outlook Calendar. */
+  microsoft: MicrosoftStatus;
   /** The typed text of a new task is read for a day, a priority, #project and @label by the page, for a source that does not read it. */
   parseAddText: boolean;
   /** The Markdown notes source: its folder and options. */
@@ -731,6 +767,23 @@ export const getCalendarEvents = () => invoke<CalendarData>("get_calendar_events
 /** Opens an event in Google Calendar in the browser. Rejects with a message for the user. */
 export const openEvent = (key: string) => invoke<void>("open_event", { key });
 
+// Microsoft: one sign-in for Microsoft To Do and Outlook Calendar. Mirrors src-tauri/src/microsoft.
+
+/** Saves the user's own app registration (Application (client) ID, directory; empty = common). Rejects with a message for the user. */
+export const microsoftSaveClient = (clientId: string, tenant: string) => invoke<void>("microsoft_save_client", { clientId, tenant });
+/** Forgets the saved app registration. Rejects with a message for the user, as while signed in. */
+export const microsoftForgetClient = () => invoke<void>("microsoft_forget_client");
+/** Starts a sign-in in the browser; resolves to the sign-in page's address. The end comes as `onMicrosoftSignIn`. */
+export const microsoftSignIn = (tasks: boolean, calendar: boolean) => invoke<string>("microsoft_sign_in", { tasks, calendar });
+export const microsoftCancelSignIn = () => invoke<void>("microsoft_cancel_sign_in");
+/** Signs out of Microsoft on this PC. Resolves to a note (Microsoft keeps the permission until removed). */
+export const microsoftSignOut = () => invoke<string | null>("microsoft_sign_out");
+/** The user's Outlook calendars, read from Microsoft now, with which are chosen. */
+export const microsoftCalendars = () => invoke<CalendarInfo[]>("microsoft_calendars");
+export const setMicrosoftCalendars = (ids: string[]) => invoke<void>("set_microsoft_calendars", { ids });
+/** Outlook's events and how reading them goes; merged with Google's by the page. */
+export const getOutlookCalendarEvents = () => invoke<CalendarData>("get_outlook_calendar_events");
+
 // The focus task and its timer: kept on this PC only, never in the service.
 // Mirrors src-tauri/src/focus.rs.
 
@@ -813,6 +866,10 @@ export const onSkinChanged = on<SkinLook>("skin-changed");
 export const onRevealTask = on<string>("reveal-task");
 /** A Google sign-in has ended. */
 export const onGoogleSignIn = on<GoogleSignIn>("google-sign-in");
+/** A Microsoft sign-in has ended. */
+export const onMicrosoftSignIn = on<MicrosoftSignIn>("microsoft-sign-in");
+/** Outlook's events or how reading them goes have changed. */
+export const onOutlookCalendarEvents = on<CalendarData>("outlook-calendar-events");
 /** The calendar events or how reading them goes have changed. */
 export const onCalendarEvents = on<CalendarData>("calendar-events");
 /** The focus task or its timer has changed: from a command, or because a phase ended. */

@@ -10,6 +10,7 @@
     { kind: "todoist", name: "Todoist" },
     { kind: "notion", name: "Notion" },
     { kind: "googletasks", name: "Google Tasks" },
+    { kind: "microsofttodo", name: "Microsoft To Do" },
   ];
 
   let switching = $state<SourceKind | null>(null);

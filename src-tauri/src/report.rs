@@ -296,6 +296,7 @@ fn settings_text(settings: &Settings) -> String {
     line(&mut out, "Skin", &skin_word(&settings.skin));
     line(&mut out, "Notion", &notion_word(settings));
     line(&mut out, "Google calendars", &settings.google.calendars.len().to_string());
+    line(&mut out, "Outlook calendars", &settings.microsoft.calendars.len().to_string());
     line(&mut out, "Read the add text", yes_no(settings.parse_add_text));
     out
 }
@@ -393,7 +394,8 @@ mod tests {
                 "done": { "kind": "checkbox", "property": { "id": "c1", "name": "Secret Done Property" } },
                 "priority": null, "project": null, "tags": null
             } },
-            "google": { "calendars": ["secret.calendar@group.calendar.google.com", "second@example.com"] }
+            "google": { "calendars": ["secret.calendar@group.calendar.google.com", "second@example.com"] },
+            "microsoft": { "calendars": ["SecretOutlookCalendarId=", "AAMkSecond=", "AAMkThird="] }
         }))
         .unwrap()
     }
@@ -458,6 +460,7 @@ mod tests {
             "Skin: installed skin",
             "Notion: mapped: title, date, done",
             "Google calendars: 2",
+            "Outlook calendars: 3",
             "Width: 400 px",
             "WARN sync: Notion cycle failed",
             "== Markdown notes ==",
@@ -489,6 +492,7 @@ mod tests {
             "DISPLAY7",
             "456",
             "my-secret-skin",
+            "AAMk",
             token,
         ] {
             assert!(!text.contains(private), "{private:?} in:\n{text}");

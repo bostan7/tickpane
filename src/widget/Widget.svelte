@@ -43,6 +43,8 @@
     widgetReady,
     type AddExtra,
     type CalendarData,
+    getOutlookCalendarEvents,
+    onOutlookCalendarEvents,
     type DoneToday as DoneList,
     type FilterResult,
     type PendingItem,
@@ -53,6 +55,7 @@
     type TimerAction,
     type UiState,
   } from "../lib/backend";
+  import { calendarNote as calendarNoteOf, mergeCalendars } from "../lib/calendar-merge";
   import { dayOf, parseDue, type Day } from "../lib/dates";
   import { doneLabel, doneNote, doneRows, type DoneRow } from "../lib/done";
   import { isPendingId, markFor, pendingLabel, pendingRows, queuedAddMessage, rowActions, type PendingRow } from "../lib/pending";
@@ -115,6 +118,9 @@
   let now = $state(new Date());
   /** Google Calendar events and how reading them goes; read-only, and never tasks. */
   let calendar = $state.raw<CalendarData | null>(null);
+  /** Outlook Calendar events and how reading them goes; merged with Google's below. */
+  let outlook = $state.raw<CalendarData | null>(null);
+  const merged = $derived(mergeCalendars(calendar, outlook));
   /** The event that is opened, showing its details. One at a time. */
   let eventOpen = $state<string | null>(null);
   /** The focus task and its timer, as the backend keeps them; null until it has said. */
@@ -225,17 +231,12 @@
   const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
   // While a task is dragged, Upcoming lists all its days, empty ones too, so that each can take it.
   const model = $derived(
-    buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, dragging ? { ...options, allDays: view.kind === "upcoming" } : options, calendar?.events ?? []),
+    buildView(view, data, filterAnswer?.tasks ?? null, collapsed, now, dragging ? { ...options, allDays: view.kind === "upcoming" } : options, merged?.events ?? []),
   );
   /** Events are showing in this view, whether or not there are tasks. */
   const hasEvents = $derived(model.groups.some((each) => each.events.length > 0));
   /** What the footer says about the calendar, only when the user has to know; the cached events stay shown. */
-  const calendarNote = $derived.by(() => {
-    if (calendar?.state === "signedOut") return "Google Calendar: sign in to Google again in Settings.";
-    if (calendar?.state === "error") return calendar.message ?? "Google Calendar could not be read.";
-    return null;
-  });
-
+  const calendarNote = $derived(calendarNoteOf(calendar, outlook));
   /** The tasks can be searched: the source is connected and set up, and has sent its tasks. */
   const canSearch = $derived(connected && (status?.hasSnapshot ?? false) && !status?.setup);
   /** What a search looks in besides the names, as the source has it. */
@@ -424,6 +425,14 @@
         if (!heardCalendar) calendar = initial;
       })
       .catch((error) => console.error("could not read the calendar events", error));
+    // Outlook's events likewise: a failure there never holds the widget back.
+    let heardOutlook = false;
+    keep(onOutlookCalendarEvents((next) => ((heardOutlook = true), (outlook = next))));
+    getOutlookCalendarEvents()
+      .then((initial) => {
+        if (!heardOutlook) outlook = initial;
+      })
+      .catch((error) => console.error("could not read the Outlook events", error));
     // So has the focus task, kept on this PC by the backend.
     let heardFocus = false;
     keep(onFocusChanged((next) => ((heardFocus = true), applyFocus(next))));

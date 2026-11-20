@@ -31,6 +31,7 @@
   } from "../lib/backend";
   import BackupSection from "./BackupSection.svelte";
   import GoogleSection from "./GoogleSection.svelte";
+  import MicrosoftSection from "./MicrosoftSection.svelte";
   import HotkeyField from "./HotkeyField.svelte";
   import SkinPicker from "./SkinPicker.svelte";
   import SourceSection from "./SourceSection.svelte";
@@ -307,6 +308,8 @@
       <SourceSection {ui} {status} />
 
       <GoogleSection {ui} />
+
+      <MicrosoftSection {ui} />
 
       <BackupSection />
 

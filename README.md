@@ -7,12 +7,12 @@
 
 <p align="center">
   <b>Your to-do list on the Windows desktop. Beneath your windows, never over them.</b><br>
-  Tasks from Todoist, Notion, Google Tasks or a plain file on your PC, with your Google Calendar beside them.<br>
+  Tasks from Todoist, Notion, Google Tasks, Microsoft To Do or a plain file on your PC, with your Google or Outlook calendar beside them.<br>
   <b>No account needed:</b> choose "On this PC" and Tickpane keeps your tasks in one text file.
 </p>
 
 <p align="center">
-  <img alt="Version 0.16.0" src="https://img.shields.io/badge/version-0.16.0-2F7BFF">
+  <img alt="Version 0.18.0" src="https://img.shields.io/badge/version-0.18.0-2F7BFF">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E">
   <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
@@ -41,7 +41,7 @@
 - **No account needed.** At first start, "On this PC" keeps your tasks in one
   text file, `Tickpane.md`, in a `Tickpane` folder in your Documents. Open it in
   Notepad or any text editor; Obsidian is only an option.
-- **Your tasks stay where they are.** Todoist, Notion, Google Tasks or your
+- **Your tasks stay where they are.** Todoist, Notion, Google Tasks, Microsoft To Do or your
   notes remain the only place your tasks are kept. Tickpane sends every change there and keeps
   only a copy for when you are offline.
 
@@ -106,14 +106,14 @@ internet drops.
 
 ## Install
 
-1. Download `Tickpane_0.16.0_x64-setup.exe` from
+1. Download `Tickpane_0.18.0_x64-setup.exe` from
    [Releases](https://github.com/bostan7/tickpane/releases/latest).
 2. Run it. It installs for your Windows account only, with no administrator
    rights, and can start Tickpane with Windows.
 3. Tickpane asks "Where should Tickpane keep your tasks?". Press **Keep my
    tasks on this PC** and you are done: no account, no internet needed. Or use an
    account: paste your Todoist API token, or set up
-   [Notion or Google](docs/sources.md). You can also choose another
+   [Notion, Google or Microsoft](docs/sources.md). You can also choose another
    [folder of Markdown notes](docs/markdown.md), such as an Obsidian vault.
 
 <details>
@@ -123,7 +123,7 @@ internet drops.
 
 The setup file is not code-signed yet, so Windows SmartScreen may stop a
 downloaded copy. Click **More info**, check that the app is
-`Tickpane_0.16.0_x64-setup.exe` from "Unknown publisher", and click **Run
+`Tickpane_0.18.0_x64-setup.exe` from "Unknown publisher", and click **Run
 anyway**. If Smart App Control is on, Windows blocks unsigned programs entirely.
 See the [install guide](docs/install.md#windows-protected-your-pc) for details.
 
@@ -140,12 +140,14 @@ in the [install guide](docs/install.md).
 | **Todoist** | Everything: projects, labels, priorities, times, repeating tasks, subtasks, filters, Quick Add | Paste your API token |
 | **Notion** | A database of your choice as a task list, mapped by its properties | [Create an integration](docs/sources.md#using-notion) |
 | **Google Tasks** | Your task lists, notes and subtasks | [Sign in with your own Google client](docs/sources.md#using-google-tasks-and-calendar) |
+| **Microsoft To Do** | Your To Do lists, due dates, Important, notes and steps | [Sign in with your own Microsoft app registration](docs/sources.md#using-microsoft-to-do-and-outlook) |
 | **On this PC** (Markdown notes) | The `- [ ]` tasks in a text file, `Documents\Tickpane\Tickpane.md`, made for you in one click, or in any folder of notes, such as an Obsidian vault, in the Tasks plugin's format. **No account** | [Keep my tasks on this PC](docs/markdown.md#keeping-your-tasks-on-this-pc), or choose another folder (try a copy first) |
 | **Google Calendar** | Today's and the week's events beside your tasks, read only | Same Google sign-in |
+| **Outlook Calendar** | Your Outlook events beside your tasks, read only | Same Microsoft sign-in |
 
 One task source at a time; switch in Settings. "On this PC" has dates only (no
 times of day) and no calendar of its own; see its
-[limits](docs/markdown.md#good-to-know-about-on-this-pc). For Notion, Google Tasks and
+[limits](docs/markdown.md#good-to-know-about-on-this-pc). For Notion, Google Tasks, Microsoft To Do and
 Markdown notes, which do not read the text of a new task, Tickpane reads a day,
 p1 to p4, `#project` and `@label` from what you type and previews it
 ([how](docs/using.md#typing-a-task-dates-priority-project-and-labels)). The full comparison is in
@@ -180,7 +182,7 @@ Both hotkeys can be changed or switched off in Settings.
 ## Documentation
 
 - [Installing, updating and uninstalling](docs/install.md)
-- [Sources: Todoist, Notion and Google](docs/sources.md)
+- [Sources: Todoist, Notion, Google and Microsoft](docs/sources.md)
 - [On this PC: Markdown notes and Obsidian](docs/markdown.md)
 - [Using Tickpane](docs/using.md): the widget, views, tasks, moving tasks, search,
   focus and timer, done today, quick add, peeking, reminders
@@ -193,7 +195,7 @@ Both hotkeys can be changed or switched off in Settings.
 ## Privacy
 
 Tickpane sends nothing anywhere except to the service you chose: Todoist,
-Notion or Google. With "On this PC", nothing leaves your PC (unless you keep the
+Notion, Google or Microsoft. With "On this PC", nothing leaves your PC (unless you keep the
 folder in OneDrive or Dropbox), and no account or internet is needed. Tokens live in
 Windows Credential Manager, never in a file.
 Tickpane has no accounts of its own, no analytics and no telemetry.
@@ -222,4 +224,5 @@ Apache-2.0) from its NSIS template, with NSIS (zlib licence) and Tauri's
 > Tickpane is an independent project. It is not affiliated with, endorsed by, or
 > sponsored by Doist, the makers of Todoist. It is also not affiliated with or
 > endorsed by Google, which makes Google Tasks and Google Calendar, or by the
-> makers of Obsidian.
+> makers of Obsidian. It is not affiliated with or endorsed by Microsoft, which
+> makes Microsoft To Do and Outlook.

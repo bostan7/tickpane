@@ -47,8 +47,8 @@ function joined(words: string[]): string {
  */
 export function searchTitle(kind: SourceKind, fields: SearchFields): string {
   const words = ["names"];
-  if (fields.descriptions) words.push(kind === "googletasks" ? "notes" : "descriptions");
-  if (fields.projects) words.push(kind === "googletasks" ? "lists" : kind === "markdown" ? "notes" : "projects");
+  if (fields.descriptions) words.push(kind === "googletasks" || kind === "microsofttodo" ? "notes" : "descriptions");
+  if (fields.projects) words.push(kind === "googletasks" || kind === "microsofttodo" ? "lists" : kind === "markdown" ? "notes" : "projects");
   if (fields.labels) words.push(kind === "notion" || kind === "markdown" ? "tags" : "labels");
   return `Searches ${joined(words)}`;
 }

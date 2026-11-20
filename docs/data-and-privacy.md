@@ -9,12 +9,13 @@
 | The program | `%LOCALAPPDATA%\Tickpane`, or the folder you chose: `tickpane.exe` and `uninstall.exe` |
 | API tokens | Windows Credential Manager (Control Panel → Credential Manager → Windows Credentials), entries "Tickpane: Todoist API token" and "Tickpane: Notion integration token" |
 | Google: the OAuth client ID and secret, and the Google sign-in (a refresh token, with the scopes it was given) | Windows Credential Manager, entries "Tickpane: Google OAuth client" (the client ID and secret) and "Tickpane: Google refresh token" (the sign-in) |
+| Microsoft: the app registration (the Application (client) ID and the directory; no secret), and the Microsoft sign-in (a refresh token, with the permissions it was given, and whether the account is personal or work or school) | Windows Credential Manager, entries "Tickpane: Microsoft app registration" and "Tickpane: Microsoft refresh token" (the sign-in) |
 | Position, lock state, last view, the settings, the source in use, the Notion mapping and the chosen calendars (not secret) | `%APPDATA%\com.bostan7.tickpane\settings.json` |
 | Installed skins (the files as you installed them) | `%APPDATA%\com.bostan7.tickpane\skins` |
-| Last known tasks, and the tasks completed in the widget in the last two days (plain text, for offline use and for "done today") | `%LOCALAPPDATA%\com.bostan7.tickpane\cache.json` (Todoist), `cache-notion.json` (Notion) and `cache-google-tasks.json` (Google Tasks) |
-| Last known calendar events of the chosen calendars, and the calendar list (plain text, for offline use) | `%LOCALAPPDATA%\com.bostan7.tickpane\calendar-google.json` |
+| Last known tasks, and the tasks completed in the widget in the last two days (plain text, for offline use and for "done today") | `%LOCALAPPDATA%\com.bostan7.tickpane\cache.json` (Todoist), `cache-notion.json` (Notion) `cache-google-tasks.json` (Google Tasks) and `cache-microsoft-todo.json` (Microsoft To Do) |
+| Last known calendar events of the chosen calendars, and the calendar list (plain text, for offline use) | `%LOCALAPPDATA%\com.bostan7.tickpane\calendar-google.json` (Google) and `calendar-outlook.json` (Outlook) |
 | Which reminders were shown, and snoozed ones (task ids and times; a snoozed one also its name) | `%LOCALAPPDATA%\com.bostan7.tickpane\reminders.json` |
-| Changes made while a service could not be reached, waiting to be sent (plain text; they include the text of a task you added or renamed) | `%LOCALAPPDATA%\com.bostan7.tickpane\queue-todoist.json`, `queue-notion.json` and `queue-google-tasks.json`, beside the caches; the file goes when the queue is empty or you disconnect |
+| Changes made while a service could not be reached, waiting to be sent (plain text; they include the text of a task you added or renamed) | `%LOCALAPPDATA%\com.bostan7.tickpane\queue-todoist.json`, `queue-notion.json`, `queue-google-tasks.json` and `queue-microsoft-todo.json`, beside the caches; the file goes when the queue is empty or you disconnect |
 | The log: times, kinds of events, ids and counts, for bug reports | `%LOCALAPPDATA%\com.bostan7.tickpane\logs`, three files of at most 256 KB each |
 | A backup of your settings, when you make one | Only where you save it: `Tickpane backup <date>.tickpane-backup.json` |
 | The focus task (its id, its name as plain text, and which source it is from) and the focus timer (its state, the lengths last used) | `%LOCALAPPDATA%\com.bostan7.tickpane\focus.json` |
@@ -22,16 +23,52 @@
 | Start with Windows, while it is on | Registry, `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, value "Tickpane"; Task Manager's note, when you switch it off there, under `...\Explorer\StartupApproved\Run` |
 | What Setup leaves for Windows and for the next Setup | `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Tickpane` (the entry in Installed apps) and `HKEY_CURRENT_USER\Software\Antonie Bostan\Tickpane` (the folder it installed into) |
 
-The focus task and its timer are local only: they are not sent to Todoist, Notion or Google. Search keeps no copy of its own; it reads the copy of your tasks in the cache files above. Like the other files in that folder, `focus.json` is removed by the uninstaller when you tick **Delete the application data** (see [Uninstalling](install.md#disconnecting-and-uninstalling)).
+The focus task and its timer are local only: they are not sent to Todoist, Notion, Google or Microsoft. Search keeps no copy of its own; it reads the copy of your tasks in the cache files above. Like the other files in that folder, `focus.json` is removed by the uninstaller when you tick **Delete the application data** (see [Uninstalling](install.md#disconnecting-and-uninstalling)).
 
 Setup also makes the Start menu shortcut and, if you ticked it, the desktop
-one. Tickpane itself sends nothing anywhere but to the service you chose, Todoist, Notion or Google (Google's sign-in, Tasks and Calendar, when you use them).
+one. Tickpane itself sends nothing anywhere but to the service you chose, Todoist, Notion, Google or Microsoft (Google's sign-in, Tasks and Calendar, and Microsoft's sign-in, To Do and Outlook Calendar, when you use them).
 
 The log never holds a token, a secret, a task name, a note, a project or
 Notion name, or your user folder, and the diagnostics report you can copy in
 the settings leaves them out too. Tickpane has no telemetry: it sends no
 usage data, no crash report and no log anywhere. A backup file never holds a
-token, a sign-in or the Google client ID and secret.
+token, a sign-in, the Google client ID and secret or the Microsoft
+app registration.
+
+### Microsoft To Do and Outlook Calendar
+
+With [Microsoft](sources.md#using-microsoft-to-do-and-outlook) Tickpane talks
+only to Microsoft's sign-in and to Microsoft Graph, which holds your To Do
+lists and your Outlook calendars, and only for the parts you ticked when you
+signed in.
+
+- **Read:** your To Do lists, their tasks with notes and steps, and the tasks
+  completed recently (for Done today); the list of your Outlook calendars, and
+  the events (title, time, place, notes, whether repeating or tentative) of the
+  calendars you chose, from a day and a half back to ten days ahead.
+- **Written:** only what you do in the widget: adding, renaming, ticking,
+  rescheduling and changing the notes or Important mark of a To Do task or
+  step. Tickpane never changes your calendar, and it never sends mail.
+- **The sign-in:** Tickpane asks for the permissions `Tasks.ReadWrite`,
+  `Calendars.Read`, `offline_access` and `openid`, as you tick them. Microsoft
+  answers with an ID token. Tickpane reads one thing from it, the directory
+  ID (`tid`), to tell a personal account from a work or school account, which
+  decides the web address Tickpane uses to open an event. It keeps only the
+  word "personal" or "work", never the token, and it does not ask for your
+  name or e-mail address.
+- **Kept on this PC:** the app registration ID and the sign-in in Credential
+  Manager (the two entries named above), the copy of the To Do tasks in
+  `cache-microsoft-todo.json`, waiting changes in `queue-microsoft-todo.json`
+  and the Outlook events in `calendar-outlook.json`. The copies are plain text
+  and hold task names, notes and event titles, so they are as private as your
+  account is. They are never put in the log, the diagnostics report or a
+  backup. A backup keeps only which Outlook calendars you chose.
+- **Signing out** removes the sign-in, those three files and the Outlook copy
+  from this PC. Microsoft has no way for an app to end its own permission, so
+  Microsoft keeps it until you remove it (see [Signing out of
+  Microsoft](sources.md#signing-out-of-microsoft)).
+- There is no telemetry: nothing about your use goes to the author or to
+  anyone else.
 
 ### Markdown notes (On this PC)
 

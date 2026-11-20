@@ -55,8 +55,10 @@ const DEFAULT_WORK: u32 = 25;
 const DEFAULT_BREAK: u32 = 5;
 const MAX_WORK: u32 = 180;
 const MAX_BREAK: u32 = 60;
-/// The longest task id taken from the page, in characters.
-const MAX_ID: usize = 128;
+/// The longest task id taken from the page, in characters. Microsoft To Do's
+/// ids hold the list's and the task's Graph ids (and a step's), each up to
+/// 512 characters (`microsoft::todo`).
+const MAX_ID: usize = 2048;
 /// The longest task name kept, in characters.
 const MAX_TITLE: usize = 500;
 const LENGTH_PROBLEM: &str = "A focus time is 1 to 180 minutes and a break 0 to 60.";
@@ -919,11 +921,14 @@ mod tests {
         // Notion and Google ids are longer and have dashes; any letters are fine.
         assert!(checked_task(task("1a2b3c4d-5e6f-7a8b-9c0d-1e2f3a4b5c6d", "x")).is_ok());
         assert!(checked_task(task("ţară", "x")).is_ok());
-        assert!(checked_task(task(&"a".repeat(128), "x")).is_ok());
+        assert!(checked_task(task(&"a".repeat(2048), "x")).is_ok());
+        // A Microsoft To Do step: list, task and step ids joined with `|`.
+        let step = format!("{}|{}|{}", "AQMkADAwATM0MDAAMS0yMDkyLWVjMzYtMDACLTAwCgAuAAAD".repeat(3), "AAMkAGI2TG93AAA=".repeat(8), "AAAkAGI2-step_1");
+        assert!(checked_task(task(&step, "x")).is_ok());
         for bad in ["", "a b", "a\tb", "a\u{0}b", "a\u{1b}b", "a\u{a0}b", " a", "a\n"] {
             assert_eq!(checked_task(task(bad, "x")), Err(TASK_PROBLEM.to_string()), "{bad:?}");
         }
-        assert!(checked_task(task(&"a".repeat(129), "x")).is_err());
+        assert!(checked_task(task(&"a".repeat(2049), "x")).is_err());
         // Counted in characters, not bytes, and cut where it ends trimmed.
         let long = checked_task(task("t1", &"ș".repeat(600))).unwrap();
         assert_eq!(long.title.chars().count(), 500);

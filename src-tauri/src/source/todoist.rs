@@ -235,7 +235,7 @@ mod tests {
     #[test]
     fn with_only_a_notion_stand_in_todoist_is_never_asked() {
         // A test run that set only TICKPANE_NOTION_API_BASE.
-        let addresses = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()), google: None };
+        let addresses = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()), google: None, microsoft: None };
         let source = TodoistSource { client: Client::with_base(addresses.base(SourceKind::Todoist, "https://api.todoist.com")).unwrap() };
         let answer = tauri::async_runtime::block_on(source.sync("a-token", FULL_SYNC_TOKEN));
         match answer {

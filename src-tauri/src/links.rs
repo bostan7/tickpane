@@ -107,6 +107,55 @@ pub fn is_calendar_link(address: &str) -> bool {
     host.eq_ignore_ascii_case("www.google.com") && path.starts_with("/calendar/")
 }
 
+/// Outlook on the web for a personal Microsoft account…
+pub const OUTLOOK_PERSONAL: &str = "outlook.live.com";
+/// …and for a work or school account.
+pub const OUTLOOK_WORK: &str = "outlook.office365.com";
+
+/// The host and the path (without query or fragment) of an https address
+/// with nothing odd in it: no user name, no port, no backslash in the host,
+/// no `.` or `..` in the path, no spaces or control characters anywhere.
+fn https_parts(address: &str) -> Option<(&str, &str)> {
+    let address = address.trim();
+    if address.is_empty() || address.len() > MAX_LENGTH || address.chars().any(|character| character.is_control() || character.is_whitespace()) {
+        return None;
+    }
+    let (scheme, rest) = address.split_once("://")?;
+    let host_end = rest.find(['/', '?', '#']).unwrap_or(rest.len());
+    let (host, after) = rest.split_at(host_end);
+    if !scheme.eq_ignore_ascii_case("https") || host.is_empty() || host.contains(['@', ':', '\\']) {
+        return None;
+    }
+    let path = &after[..after.find(['?', '#']).unwrap_or(after.len())];
+    if path.split('/').any(|segment| segment == ".." || segment == "." || segment.to_ascii_lowercase().contains("%2e")) {
+        return None;
+    }
+    Some((host, path))
+}
+
+/// Which Outlook on the web an address is on: `OUTLOOK_PERSONAL` for
+/// outlook.live.com, `OUTLOOK_WORK` for outlook.office365.com and
+/// outlook.office.com; none for any other place. Graph's `webLink` of an
+/// event says it when the account's kind is not known.
+pub fn outlook_host(address: &str) -> Option<&'static str> {
+    let (host, _) = https_parts(address)?;
+    if host.eq_ignore_ascii_case(OUTLOOK_PERSONAL) {
+        Some(OUTLOOK_PERSONAL)
+    } else if host.eq_ignore_ascii_case(OUTLOOK_WORK) || host.eq_ignore_ascii_case("outlook.office.com") {
+        Some(OUTLOOK_WORK)
+    } else {
+        None
+    }
+}
+
+/// Whether an address is a page of Outlook on the web's calendar, which
+/// "Open in Outlook" may open: https on outlook.live.com,
+/// outlook.office365.com or outlook.office.com, under /calendar/. No user
+/// name, no port, no `..` in the path. `checked` still has to let it through.
+pub fn is_outlook_link(address: &str) -> bool {
+    https_parts(address).is_some_and(|(_, path)| path.starts_with("/calendar/")) && outlook_host(address).is_some()
+}
+
 /// What an address may hold as it is: letters, digits, and the punctuation
 /// that RFC 3986 gives a meaning to, the percent sign of an encoding among it.
 fn allowed_as_is(character: char) -> bool {
@@ -296,6 +345,65 @@ mod tests {
             "",
         ] {
             assert!(!is_calendar_link(bad), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn only_outlook_s_own_calendar_pages_count_as_outlook_event_links() {
+        for good in [
+            "https://outlook.live.com/calendar/item/AAMkADAwATM0MDAAMS1iNTcwLWI2NTEtMDACLTAwCgBGAAAD%3D",
+            "https://outlook.office365.com/calendar/item/AAMkAG%2BI2%2FTH%3D",
+            "https://outlook.office.com/calendar/item/x",
+            "HTTPS://OUTLOOK.LIVE.COM/calendar/view/day",
+            "  https://Outlook.Office365.com/calendar/item/x?ref=1  ",
+        ] {
+            assert!(is_outlook_link(good), "{good} should pass");
+            assert!(checked(good, None).is_ok(), "{good}");
+        }
+        for bad in [
+            "http://outlook.live.com/calendar/item/x",
+            "https://outlook.live.com/mail/inbox",
+            "https://outlook.live.com/owa/?itemid=x&path=/calendar/item",
+            "https://outlook.live.com/",
+            "https://outlook.live.com",
+            "https://outlook.live.com/calendarx/item",
+            "https://outlook.live.com?/calendar/item",
+            "https://outlook.live.com#/calendar/item",
+            "https://live.com/calendar/item/x",
+            "https://outlook.live.com.evil.example/calendar/item/x",
+            "https://evil.example/outlook.live.com/calendar/item/x",
+            "https://outlook.live.com@evil.example/calendar/item/x",
+            "https://user@outlook.live.com/calendar/item/x",
+            "https://outlook.live.com:8443/calendar/item/x",
+            "https://outlook.live.com\\@evil.example/calendar/",
+            "https://outlook.live.com/calendar/../owa/redir?url=https://evil.example",
+            "https://outlook.office365.com/calendar/%2E%2E/x",
+            "https://outlook.live.com/calendar/ item",
+            "https://outlook.live.com/calendar/it\nem",
+            "https://calendar.google.com/calendar/event?eid=x",
+            "javascript:alert(1)//outlook.live.com/calendar/",
+            "outlook.live.com/calendar/item/x",
+            "",
+        ] {
+            assert!(!is_outlook_link(bad), "{bad:?} should be refused");
+        }
+    }
+
+    #[test]
+    fn graph_s_web_link_tells_which_outlook_an_account_uses() {
+        assert_eq!(outlook_host("https://outlook.live.com/owa/?itemid=AAMk%3D&exvsurl=1&path=/calendar/item"), Some(OUTLOOK_PERSONAL));
+        assert_eq!(outlook_host("https://outlook.office365.com/owa/?itemid=x"), Some(OUTLOOK_WORK));
+        assert_eq!(outlook_host("https://OUTLOOK.OFFICE.COM/owa/?itemid=x"), Some(OUTLOOK_WORK));
+        for elsewhere in [
+            "http://outlook.live.com/owa/?itemid=x",
+            "https://outlook.live.com.evil.example/owa/",
+            "https://outlook.live.com@evil.example/owa/",
+            "https://outlook.live.com:444/owa/",
+            "https://evil.example/?u=https://outlook.live.com/",
+            "https://www.outlook.com/owa/",
+            "not a link",
+        ] {
+            assert_eq!(outlook_host(elsewhere), None, "{elsewhere}");
         }
     }
 

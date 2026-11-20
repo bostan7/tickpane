@@ -8,7 +8,8 @@ The first time, the widget asks "Where should Tickpane keep your tasks?". **No
 account is needed**: press **Keep my tasks on this PC**. Tickpane makes a
 `Tickpane` folder in your Documents with one text file, `Tickpane.md`, and keeps
 your tasks there. You can open the file in any text editor, such as Notepad.
-Todoist, Notion and Google Tasks are under it, as "Or use an account". An
+Todoist, Notion, Google Tasks and Microsoft To Do are under it, as "Or use an
+account". An
 existing copy of Tickpane never asks: it opens with the source it had. See
 [On this PC](markdown.md#keeping-your-tasks-on-this-pc) for what it makes and
 its limits (dates only, no times of day).
@@ -65,7 +66,7 @@ working; see [When you are offline](#when-you-are-offline).
 
 ## Working with tasks
 
-Every change is sent to the source you chose: On this PC, Todoist, Notion or Google Tasks. The widget shows
+Every change is sent to the source you chose: On this PC, Todoist, Notion, Google Tasks or Microsoft To Do. The widget shows
 the change at once and then corrects itself from the service's answer.
 
 - **Complete**: click the circle in front of a task. The task leaves the list
@@ -82,7 +83,8 @@ the change at once and then corrects itself from the service's answer.
   the widget says what it made of it. Enter adds the task, Esc closes the box. With Notion there is no Quick Add: the
 box has a date field (a day and an optional time) in its place. With Google
 Tasks the box has a date field (a day only) and a **List** chooser, because every
-Google task belongs to a list.
+Google task belongs to a list. Microsoft To Do is the same: a day only, and a
+**List** chooser.
 - **Reschedule**: point at a task and press the calendar button, then
   **Today**, **Tomorrow**, **Next week** (the coming Monday), **Pick date** or
   **No date**. The time of day and any repeat rule are kept. Each such move can
@@ -133,7 +135,7 @@ edits the task. One task is open at a time.
 
 ## When you are offline
 
-If Todoist, Notion or Google Tasks cannot be reached, you can still tick,
+If Todoist, Notion, Google Tasks or Microsoft To Do cannot be reached, you can still tick,
 add, edit, reschedule and move tasks, and restore a task from the done list.
 Each change shows at once, with a small clock mark on the task, and the bottom
 of the widget (and the tray icon's tooltip) says how many are waiting, for
@@ -171,9 +173,9 @@ The search looks at:
 
 - **Names**, of every open task, subtasks included.
 - **Descriptions**, where the source sends them with the task: Todoist, and
-  Google Tasks (its notes). Notion's page text is not searched, because Notion
+  Google Tasks and Microsoft To Do (their notes). Notion's page text is not searched, because Notion
   sends it only when you open a task.
-- **Projects**: Todoist projects, Google Tasks' lists, Notion's project
+- **Projects**: Todoist projects, the lists of Google Tasks and Microsoft To Do, Notion's project
   property if you have mapped one, and with Markdown notes the note a task is
   in.
 - **Labels**: Todoist labels, Notion's tags if you have mapped them, and the
@@ -232,7 +234,7 @@ Dragging and these keys work on the tasks of a list, not on the subtasks shown
 under an opened task.
 
 The keyboard stays on the task after it moves. The time of day and the repeat
-rule are kept, as with the reschedule buttons. Google Tasks and Markdown notes
+rule are kept, as with the reschedule buttons. Google Tasks, Microsoft To Do and Markdown notes
 keep only dates, so no time is ever added to one of their tasks. With Markdown
 notes a move changes only the date on the task's line; the task stays in its
 note.
@@ -252,7 +254,7 @@ replaces the focus.
 
 The focus shows as a card between the header and the list: its circle, its
 name (a click shows the task in the list), its project, and the timer. It is
-kept while you use Todoist, Notion, Google Tasks or Markdown notes, but it shows only while its
+kept while you use Todoist, Notion, Google Tasks, Microsoft To Do or Markdown notes, but it shows only while its
 own source is the one in use. In the folded widget, the bar shows the focus
 task and the timer in place of the view's title.
 
@@ -282,7 +284,7 @@ The **Undo** bar brings the focus task back, as Undo does for a completion.
 
 The focus and the timer are kept on this PC only, in a file described in
 [Where your data is kept](data-and-privacy.md). They are never sent to Todoist,
-Notion or Google.
+Notion, Google or Microsoft.
 
 ## Done today
 
@@ -326,8 +328,8 @@ the widget keeps the last list it got and says from when.
 Press **Ctrl+Alt+T** in any program. A small box opens above your windows, on
 the monitor you are working on, with the cursor already in it. Type the task as
 you would in Todoist's Quick Add and press **Enter**. (With Notion, type the
-name and choose the day and, if you like, the time. With Google Tasks, choose the
-day and the list. For these two and Markdown notes, Tickpane also reads a day,
+name and choose the day and, if you like, the time. With Google Tasks or Microsoft To Do, choose the
+day and the list. For these and Markdown notes, Tickpane also reads a day,
 p1 to p4, #project and @label from the text: see [Typing a
 task](#typing-a-task-dates-priority-project-and-labels).) With Todoist, the box says what Todoist
 made of the text, for example "Added to Personal · Tomorrow 9:00 AM · P1",
@@ -348,8 +350,8 @@ task shows in the widget straight away.
 
 ## Typing a task: dates, priority, project and labels
 
-Todoist reads the text of a new task itself (see above). Notion, Google Tasks
-and [Markdown notes](markdown.md) do not, so Tickpane reads it for them, in the
+Todoist reads the text of a new task itself (see above). Notion, Google Tasks,
+Microsoft To Do and [Markdown notes](markdown.md) do not, so Tickpane reads it for them, in the
 add box in the widget and in the quick-add box. It understands a few English
 phrases, and shows what it understood under the field before you press
 **Enter**.
@@ -405,6 +407,9 @@ task or in its name:
   Google Tasks have no times, so 15:00 is left out." It has no priorities, so
   `p1` is left out with a hint, and no labels, so `@phone` stays in the name.
   `#List` picks the list.
+- **Microsoft To Do** keeps a day without a time, so a time you type is left
+  out, and it has no labels, so `@phone` stays in the name. `p1`, `p2` and `p3`
+  all mark the task Important (it shows as P1). `#List` picks the list.
 - **Markdown notes** have no times either, and have priorities and tags.
   `#word` is a tag when it is not a note's name; `#NoteName` adds the task to
   that note.

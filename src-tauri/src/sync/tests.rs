@@ -30,6 +30,7 @@ struct Rig {
     notion: Arc<FakeSource>,
     google: Arc<FakeSource>,
     markdown: Arc<FakeSource>,
+    microsoft: Arc<FakeSource>,
     secrets: Arc<MemoryStore>,
     /// The config folder's file of secrets that are none (`LocalStore`), in memory.
     local: Arc<MemoryStore>,
@@ -49,6 +50,7 @@ fn secret_of(kind: SourceKind) -> &'static str {
         SourceKind::Notion => NOTION_SECRET,
         SourceKind::GoogleTasks => GOOGLE_SECRET,
         SourceKind::Markdown => MARKDOWN_SECRET,
+        SourceKind::MicrosoftTodo => fake::MICROSOFT_SECRET,
     }
 }
 
@@ -93,7 +95,8 @@ fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timin
     let notion = Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET));
     let google = Arc::new(FakeSource::plain(SourceKind::GoogleTasks, GOOGLE_SECRET));
     let markdown = Arc::new(FakeSource::plain(SourceKind::Markdown, MARKDOWN_SECRET));
-    let sources = Sources::of_all(todoist.clone(), notion.clone(), google.clone(), markdown.clone());
+    let microsoft = Arc::new(FakeSource::plain(SourceKind::MicrosoftTodo, fake::MICROSOFT_SECRET));
+    let sources = Sources::of_five(todoist.clone(), notion.clone(), google.clone(), markdown.clone(), microsoft.clone());
     let engine = SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, dir.clone(), active, None, timings);
 
     let app = mock_app();
@@ -106,7 +109,7 @@ fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timin
             events.lock().unwrap().push((name.to_string(), payload));
         });
     }
-    Rig { app, todoist, notion, google, markdown, secrets, local, dir, events }
+    Rig { app, todoist, notion, google, markdown, microsoft, secrets, local, dir, events }
 }
 
 /// An engine connected to `kind`, whose service holds `tasks`, and synced once.
@@ -141,6 +144,7 @@ impl Rig {
             SourceKind::Notion => &self.notion,
             SourceKind::GoogleTasks => &self.google,
             SourceKind::Markdown => &self.markdown,
+            SourceKind::MicrosoftTodo => &self.microsoft,
         }
     }
 
@@ -155,7 +159,7 @@ impl Rig {
     /// A second engine on the same folder, secrets and services: what the
     /// next start of the app finds.
     fn restart(&self, active: SourceKind, timings: Timings) -> App<MockRuntime> {
-        let sources = Sources::of_all(self.todoist.clone(), self.notion.clone(), self.google.clone(), self.markdown.clone());
+        let sources = Sources::of_five(self.todoist.clone(), self.notion.clone(), self.google.clone(), self.markdown.clone(), self.microsoft.clone());
         let app = mock_app();
         app.manage(SyncEngine::with_parts(sources, self.secrets.clone(), self.local.clone(), true, self.dir.clone(), active, None, timings));
         app
@@ -496,7 +500,13 @@ fn switching_sends_the_ticks_and_leaves_the_other_source_alone_and_back_again_sh
         let infos = engine.source_infos();
         assert_eq!(
             infos.iter().map(|info| (info.kind, info.connected, info.active)).collect::<Vec<_>>(),
-            [(SourceKind::Todoist, true, true), (SourceKind::Notion, true, false), (SourceKind::GoogleTasks, false, false), (SourceKind::Markdown, false, false)]
+            [
+                (SourceKind::Todoist, true, true),
+                (SourceKind::Notion, true, false),
+                (SourceKind::GoogleTasks, false, false),
+                (SourceKind::Markdown, false, false),
+                (SourceKind::MicrosoftTodo, false, false)
+            ]
         );
         assert_eq!(infos[1].token_entry, "Tickpane (mock API): Notion integration token");
         assert_eq!(engine.token_entry(), "Tickpane (mock API): Todoist API token");
@@ -1239,6 +1249,118 @@ fn a_google_sign_in_is_put_in_use_with_its_tasks_or_with_what_stands_in_the_way(
     assert!(!engine.bundle().status.has_snapshot);
     assert_eq!(run(engine.cycle(app)), WAIT_FOR_SETUP);
     assert_eq!(engine.bundle().status.setup.as_deref(), Some(problem.as_str()));
+}
+
+/// An engine with the real Microsoft To Do source on a scripted Microsoft,
+/// its sign-in (with `scope`) in the same store in memory as the other secrets.
+struct MicrosoftRig {
+    app: App<MockRuntime>,
+    secrets: Arc<MemoryStore>,
+    script: Arc<crate::microsoft::http::script::Script>,
+    auth: Arc<crate::microsoft::MicrosoftAuth>,
+    dir: PathBuf,
+}
+
+impl Drop for MicrosoftRig {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.dir);
+    }
+}
+
+fn microsoft_rig(name: &str, active: SourceKind, script: crate::microsoft::http::script::Script, scope: Option<&str>) -> MicrosoftRig {
+    use crate::microsoft::http::script::{self, Script};
+    use crate::microsoft::http::Method;
+    let dir = std::env::temp_dir().join(format!("tickpane-engine-{}-{name}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let script: Arc<Script> = Arc::new(script.on(Method::Post, "/common/oauth2/v2.0/token", vec![script::access("access-1", "refresh-1")]));
+    let secrets = crate::microsoft::testing::store(scope.map(|scope| ("refresh-1", scope)));
+    secrets.put(entry(SourceKind::Todoist), TODOIST_SECRET);
+    let auth = crate::microsoft::testing::auth(&secrets, &script);
+    let todoist = Arc::new(FakeSource::new(SourceKind::Todoist, TODOIST_SECRET));
+    todoist.put(fake::task("t1", "Todoist task"));
+    let microsoft = Arc::new(crate::source::microsoft_todo::MicrosoftTodoSource::new(auth.clone()));
+    let sources = Sources::of_five(
+        todoist,
+        Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET)),
+        Arc::new(FakeSource::plain(SourceKind::GoogleTasks, GOOGLE_SECRET)),
+        Arc::new(FakeSource::plain(SourceKind::Markdown, MARKDOWN_SECRET)),
+        microsoft,
+    );
+    let app = mock_app();
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), active, None, patient()));
+    MicrosoftRig { app, secrets, script, auth, dir }
+}
+
+fn microsoft_lists() -> crate::microsoft::http::script::Script {
+    use crate::microsoft::http::script::{self, Script};
+    use crate::microsoft::http::Method;
+    Script::new()
+        .on(Method::Get, "/v1.0/me/todo/lists", vec![script::ok(json!({ "value": [{ "id": "L1", "displayName": "Tasks", "wellknownListName": "defaultList" }] }))])
+        .on(Method::Get, "/v1.0/me/todo/lists/L1/tasks", vec![script::ok(json!({ "value": [{ "id": "m1", "title": "To Do task", "status": "notStarted" }] }))])
+}
+
+#[test]
+fn signing_out_of_microsoft_sends_the_ticks_then_removes_the_sign_in_the_copy_and_the_queue() {
+    use crate::microsoft::http::script;
+    use crate::microsoft::http::Method;
+    let lists = microsoft_lists().on(Method::Patch, "/v1.0/me/todo/lists/L1/tasks/m1", vec![script::ok(json!({ "id": "m1", "title": "To Do task", "status": "completed" }))]);
+    let rig = microsoft_rig("microsoft-sign-out", SourceKind::MicrosoftTodo, lists, Some(crate::microsoft::TASKS_SCOPE));
+    let (engine, app) = (rig.app.state::<SyncEngine>(), rig.app.handle());
+    run(async {
+        engine.cycle(app).await;
+        assert!(rig.dir.join(SourceKind::MicrosoftTodo.cache_file()).exists());
+        let names: Vec<String> = engine.bundle().data.snapshot.tasks.iter().map(|task| task.id.clone()).collect();
+        assert_eq!(names, ["L1|m1"]);
+        engine.complete(app, "L1|m1".into()).unwrap();
+        let (note, active) = engine.disconnect_source(app, SourceKind::MicrosoftTodo).await.unwrap();
+        assert_eq!((note.as_deref(), active), (Some(crate::microsoft::MICROSOFT_ACCESS_NOTE), true));
+    });
+    // The tick went out before the sign-in was removed.
+    assert!(rig.script.paths().iter().any(|path| path == "Patch /v1.0/me/todo/lists/L1/tasks/m1"), "{:?}", rig.script.paths());
+    // The sign-in, the copy and the queue file are gone; the app registration and Todoist stay.
+    assert_eq!(rig.secrets.secret(crate::microsoft::sign_in_entry(true)), None);
+    assert!(rig.secrets.secret(crate::microsoft::client_entry(true)).is_some());
+    assert_eq!(rig.secrets.secret(entry(SourceKind::Todoist)).as_deref(), Some(TODOIST_SECRET));
+    assert!(!rig.dir.join(SourceKind::MicrosoftTodo.cache_file()).exists());
+    assert!(!rig.dir.join(SourceKind::MicrosoftTodo.queue_file()).exists());
+    assert!(!rig.auth.status().signed_in);
+    assert_eq!(rig.app.state::<SyncEngine>().bundle().status.auth, Auth::Missing);
+    // Nothing was asked of Microsoft to end the sign-in: it has no way to.
+    assert!(!rig.script.paths().iter().any(|path| path.contains("logout") || path.contains("revoke")));
+}
+
+#[test]
+fn a_microsoft_sign_in_is_put_in_use_and_without_to_do_allowed_switching_to_it_is_refused() {
+    use crate::microsoft::{CALENDAR_SCOPE, TASKS_SCOPE};
+    // Signed in for the first time while Microsoft To Do is the source: its tasks show at once.
+    let rig = microsoft_rig("microsoft-take", SourceKind::MicrosoftTodo, microsoft_lists(), None);
+    let (engine, app) = (rig.app.state::<SyncEngine>(), rig.app.handle());
+    assert_eq!(engine.bundle().status.auth, Auth::Missing);
+    let secret = crate::microsoft::testing::entry("refresh-1", TASKS_SCOPE);
+    rig.secrets.put(crate::microsoft::sign_in_entry(true), &secret);
+    assert_eq!(run(engine.take_secret(app, SourceKind::MicrosoftTodo, secret)), None);
+    let bundle = engine.bundle();
+    assert_eq!((bundle.status.auth, bundle.status.has_snapshot), (Auth::Ok, true));
+    let names: Vec<&str> = bundle.data.snapshot.tasks.iter().map(|task| task.content.as_str()).collect();
+    assert_eq!(names, ["To Do task"]);
+    let infos = engine.source_infos();
+    let microsoft = infos.iter().find(|info| info.kind == SourceKind::MicrosoftTodo).unwrap();
+    assert_eq!((microsoft.name, microsoft.connected, microsoft.active), ("Microsoft To Do", true, true));
+    assert_eq!(infos.len(), 5);
+    assert_eq!(infos.last().unwrap().kind, SourceKind::MicrosoftTodo);
+
+    // Signed in with the calendar only, while Todoist is the source: switching to To Do says what to do.
+    let rig = microsoft_rig("microsoft-not-allowed", SourceKind::Todoist, microsoft_lists(), Some(CALENDAR_SCOPE));
+    let (engine, app) = (rig.app.state::<SyncEngine>(), rig.app.handle());
+    let not_allowed = "Microsoft To Do was not allowed when you signed in. Sign in with Microsoft again and leave Microsoft To Do ticked.";
+    run(async {
+        engine.cycle(app).await;
+        assert_eq!(engine.set_source(app, SourceKind::MicrosoftTodo).await.unwrap_err(), not_allowed);
+    });
+    let microsoft = engine.source_infos().into_iter().find(|info| info.kind == SourceKind::MicrosoftTodo).unwrap();
+    assert_eq!((microsoft.connected, microsoft.setup.as_deref()), (true, Some(not_allowed)));
+    assert!(rig.script.sent().is_empty());
 }
 
 // ------------------------------------------------------- changes made offline
