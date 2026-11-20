@@ -9,8 +9,13 @@ import { eventsOnDay, type EventRow } from "./events";
 import { matchTask, snippet, terms, type Match, type Snippet } from "./search";
 import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task, type TaskData } from "./todoist";
 
+/**
+ * What the widget lists. "day" is the Timeline: today's tasks and events laid
+ * out by time. It shows exactly what Today shows, in another arrangement.
+ */
 export type View =
   | { kind: "today" }
+  | { kind: "day" }
   | { kind: "upcoming" }
   | { kind: "projects" }
   | { kind: "project"; projectId: string }
@@ -72,6 +77,11 @@ export interface ViewOptions {
   sourceName?: string;
   /** Upcoming lists all seven days, even empty ones, and its "No date" group even when empty (while a task is dragged, so each can take a drop). */
   allDays?: boolean;
+}
+
+/** Whether a view shows the Today model: Today itself, and the Timeline, which lays the same tasks out by time. */
+export function showsToday(view: View): boolean {
+  return view.kind === "today" || view.kind === "day";
 }
 
 /** Today plus the six days after it. */
@@ -463,7 +473,8 @@ function filterView(context: Context, tasks: Task[], collapsed: ReadonlySet<stri
  * only used by the filter view; `collapsed` holds the ids of folded groups.
  * `events` are calendar events: they are listed in the Today view and on the
  * days of the Upcoming view, and nowhere else. They are not tasks, so no total
- * or count includes them.
+ * or count includes them. The Timeline ("day") gets Today's model, which
+ * src/lib/timeline.ts then lays out by time.
  */
 export function buildView(
   view: View,
@@ -477,6 +488,7 @@ export function buildView(
   const context = createContext(data, now, options);
   switch (view.kind) {
     case "today":
+    case "day":
       return todayView(context, collapsed, events, now);
     case "upcoming":
       return upcomingView(context, data, collapsed, events, now, options.allDays ?? false);
@@ -560,6 +572,8 @@ export function viewTitle(view: View, data: TaskData, options: ViewOptions = {})
   switch (view.kind) {
     case "today":
       return "Today";
+    case "day":
+      return "Timeline";
     case "upcoming":
       return "Upcoming";
     case "projects":

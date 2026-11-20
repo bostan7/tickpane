@@ -27,6 +27,7 @@ use crate::skins::{self, Skin, SkinLook, SkinSummary};
 use crate::source::markdown::{MarkdownOptions, MarkdownUi};
 use crate::source::notion::NotionMapping;
 use crate::source::{self, SourceInfo, SourceKind};
+use crate::summary::Summary;
 use crate::sync::SyncEngine;
 use crate::tray::TrayHandles;
 use crate::win::{self, RawHwnd};
@@ -190,6 +191,10 @@ pub struct UiState {
     pub reminder_lead: u16,
     /// Why reminders cannot show, when Windows will not show them.
     pub reminder_note: Option<String>,
+    /// A quiet notification once a day saying what the day holds.
+    pub morning_summary: bool,
+    /// When it comes, in minutes after midnight (480 is 08:00).
+    pub morning_summary_minutes: u16,
     /// Tasks due today and overdue; `None` while the widget has none to count.
     pub counts: Option<DueCounts>,
     /// Set when the settings file could not be read at startup, until the user has read this.
@@ -263,6 +268,8 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         reminders: settings.reminders,
         reminder_lead: settings.reminder_lead,
         reminder_note: app.try_state::<Reminders>().and_then(|reminders| reminders.note()),
+        morning_summary: settings.morning_summary,
+        morning_summary_minutes: settings.morning_summary_minutes,
         counts,
         settings_problem,
         token_entry: engine.token_entry(),
@@ -461,6 +468,9 @@ pub fn restore_backup(app: &AppHandle, restore: Restore) -> Vec<String> {
     }
     if old.reminder_lead != new.reminder_lead {
         set_reminder_lead(app, new.reminder_lead);
+    }
+    if old.morning_summary != new.morning_summary || old.morning_summary_minutes != new.morning_summary_minutes {
+        set_morning_summary(app, new.morning_summary, new.morning_summary_minutes);
     }
     if old.skin != new.skin {
         if let Err(error) = set_skin(app, &new.skin) {
@@ -740,6 +750,30 @@ pub fn show_task(app: &AppHandle, task_id: Option<String>) {
     if !desktop_pin::is_peeking() {
         start_peek(app);
     }
+}
+
+/// Switches the morning summary on or off and sets its time, in minutes
+/// after midnight (one past the day's last minute is 08:00): kept, handed to
+/// the summary's thread, and the pages told.
+pub fn set_morning_summary(app: &AppHandle, enabled: bool, minutes: u16) {
+    let minutes = settings::summary_minutes(minutes);
+    update(app, |settings| {
+        settings.morning_summary = enabled;
+        settings.morning_summary_minutes = minutes;
+    });
+    if let Some(summary) = app.try_state::<Summary>() {
+        summary.configure(enabled, minutes);
+    }
+    broadcast(app);
+}
+
+/// The morning summary was clicked: the widget shows the day as a timeline,
+/// in front of the windows as the peek hotkey brings it.
+pub fn show_day(app: &AppHandle) {
+    if app.state::<AppState>().settings().view != View::Day {
+        set_view(app, View::Day);
+    }
+    show_task(app, None);
 }
 
 /// The user has read that the settings file could not be used.

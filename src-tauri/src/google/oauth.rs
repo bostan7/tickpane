@@ -23,7 +23,7 @@ use uuid::Uuid;
 use crate::diagnostics;
 
 use super::http::{self, Body, GoogleFailure, Method, Request, Transport, CLIENT_REFUSED};
-use super::{sentence, GoogleAuth, GrantedScopes, OAuthClient, SignInEntry, CALENDAR_EVENTS_SCOPE, CALENDAR_LIST_SCOPE, TASKS_SCOPE};
+use super::{sentence, GoogleAuth, GrantedScopes, OAuthClient, SignInEntry, CALENDAR_EVENTS_SCOPE, CALENDAR_LIST_SCOPE, CALENDAR_WRITE_SCOPE, TASKS_SCOPE};
 
 /// A sign-in waits this long for the browser.
 const SIGN_IN_LIMIT: Duration = Duration::from_secs(5 * 60);
@@ -105,7 +105,7 @@ pub(crate) struct Fresh {
 /// Exchanges the refresh token for an access token.
 pub(crate) async fn refresh(transport: &dyn Transport, token_url: &str, client: &OAuthClient, refresh_token: &str) -> Result<Fresh, GoogleFailure> {
     let form = [("client_id", client.id.as_str()), ("client_secret", client.secret.as_str()), ("refresh_token", refresh_token), ("grant_type", "refresh_token")];
-    let reply = transport.send(Request { method: Method::Post, url: token_url.to_string(), bearer: None, body: Body::Form(&form) }).await.map_err(GoogleFailure::Network)?;
+    let reply = transport.send(Request { method: Method::Post, url: token_url.to_string(), bearer: None, body: Body::Form(&form), if_match: None }).await.map_err(GoogleFailure::Network)?;
     if (200..300).contains(&reply.status) {
         let answer: TokenAnswer = serde_json::from_str(&reply.body).map_err(|error| GoogleFailure::Unreadable(error.to_string()))?;
         let token = answer.access_token.filter(|token| !token.is_empty()).ok_or_else(|| GoogleFailure::Unreadable("no access token".to_string()))?;
@@ -126,7 +126,7 @@ pub(crate) async fn refresh(transport: &dyn Transport, token_url: &str, client: 
 /// Ends a sign-in at Google. A token Google no longer knows (400) counts as done.
 pub(crate) async fn revoke(transport: &dyn Transport, revoke_url: &str, refresh_token: &str) -> Result<(), GoogleFailure> {
     let form = [("token", refresh_token)];
-    let reply = transport.send(Request { method: Method::Post, url: revoke_url.to_string(), bearer: None, body: Body::Form(&form) }).await.map_err(GoogleFailure::Network)?;
+    let reply = transport.send(Request { method: Method::Post, url: revoke_url.to_string(), bearer: None, body: Body::Form(&form), if_match: None }).await.map_err(GoogleFailure::Network)?;
     match reply.status {
         200..=299 | 400 => Ok(()),
         status => {
@@ -163,6 +163,8 @@ pub struct GoogleSignIn {
     pub message: Option<String>,
     pub tasks_allowed: bool,
     pub calendar_allowed: bool,
+    /// Adding and changing events on the user's own calendars was allowed.
+    pub calendar_write_allowed: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -190,13 +192,15 @@ pub struct SignIn {
 
 impl SignIn {
     /// Starts a sign-in for Tasks, Calendar or both: the listener waits, and
-    /// `url` is the consent page to open. A sign-in already waiting is
-    /// cancelled. The error is a message for the user.
-    pub async fn start(auth: Arc<GoogleAuth>, tasks: bool, calendar: bool) -> Result<SignIn, String> {
-        SignIn::start_within(auth, tasks, calendar, SIGN_IN_LIMIT).await
+    /// `url` is the consent page to open. `calendar_write` also asks to add
+    /// and change events on the user's own calendars, only together with
+    /// Calendar. A sign-in already waiting is cancelled. The error is a
+    /// message for the user.
+    pub async fn start(auth: Arc<GoogleAuth>, tasks: bool, calendar: bool, calendar_write: bool) -> Result<SignIn, String> {
+        SignIn::start_within(auth, tasks, calendar, calendar_write, SIGN_IN_LIMIT).await
     }
 
-    async fn start_within(auth: Arc<GoogleAuth>, tasks: bool, calendar: bool, limit: Duration) -> Result<SignIn, String> {
+    async fn start_within(auth: Arc<GoogleAuth>, tasks: bool, calendar: bool, calendar_write: bool, limit: Duration) -> Result<SignIn, String> {
         if !tasks && !calendar {
             return Err(TICK_FIRST.to_string());
         }
@@ -213,17 +217,14 @@ impl SignIn {
         let redirect_uri = format!("http://127.0.0.1:{port}");
         let verifier = verifier();
         let state = Uuid::new_v4().to_string();
-        let mut scopes = Vec::new();
-        if tasks {
-            scopes.push(TASKS_SCOPE);
-        }
-        if calendar {
-            scopes.extend([CALENDAR_LIST_SCOPE, CALENDAR_EVENTS_SCOPE]);
-        }
-        let url = consent_url(&auth_url, &client.id, &redirect_uri, &scopes, &challenge(&verifier), &state);
+        let asked = GrantedScopes { tasks, calendar, calendar_write: calendar && calendar_write };
+        let url = consent_url(&auth_url, &client.id, &redirect_uri, &scopes_of(asked), &challenge(&verifier), &state);
         let (id, cancel) = auth.begin_sign_in();
-        diagnostics::info("google", &format!("sign-in started (tasks {}, calendar {})", yes_no(tasks), yes_no(calendar)));
-        Ok(SignIn { auth, id, cancel, listener, url, state, verifier, redirect_uri, client, asked: GrantedScopes { tasks, calendar }, limit })
+        diagnostics::info(
+            "google",
+            &format!("sign-in started (tasks {}, calendar {}, calendar writes {})", yes_no(tasks), yes_no(calendar), yes_no(asked.calendar_write)),
+        );
+        Ok(SignIn { auth, id, cancel, listener, url, state, verifier, redirect_uri, client, asked, limit })
     }
 
     /// The consent page, to open again if the browser lost it.
@@ -262,7 +263,15 @@ impl SignIn {
             Callback::Stray => Outcome::Failed(NOT_THIS_SIGN_IN.to_string()),
         };
         match &outcome {
-            Outcome::Done(signed) => diagnostics::info("google", &format!("sign-in done (tasks {}, calendar {} granted)", yes_no(signed.granted.tasks), yes_no(signed.granted.calendar))),
+            Outcome::Done(signed) => diagnostics::info(
+                "google",
+                &format!(
+                    "sign-in done (tasks {}, calendar {}, calendar writes {} granted)",
+                    yes_no(signed.granted.tasks),
+                    yes_no(signed.granted.calendar),
+                    yes_no(signed.granted.calendar_write)
+                ),
+            ),
             Outcome::Failed(message) => diagnostics::warn("google", &format!("sign-in failed ({})", failure_kind(message))),
             Outcome::Cancelled | Outcome::Superseded => {}
         }
@@ -288,7 +297,7 @@ impl SignIn {
             ("grant_type", "authorization_code"),
             ("code_verifier", self.verifier.as_str()),
         ];
-        let request = Request { method: Method::Post, url: token_url, bearer: None, body: Body::Form(&form) };
+        let request = Request { method: Method::Post, url: token_url, bearer: None, body: Body::Form(&form), if_match: None };
         let reply = match self.auth.transport().send(request).await {
             Ok(reply) => reply,
             Err(_) => return Outcome::Failed(UNREACHABLE.to_string()),
@@ -337,6 +346,23 @@ impl SignIn {
         }
         Outcome::Done(SignedIn { secret, granted })
     }
+}
+
+/// The permissions a sign-in asks for: Tasks, the two read-only ones of
+/// Calendar, and with Calendar the one to write events on the user's own
+/// calendars.
+fn scopes_of(asked: GrantedScopes) -> Vec<&'static str> {
+    let mut scopes = Vec::new();
+    if asked.tasks {
+        scopes.push(TASKS_SCOPE);
+    }
+    if asked.calendar {
+        scopes.extend([CALENDAR_LIST_SCOPE, CALENDAR_EVENTS_SCOPE]);
+        if asked.calendar_write {
+            scopes.push(CALENDAR_WRITE_SCOPE);
+        }
+    }
+    scopes
 }
 
 fn yes_no(value: bool) -> &'static str {
@@ -561,6 +587,61 @@ mod tests {
     }
 
     #[test]
+    fn the_write_permission_is_asked_for_only_with_calendar() {
+        let auth = testing::auth(&testing::store(None), &Arc::new(Script::new()));
+        let scope_of = |tasks: bool, calendar: bool, calendar_write: bool| {
+            let pending = run(SignIn::start(auth.clone(), tasks, calendar, calendar_write)).unwrap();
+            (parameter(pending.url(), "scope"), pending.asked())
+        };
+        let (scope, asked) = scope_of(true, true, true);
+        assert_eq!(scope, format!("{TASKS_SCOPE} {CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE} {CALENDAR_WRITE_SCOPE}"));
+        assert_eq!(asked, GrantedScopes { tasks: true, calendar: true, calendar_write: true });
+        let (scope, asked) = scope_of(false, true, true);
+        assert_eq!(scope, format!("{CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE} {CALENDAR_WRITE_SCOPE}"));
+        assert!(asked.calendar_write);
+        // Calendar ticked, writes not: only the two read-only permissions.
+        let (scope, asked) = scope_of(true, true, false);
+        assert_eq!(scope, format!("{TASKS_SCOPE} {CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE}"));
+        assert!(!asked.calendar_write);
+        // Writes ticked without Calendar: not asked for.
+        let (scope, asked) = scope_of(true, false, true);
+        assert_eq!(scope, TASKS_SCOPE);
+        assert_eq!(asked, GrantedScopes { tasks: true, calendar: false, calendar_write: false });
+        // The consent page asks for it, encoded like the others.
+        let scopes = scopes_of(GrantedScopes { tasks: false, calendar: true, calendar_write: true });
+        let url = consent_url("https://accounts.google.com/o/oauth2/v2/auth", CLIENT_ID, "http://127.0.0.1:1", &scopes, "c", "s");
+        assert!(
+            url.contains(
+                "&scope=https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.calendarlist.readonly%20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events.readonly\
+                 %20https%3A%2F%2Fwww.googleapis.com%2Fauth%2Fcalendar.events.owned&"
+            ),
+            "{url}"
+        );
+        assert!(!auth.status().signing_in);
+    }
+
+    #[test]
+    fn a_sign_in_with_the_write_permission_keeps_it_and_one_without_it_has_none() {
+        let full = format!("{CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE} {CALENDAR_WRITE_SCOPE}");
+        let read_only = format!("{CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE}");
+        // The second: granular consent, the write box left unticked in Google's page.
+        for (granted, write) in [(full, true), (read_only, false)] {
+            let script = Arc::new(Script::new().on(Method::Post, "/token", vec![token_answer(&granted)]));
+            let auth = testing::auth(&testing::store(None), &script);
+            let pending = run(SignIn::start(auth.clone(), false, true, true)).unwrap();
+            let url = pending.url().to_string();
+            let (state, port) = (parameter(&url, "state"), port_of(&url));
+            let browser = std::thread::spawn(move || browser(port, &format!("GET /?state={state}&code=c HTTP/1.1\r\n\r\n")));
+            let Outcome::Done(done) = run(pending.finish()) else { panic!("not signed in") };
+            assert!(browser.join().unwrap().contains(SIGNED_IN_PAGE));
+            assert_eq!(done.granted, GrantedScopes { tasks: false, calendar: true, calendar_write: write });
+            let status = auth.status();
+            assert!(status.calendar_allowed && !status.tasks_allowed);
+            assert_eq!(status.calendar_write_allowed, write);
+        }
+    }
+
+    #[test]
     fn only_a_get_of_the_root_with_a_query_counts() {
         assert_eq!(query_of(b"GET /?state=a&code=b HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n").as_deref(), Some("state=a&code=b"));
         assert_eq!(query_of(b"GET /?x HTTP/1.0\n\n").as_deref(), Some("x"));
@@ -626,7 +707,7 @@ mod tests {
     /// Starts a sign-in, plays the browser with `query` (the state is added
     /// when it has `{state}`), and returns the outcome and the browser's page.
     fn sign_in_with(auth: &Arc<GoogleAuth>, tasks: bool, calendar: bool, query: &str) -> (Outcome, String) {
-        let pending = run(SignIn::start(auth.clone(), tasks, calendar)).unwrap();
+        let pending = run(SignIn::start(auth.clone(), tasks, calendar, false)).unwrap();
         let url = pending.url().to_string();
         let request = format!("GET /?{} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n", query.replace("{state}", &parameter(&url, "state")));
         let port = port_of(&url);
@@ -650,7 +731,7 @@ mod tests {
         // Signed in before, with another refresh token: it is revoked once the new one is kept.
         let store = testing::store(Some(("refresh-old", TASKS_SCOPE)));
         let auth = testing::auth(&store, &script);
-        let pending = run(SignIn::start(auth.clone(), true, true)).unwrap();
+        let pending = run(SignIn::start(auth.clone(), true, true, false)).unwrap();
         assert!(auth.status().signing_in);
         let url = pending.url().to_string();
         assert!(url.starts_with("http://google.test/o/oauth2/v2/auth?client_id=test-client.apps.googleusercontent.com&redirect_uri=http%3A%2F%2F127.0.0.1%3A"));
@@ -671,7 +752,7 @@ mod tests {
         }
         assert!(page.contains(SIGNED_IN_PAGE));
         let Outcome::Done(done) = outcome else { panic!("not signed in") };
-        assert_eq!(done.granted, GrantedScopes { tasks: true, calendar: true });
+        assert_eq!(done.granted, GrantedScopes { tasks: true, calendar: true, calendar_write: false });
 
         let sent = script.sent();
         assert_eq!(sent[0].path, "/token");
@@ -703,7 +784,7 @@ mod tests {
 
         // Another sign-in's answer, or a page guessing the port, is turned away and the wait goes on:
         // the real answer after it still ends the sign-in.
-        let pending = run(SignIn::start(auth.clone(), true, false)).unwrap();
+        let pending = run(SignIn::start(auth.clone(), true, false, false)).unwrap();
         let url = pending.url().to_string();
         let (port, state) = (port_of(&url), parameter(&url, "state"));
         let browser = std::thread::spawn(move || {
@@ -753,32 +834,34 @@ mod tests {
     fn a_sign_in_needs_a_tick_and_a_client_and_can_be_cancelled_replaced_or_run_out_of_time() {
         let script = Arc::new(Script::new());
         let auth = testing::auth(&Arc::new(MemoryStore::default()), &script);
-        assert_eq!(run(SignIn::start(auth.clone(), false, false)).err().as_deref(), Some(TICK_FIRST));
-        assert_eq!(run(SignIn::start(auth.clone(), true, false)).err().as_deref(), Some(CLIENT_FIRST));
+        assert_eq!(run(SignIn::start(auth.clone(), false, false, false)).err().as_deref(), Some(TICK_FIRST));
+        // The write permission alone is not something to sign in for.
+        assert_eq!(run(SignIn::start(auth.clone(), false, false, true)).err().as_deref(), Some(TICK_FIRST));
+        assert_eq!(run(SignIn::start(auth.clone(), true, false, false)).err().as_deref(), Some(CLIENT_FIRST));
 
         let auth = testing::auth(&testing::store(None), &script);
         // Cancelled by the user.
-        let pending = run(SignIn::start(auth.clone(), true, false)).unwrap();
+        let pending = run(SignIn::start(auth.clone(), true, false, false)).unwrap();
         auth.cancel_sign_in();
         assert!(matches!(run(pending.finish()), Outcome::Cancelled));
         assert!(!auth.status().signing_in);
 
         // Replaced by another sign-in: the first ends quietly, the second waits on.
-        let first = run(SignIn::start(auth.clone(), true, false)).unwrap();
-        let second = run(SignIn::start(auth.clone(), false, true)).unwrap();
+        let first = run(SignIn::start(auth.clone(), true, false, false)).unwrap();
+        let second = run(SignIn::start(auth.clone(), false, true, false)).unwrap();
         assert!(matches!(run(first.finish()), Outcome::Superseded));
         assert!(auth.status().signing_in);
         drop(second);
         assert!(!auth.status().signing_in);
 
         // Out of time.
-        let pending = run(SignIn::start_within(auth.clone(), true, false, Duration::from_millis(100))).unwrap();
+        let pending = run(SignIn::start_within(auth.clone(), true, false, false, Duration::from_millis(100))).unwrap();
         assert!(matches!(run(pending.finish()), Outcome::Failed(message) if message == TOO_SLOW));
         assert!(script.sent().is_empty());
 
         // A test run without a stand-in for Google binds and opens nothing.
         let none = Arc::new(GoogleAuth::with_transport(testing::store(None), true, Err(http::NO_MOCK.to_string()), script.clone(), script::QUICK));
-        assert_eq!(run(SignIn::start(none.clone(), true, false)).err().as_deref(), Some("Could not reach Google: this test run has no mock address for Google."));
+        assert_eq!(run(SignIn::start(none.clone(), true, false, false)).err().as_deref(), Some("Could not reach Google: this test run has no mock address for Google."));
         assert!(!none.status().signing_in);
     }
 
@@ -786,7 +869,7 @@ mod tests {
     fn a_silent_connection_or_an_oversized_request_does_not_end_the_wait() {
         let script = Arc::new(Script::new().on(Method::Post, "/token", vec![token_answer(TASKS_SCOPE)]));
         let auth = testing::auth(&testing::store(None), &script);
-        let pending = run(SignIn::start(auth.clone(), true, false)).unwrap();
+        let pending = run(SignIn::start(auth.clone(), true, false, false)).unwrap();
         let url = pending.url().to_string();
         let (state, port) = (parameter(&url, "state"), port_of(&url));
         let browser = std::thread::spawn(move || {

@@ -97,6 +97,12 @@ the top.
   made for trying the cases above, such as an expired sign-in, a refused
   permission and events that are declined or cancelled. Its own credential entries and
   settings folder are separate from the real ones, as the other stand-ins' are.
+  It also takes Calendar writes (add, change and delete an event, with
+  `sendUpdates` checked and logged, and the 403 for a calendar that is not
+  owned or a token without the `calendar.events.owned` scope). `/control/writes`
+  lists the writes it received (`?clear=1` empties the list), and the sign-in
+  mode `calendar-read-only` grants everything asked for except that scope, so
+  the read-only case can be tried.
 - `mock-google-check.mjs` tests the Google stand-in itself.
 - `mock-microsoft.mjs` is a stand-in for Microsoft's sign-in, Microsoft To Do
   and Outlook Calendar (Microsoft Graph), all in one file. Start it with `node

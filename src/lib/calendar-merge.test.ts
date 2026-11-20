@@ -2,8 +2,10 @@ import { describe, expect, it } from "vitest";
 import type { CalendarData, CalendarEvent } from "./backend";
 import { calendarNote, mergeCalendars } from "./calendar-merge";
 
-const event = (key: string, title: string, start: { date?: string; dateTime?: string }): CalendarEvent => ({
+const event = (key: string, title: string, start: { date?: string; dateTime?: string }, editable = false): CalendarEvent => ({
   key,
+  provider: key.startsWith("outlook|") ? "outlook" : "google",
+  editable,
   calendarId: "c",
   calendarName: "C",
   color: null,
@@ -40,6 +42,17 @@ describe("mergeCalendars", () => {
     });
     const titles = mergeCalendars(google, outlook)!.events.map((each) => each.title);
     expect(titles).toEqual(["Outlook 05:00 UTC", "Outlook 07:30 UTC", "Google 10:00"]);
+  });
+
+  it("keeps each event as its engine sent it: Google's may be editable, Outlook's never are", () => {
+    const google = data({ events: [event("g|1", "Mine", { dateTime: "2026-11-16T10:00:00Z" }, true), event("g|2", "Theirs", { dateTime: "2026-11-16T11:00:00Z" })] });
+    const outlook = data({ events: [event("outlook|c|1", "Outlook", { dateTime: "2026-11-16T09:00:00Z" })] });
+    const merged = mergeCalendars(google, outlook)!.events.map((each) => [each.key, each.provider, each.editable]);
+    expect(merged).toEqual([
+      ["outlook|c|1", "outlook", false],
+      ["g|1", "google", true],
+      ["g|2", "google", false],
+    ]);
   });
 
   it("puts all-day events before timed ones on the same day, then by title and key", () => {

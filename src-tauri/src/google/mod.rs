@@ -34,6 +34,9 @@ pub const TASKS_SCOPE: &str = "https://www.googleapis.com/auth/tasks";
 pub const CALENDAR_LIST_SCOPE: &str = "https://www.googleapis.com/auth/calendar.calendarlist.readonly";
 /// The events, read only (what events.list accepts).
 pub const CALENDAR_EVENTS_SCOPE: &str = "https://www.googleapis.com/auth/calendar.events.readonly";
+/// Adding, changing and deleting events on the calendars the user owns (what
+/// events.insert, patch and delete accept); asked for only with the two above.
+pub const CALENDAR_WRITE_SCOPE: &str = "https://www.googleapis.com/auth/calendar.events.owned";
 
 /// Google refused the refresh token: what Settings says until the next sign-in.
 pub const GOOGLE_SIGNED_OUT: &str = "Google signed Tickpane out. Sign in with Google again (Settings → Google). While your Google Cloud app is in Testing, Google does this every 7 days.";
@@ -114,13 +117,17 @@ pub struct GrantedScopes {
     pub tasks: bool,
     /// Both read-only calendar permissions: the list and the events.
     pub calendar: bool,
+    /// Events may be added and changed on the calendars the user owns: the
+    /// write permission, and `calendar` with it.
+    pub calendar_write: bool,
 }
 
 impl GrantedScopes {
     /// From Google's space-separated `scope`.
     pub fn of(scope: &str) -> GrantedScopes {
         let has = |wanted: &str| scope.split_whitespace().any(|each| each == wanted);
-        GrantedScopes { tasks: has(TASKS_SCOPE), calendar: has(CALENDAR_LIST_SCOPE) && has(CALENDAR_EVENTS_SCOPE) }
+        let calendar = has(CALENDAR_LIST_SCOPE) && has(CALENDAR_EVENTS_SCOPE);
+        GrantedScopes { tasks: has(TASKS_SCOPE), calendar, calendar_write: calendar && has(CALENDAR_WRITE_SCOPE) }
     }
 
     /// Of a sign-in entry's text; nothing for one that cannot be read.
@@ -198,6 +205,14 @@ pub struct GoogleStatus {
     pub signed_in: bool,
     pub tasks_allowed: bool,
     pub calendar_allowed: bool,
+    /// Adding and changing events on the user's own calendars was allowed
+    /// too, and the sign-in stands.
+    pub calendar_write_allowed: bool,
+    /// The saved sign-in was granted that permission, also once Google has
+    /// refused the sign-in (`calendar_write_allowed` is then false): Settings
+    /// keeps "Add and change events" ticked for the next sign-in. False once
+    /// the sign-in is removed.
+    pub calendar_write_granted: bool,
     /// A sign-in is waiting for the browser.
     pub signing_in: bool,
     /// Why Google cannot be used now, as a sentence; `None` when nothing.
@@ -318,7 +333,9 @@ impl GoogleAuth {
     pub fn status(&self) -> GoogleStatus {
         let state = self.held();
         let signed_in = is_signed_in(&state);
-        let granted = state.sign_in.as_ref().filter(|_| signed_in).map(|entry| GrantedScopes::of(&entry.scope)).unwrap_or_default();
+        // What the saved sign-in was granted, whether or not Google still takes it.
+        let saved = state.sign_in.as_ref().map(|entry| GrantedScopes::of(&entry.scope)).unwrap_or_default();
+        let granted = if signed_in { saved } else { GrantedScopes::default() };
         let problem = if state.signed_out {
             Some(GOOGLE_SIGNED_OUT.to_string())
         } else if state.client_refused {
@@ -332,6 +349,8 @@ impl GoogleAuth {
             signed_in,
             tasks_allowed: granted.tasks,
             calendar_allowed: granted.calendar,
+            calendar_write_allowed: granted.calendar_write,
+            calendar_write_granted: saved.calendar_write,
             signing_in: state.pending.is_some(),
             problem,
             client_entry: client_entry(self.mock),
@@ -672,6 +691,11 @@ pub(crate) mod testing {
         [TASKS_SCOPE, CALENDAR_LIST_SCOPE, CALENDAR_EVENTS_SCOPE].join(" ")
     }
 
+    /// Those, and the calendar's write permission.
+    pub fn write_scope() -> String {
+        [TASKS_SCOPE, CALENDAR_LIST_SCOPE, CALENDAR_EVENTS_SCOPE, CALENDAR_WRITE_SCOPE].join(" ")
+    }
+
     /// A store with the test client and, given a refresh token, a sign-in with `scope`.
     pub fn store(sign_in: Option<(&str, &str)>) -> Arc<MemoryStore> {
         let store = Arc::new(MemoryStore::default());
@@ -747,12 +771,25 @@ mod tests {
     #[test]
     fn granted_scopes_decide_and_calendar_needs_both_of_its_permissions() {
         let both = GrantedScopes::of(&testing::every_scope());
-        assert_eq!(both, GrantedScopes { tasks: true, calendar: true });
-        assert_eq!(GrantedScopes::of(TASKS_SCOPE), GrantedScopes { tasks: true, calendar: false });
+        assert_eq!(both, GrantedScopes { tasks: true, calendar: true, calendar_write: false });
+        assert_eq!(GrantedScopes::of(TASKS_SCOPE), GrantedScopes { tasks: true, calendar: false, calendar_write: false });
         assert_eq!(GrantedScopes::of(CALENDAR_EVENTS_SCOPE), GrantedScopes::default());
-        assert_eq!(GrantedScopes::of(&format!("{CALENDAR_LIST_SCOPE}  {CALENDAR_EVENTS_SCOPE}")), GrantedScopes { tasks: false, calendar: true });
+        assert_eq!(
+            GrantedScopes::of(&format!("{CALENDAR_LIST_SCOPE}  {CALENDAR_EVENTS_SCOPE}")),
+            GrantedScopes { tasks: false, calendar: true, calendar_write: false }
+        );
+        // Writing events: the write permission with both read permissions, never alone.
+        assert_eq!(GrantedScopes::of(&testing::write_scope()), GrantedScopes { tasks: true, calendar: true, calendar_write: true });
+        assert_eq!(
+            GrantedScopes::of(&format!("{CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE} {CALENDAR_WRITE_SCOPE}")),
+            GrantedScopes { tasks: false, calendar: true, calendar_write: true }
+        );
+        assert_eq!(GrantedScopes::of(CALENDAR_WRITE_SCOPE), GrantedScopes::default());
+        assert_eq!(GrantedScopes::of(&format!("{TASKS_SCOPE} {CALENDAR_EVENTS_SCOPE} {CALENDAR_WRITE_SCOPE}")), GrantedScopes { tasks: true, calendar: false, calendar_write: false });
+        assert!(!GrantedScopes::of(CALENDAR_WRITE_SCOPE).any());
         // A scope only like ours is not ours.
         assert_eq!(GrantedScopes::of("https://www.googleapis.com/auth/tasks.readonly"), GrantedScopes::default());
+        assert!(!GrantedScopes::of(&format!("{CALENDAR_LIST_SCOPE} {CALENDAR_EVENTS_SCOPE} https://www.googleapis.com/auth/calendar.events.owned.readonly")).calendar_write);
         assert!(!GrantedScopes::of_secret("not json").any());
         assert!(GrantedScopes::of_secret(&testing::entry("r", TASKS_SCOPE)).tasks);
     }
@@ -771,7 +808,7 @@ mod tests {
             serde_json::to_value(&status).unwrap(),
             json!({
                 "clientSaved": true, "clientIdHint": CLIENT_ID, "signedIn": true, "tasksAllowed": true, "calendarAllowed": false,
-                "signingIn": false, "problem": null, "clientEntry": "Tickpane (mock API): Google OAuth client",
+                "calendarWriteAllowed": false, "calendarWriteGranted": false, "signingIn": false, "problem": null, "clientEntry": "Tickpane (mock API): Google OAuth client",
                 "tokenEntry": "Tickpane (mock API): Google refresh token", "calendars": []
             })
         );
@@ -854,7 +891,7 @@ mod tests {
         let secret = auth.sign_in_secret().unwrap();
         assert!(matches!(run(auth.access_token(&secret)), Err(ApiError::Unauthorized)));
         let status = auth.status();
-        assert!(!status.signed_in && !status.tasks_allowed && !status.calendar_allowed);
+        assert!(!status.signed_in && !status.tasks_allowed && !status.calendar_allowed && !status.calendar_write_allowed);
         assert_eq!(status.problem.as_deref(), Some(GOOGLE_SIGNED_OUT));
         assert_eq!(told.load(std::sync::atomic::Ordering::SeqCst), 1);
         // No more requests for it; the entry stays until a sign-in replaces it or the user signs out.
@@ -868,6 +905,30 @@ mod tests {
         let status = auth.status();
         assert!(status.signed_in && status.problem.is_none());
         assert_eq!(run(auth.access_token(&auth.sign_in_secret().unwrap())).unwrap(), "fresh");
+    }
+
+    #[test]
+    fn the_write_permission_granted_is_kept_after_google_refuses_the_sign_in_and_goes_with_it() {
+        let script = Arc::new(Script::new().on(Method::Post, "/token", vec![script::oauth(400, "invalid_grant")]));
+        let store = testing::store(Some(("refresh-1", &testing::write_scope())));
+        let auth = testing::auth(&store, &script);
+        let status = auth.status();
+        assert!(status.calendar_write_allowed && status.calendar_write_granted);
+        // Google refuses the sign-in: no longer allowed, but what it was granted is known,
+        // so that signing in again asks for the write permission again.
+        let secret = auth.sign_in_secret().unwrap();
+        assert!(matches!(run(auth.access_token(&secret)), Err(ApiError::Unauthorized)));
+        let status = auth.status();
+        assert!(!status.signed_in && !status.calendar_write_allowed && status.calendar_write_granted);
+        let shown = serde_json::to_value(&status).unwrap();
+        assert_eq!((&shown["calendarWriteAllowed"], &shown["calendarWriteGranted"]), (&json!(false), &json!(true)));
+        // Signed out on this PC: the entry is gone, and so is what it was granted.
+        auth.sign_out_local().unwrap();
+        let status = auth.status();
+        assert!(!status.calendar_write_allowed && !status.calendar_write_granted);
+        // A sign-in without it was not granted it.
+        let read_only = testing::auth(&testing::store(Some(("refresh-2", &testing::every_scope()))), &Arc::new(Script::new()));
+        assert!(!read_only.status().calendar_write_granted);
     }
 
     #[test]
@@ -961,6 +1022,10 @@ mod tests {
             store.secret(sign_in_entry(true)).unwrap(),
             format!(r#"{{"v":1,"refreshToken":"refresh-2","clientId":"{CLIENT_ID}","scope":"{}"}}"#, testing::every_scope())
         );
-        assert!(auth.granted().calendar);
+        assert!(auth.granted().calendar && !auth.granted().calendar_write);
+        // Signed in again with the write permission: the status says so.
+        auth.adopt(SignInEntry { v: 1, refresh_token: "refresh-3".into(), client_id: CLIENT_ID.into(), scope: testing::write_scope() }, None).unwrap();
+        assert!(auth.granted().calendar_write && auth.status().calendar_write_allowed);
+        assert_eq!(serde_json::to_value(auth.status()).unwrap()["calendarWriteAllowed"], true);
     }
 }

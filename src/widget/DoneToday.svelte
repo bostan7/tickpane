@@ -3,8 +3,14 @@
   // completion has its time and, when it can be taken back from here, a
   // Restore button; the backend shows the task again at once and tells
   // Todoist. Esc closes the list (handled by the widget, which layers Esc).
+  // Over it, a strip of the last seven days from the done history kept on
+  // this PC (src/lib/history.ts): a day's button shows that day's list,
+  // which for an earlier day is only to read.
   import { onMount } from "svelte";
+  import type { DoneHistory, SourceKind } from "../lib/backend";
+  import type { Day } from "../lib/dates";
   import type { DoneRow } from "../lib/done";
+  import { barShare, doneHeading, historyRows, nothingDone, streakLabel, weekDayTitle, weekTop, type WeekDay } from "../lib/history";
   import { colorOf, type Project } from "../lib/todoist";
 
   interface Props {
@@ -14,11 +20,29 @@
     note: string | null;
     /** What the service is called. */
     sourceName: string;
+    /** The seven days ending today, oldest first; empty shows no strip. */
+    week?: WeekDay[];
+    /** Days in a row with a completion. */
+    streak?: number;
+    /** The done history, for an earlier day's list. */
+    history?: DoneHistory | null;
+    today: Day;
+    /** The source in use: an earlier completion names its project only when it was made in it. */
+    sourceKind?: SourceKind | null;
     onrestore: (row: DoneRow) => void;
     onclose: () => void;
   }
 
-  let { rows, projects, note, sourceName, onrestore, onclose }: Props = $props();
+  let { rows, projects, note, sourceName, week = [], streak = 0, history = null, today, sourceKind = null, onrestore, onclose }: Props = $props();
+
+  /** The day whose list shows; null is today, which is where it opens. */
+  let selected = $state<Day | null>(null);
+  /** Today, or the chosen day while it is still in the week. */
+  const shown = $derived(selected !== null && selected !== today && week.some((each) => each.day === selected) ? selected : today);
+  const showingToday = $derived(shown === today);
+  const earlier = $derived(showingToday ? [] : historyRows(history, shown, sourceKind));
+  const top = $derived(weekTop(week));
+  const streakText = $derived(streakLabel(streak));
 
   /** Restores asked for, so that a second click does not ask again while the first is on its way. */
   let asked = $state<string[]>([]);
@@ -46,8 +70,8 @@
 
 <section class="done" aria-labelledby="done-title">
   <header class="done-head">
-    <h2 id="done-title">Done today</h2>
-    <span class="count">{rows.length}</span>
+    <h2 id="done-title">{doneHeading(shown, today)}</h2>
+    <span class="count">{showingToday ? rows.length : earlier.length}</span>
     <button class="close" type="button" aria-label="Back to the tasks" title="Back to the tasks (Esc)" bind:this={closeButton} onclick={onclose}>
       <svg width="12" height="12" viewBox="0 0 12 12" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true">
         <path d="M3 3l6 6M9 3l-6 6" />
@@ -55,8 +79,54 @@
     </button>
   </header>
 
-  {#if rows.length === 0}
-    <p class="empty">Nothing completed yet today.</p>
+  {#if week.length > 0}
+    <div class="week" role="group" aria-label="The last seven days">
+      {#each week as each (each.day)}
+        {@const share = barShare(each.count, top)}
+        <button
+          class="day"
+          class:today={each.isToday}
+          type="button"
+          aria-pressed={each.day === shown}
+          aria-label={weekDayTitle(each)}
+          title={weekDayTitle(each)}
+          onclick={() => (selected = each.day)}
+        >
+          <span class="bar" aria-hidden="true"><span class="fill" style:height={each.count > 0 ? `max(2px, ${share * 100}%)` : "0"}></span></span>
+          <span class="day-count" class:none={each.count === 0} aria-hidden="true">{each.count}</span>
+          <span class="letter" aria-hidden="true">{each.letter}</span>
+        </button>
+      {/each}
+    </div>
+    {#if streakText}<p class="streak">{streakText}</p>{/if}
+  {/if}
+
+  {#if !showingToday}
+    <!-- An earlier day, from the history on this PC: to read, not to restore. -->
+    {#if earlier.length === 0}
+      <p class="empty">{nothingDone(shown, today)}</p>
+    {:else}
+      <ul class="done-rows">
+        {#each earlier as row (row.key)}
+          {@const project = projectOf(row.projectId)}
+          <li class="done-row">
+            <svg class="mark" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="8" cy="8" r="6.2" />
+              <path d="M5.3 8.2l1.8 1.8 3.6-3.9" />
+            </svg>
+            <span class="text">
+              <span class="name" title={row.name}>{row.name}</span>
+              <span class="meta">
+                <span class="time">{row.time}</span>
+                {#if project}<span class="dot" style:background={colorOf(project.color)}></span><span class="project">{project.name}</span>{/if}
+              </span>
+            </span>
+          </li>
+        {/each}
+      </ul>
+    {/if}
+  {:else if rows.length === 0}
+    <p class="empty">{nothingDone(today, today)}</p>
   {:else}
     <ul class="done-rows">
       {#each rows as row (row.key)}
@@ -84,7 +154,7 @@
     </ul>
   {/if}
 
-  {#if note}<p class="note">{note}</p>{/if}
+  {#if note && showingToday}<p class="note">{note}</p>{/if}
 </section>
 
 <style>
@@ -240,7 +310,80 @@
     color: var(--warn);
   }
 
+  /* The last seven days: a bar each, scaled to the week's highest count. */
+  .week {
+    display: grid;
+    grid-template-columns: repeat(7, minmax(0, 1fr));
+    gap: 4px;
+    margin: 2px 0 4px;
+  }
+
+  .day {
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    gap: 2px;
+    min-width: 0;
+    padding: 4px 0 3px;
+    border: 0;
+    border-radius: var(--radius-control);
+    background: transparent;
+    font-size: var(--text-size-caption);
+    line-height: 1.15;
+    color: var(--text-3);
+    cursor: default;
+    transition:
+      background-color 120ms ease,
+      color 120ms ease;
+  }
+
+  .day:hover {
+    background: var(--fill-hover);
+    color: var(--text-2);
+  }
+
+  .day[aria-pressed="true"] {
+    background: var(--fill-active);
+    color: var(--text);
+  }
+
+  .bar {
+    display: flex;
+    align-items: flex-end;
+    width: 8px;
+    height: var(--week-bar-height);
+    overflow: hidden;
+    border-radius: 3px;
+    background: var(--week-bar-track);
+  }
+
+  .fill {
+    width: 100%;
+    border-radius: 3px;
+    background: var(--week-bar);
+  }
+
+  .day-count {
+    font-variant-numeric: tabular-nums;
+  }
+
+  .day-count.none {
+    opacity: 0.6;
+  }
+
+  .today .letter {
+    font-weight: 600;
+  }
+
+  .streak {
+    margin: 0 0 4px;
+    font-size: var(--text-size-caption);
+    color: var(--text-2);
+    text-align: center;
+  }
+
   .close:focus-visible,
+  .day:focus-visible,
   .restore:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;

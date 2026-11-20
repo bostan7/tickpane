@@ -389,7 +389,9 @@ fn a_calendar_s_colour_is_its_hex_colour_with_or_without_the_hash_else_its_named
     }
     assert_eq!(default_calendar(&known), Some("g"));
     let infos = infos(&known, &["c".to_string()]);
-    assert_eq!(serde_json::to_value(&infos[2]).unwrap(), json!({ "id": "c", "name": "C", "color": "#70ad47", "primary": false, "chosen": true }));
+    assert_eq!(serde_json::to_value(&infos[2]).unwrap(), json!({ "id": "c", "name": "C", "color": "#70ad47", "primary": false, "chosen": true, "writable": false }));
+    // Tickpane adds no events to an Outlook calendar.
+    assert!(infos.iter().all(|info| !info.writable));
     assert!(!infos[0].chosen && infos[6].primary);
 }
 
@@ -446,10 +448,13 @@ fn an_event_on_two_chosen_calendars_shows_once_and_the_default_calendar_s_copy_w
     assert_eq!((events[1].calendar_name.as_str(), events[1].color.as_deref()), ("Outlook Calendar", None));
     assert_eq!(events[3].color.as_deref(), Some("#f83a22"));
     assert!(events[2].has_link && !events[0].has_link);
+    // Every Outlook event is Outlook's and read-only, and its key says so to the calendar engine's writes.
+    assert!(events.iter().all(|event| event.provider == CalendarProvider::Outlook && !event.editable));
+    assert!(events.iter().all(|event| CalendarProvider::of_key(&event.key) == CalendarProvider::Outlook));
     assert_eq!(
         serde_json::to_value(&events[0]).unwrap(),
         json!({
-            "key": format!("outlook|{DEFAULT}|day"), "calendarId": DEFAULT, "calendarName": "Calendar", "color": "#0078d4", "title": "day",
+            "key": format!("outlook|{DEFAULT}|day"), "provider": "outlook", "editable": false, "calendarId": DEFAULT, "calendarName": "Calendar", "color": "#0078d4", "title": "day",
             "start": { "date": "2026-11-12", "dateTime": null, "timeZone": null }, "end": { "date": "2026-11-13", "dateTime": null, "timeZone": null },
             "allDay": true, "location": null, "description": null, "recurring": false, "tentative": false, "hasLink": false
         })
@@ -1003,9 +1008,9 @@ fn settings_reads_the_list_now_and_is_told_what_stands_in_the_way() {
     assert_eq!(
         serde_json::to_value(&infos).unwrap(),
         json!([
-            { "id": WORK, "name": "Work calendar", "color": "#f83a22", "primary": false, "chosen": false },
-            { "id": DEFAULT, "name": "Calendar", "color": "#0078d4", "primary": true, "chosen": true },
-            { "id": BIRTHDAYS, "name": "Birthdays", "color": "#70ad47", "primary": false, "chosen": false }
+            { "id": WORK, "name": "Work calendar", "color": "#f83a22", "primary": false, "chosen": false, "writable": false },
+            { "id": DEFAULT, "name": "Calendar", "color": "#0078d4", "primary": true, "chosen": true, "writable": false },
+            { "id": BIRTHDAYS, "name": "Birthdays", "color": "#70ad47", "primary": false, "chosen": false, "writable": false }
         ])
     );
     let infos = run(rig.engine().calendars(rig.handle())).unwrap();

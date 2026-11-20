@@ -105,6 +105,13 @@ export interface GoogleStatus {
   tasksAllowed: boolean;
   /** Google Calendar (both read-only permissions) was allowed at sign-in. */
   calendarAllowed: boolean;
+  /** Adding and changing events on the user's own calendars (calendar.events.owned) was allowed too. */
+  calendarWriteAllowed: boolean;
+  /**
+   * The saved sign-in has that permission, also once Google has refused the
+   * sign-in (`calendarWriteAllowed` is then false): signing in again asks for it again.
+   */
+  calendarWriteGranted: boolean;
   /** A sign-in is waiting for the browser. */
   signingIn: boolean;
   /** Why Google cannot be used now, as a sentence (signed out by Google, client refused); null when nothing. */
@@ -157,6 +164,8 @@ export interface GoogleSignIn {
   message: string | null;
   tasksAllowed: boolean;
   calendarAllowed: boolean;
+  /** Adding and changing events on the user's own calendars was allowed. */
+  calendarWriteAllowed: boolean;
 }
 
 /** One of the user's Google calendars. Mirrors `CalendarInfo` in src-tauri/src/google/calendar.rs. */
@@ -169,7 +178,12 @@ export interface CalendarInfo {
   primary: boolean;
   /** Chosen for the widget. */
   chosen: boolean;
+  /** Tickpane may add and change events on it now: a calendar the user owns, and the write permission granted. */
+  writable: boolean;
 }
+
+/** Which service an event comes from. Mirrors `CalendarProvider` in src-tauri/src/google/calendar.rs. */
+export type CalendarProvider = "google" | "outlook";
 
 /** A start or end as Google gives it: `date` for an all-day event, else `dateTime` with its offset. */
 export interface EventTime {
@@ -178,10 +192,17 @@ export interface EventTime {
   timeZone: string | null;
 }
 
-/** A calendar event the widget shows, read-only. Mirrors `CalendarEvent` in src-tauri/src/google/calendar.rs. */
+/** A calendar event the widget shows. Mirrors `CalendarEvent` in src-tauri/src/google/calendar.rs. */
 export interface CalendarEvent {
-  /** "<calendarId>|<eventId>"; what `openEvent` takes. */
+  /** Opaque: what `openEvent`, `changeEvent` and `deleteEvent` take. Google's are "<calendarId>|<eventId>", Outlook's start with "outlook|". */
   key: string;
+  provider: CalendarProvider;
+  /**
+   * Tickpane may change it: a Google event of the user's own, without guests,
+   * on a calendar they own, with the write permission granted. False for
+   * everything else, Outlook events included.
+   */
+  editable: boolean;
   calendarId: string;
   calendarName: string;
   /** Its calendar's colour, "#rrggbb", or null. */
@@ -199,7 +220,7 @@ export interface CalendarEvent {
   recurring: boolean;
   /** Not confirmed, or the user answered "maybe". */
   tentative: boolean;
-  /** "Open in Google Calendar" can open it. */
+  /** "Open in Google Calendar" (or "Open in Outlook") can open it. */
   hasLink: boolean;
 }
 
@@ -305,6 +326,10 @@ export interface UiState {
   reminderLead: number;
   /** Why reminders cannot show, when Windows will not show them. */
   reminderNote: string | null;
+  /** A quiet notification once a day saying what the day holds. */
+  morningSummary: boolean;
+  /** When it comes, in minutes after midnight (480 is 08:00). */
+  morningSummaryMinutes: number;
   /** What the tray tooltip says is due; null while there is nothing to count. */
   counts: DueCounts | null;
   /** Set when the settings file could not be read at startup, until it is dismissed. */
@@ -427,6 +452,8 @@ export interface DoneToday {
   staleSince: number | null;
   /** False until Todoist has been asked once: there is no count to show yet. */
   ready: boolean;
+  /** The source the list was read for. */
+  sourceKind?: SourceKind;
 }
 
 /**
@@ -571,6 +598,58 @@ export const setReminderLead = (minutes: number) => invoke<void>("set_reminder_l
 export const testReminder = () => invoke<void>("test_reminder");
 /** Asks Windows again whether it shows Tickpane's notifications; a change comes with the next UI state. */
 export const checkReminders = () => invoke<void>("check_reminders");
+
+// The morning summary (milestone 15). Mirrors src-tauri/src/summary.rs.
+
+/** What today holds, as the page reads it, for the morning summary. */
+export interface DaySummary {
+  /** The page's today, "YYYY-MM-DD". */
+  day: string;
+  /** Tasks due today (the Today view's today, not the overdue ones). */
+  tasks: number;
+  overdue: number;
+  /** Calendar events on that day, all-day ones included. */
+  events: number;
+  /** At most four short lines in the day's order, such as "09:00 Stand-up" or "Buy milk". */
+  items: string[];
+}
+/**
+ * Today's summary, for the backend to show at the set time, and when the tasks
+ * it was read from were synced. `null` with a sync time keeps the summary sent
+ * last; `null` with no sync time (no source connected, nothing read yet)
+ * forgets it, so that no summary of a source no longer in use is shown.
+ */
+export const setDaySummary = (summary: DaySummary | null, syncedAt: number | null) =>
+  invoke<void>("set_day_summary", { summary, syncedAt });
+/** Switches the morning summary on or off and sets its time, in minutes after midnight. */
+export const setMorningSummary = (enabled: boolean, minutes: number) => invoke<void>("set_morning_summary", { enabled, minutes });
+/** Shows the morning summary now, for a try. */
+export const testMorningSummary = () => invoke<void>("test_morning_summary");
+
+// Done history (milestone 15): what was completed each day, kept on this PC
+// only from what Done today reads. Mirrors src-tauri/src/history.rs.
+
+/** One completion as the history keeps it. */
+export interface HistoryEntry {
+  /** The source it was completed in. */
+  source: SourceKind;
+  /** As `DoneEntry.key`. */
+  key: string;
+  id: string;
+  content: string;
+  projectId: string | null;
+  /** Unix milliseconds. */
+  completedAt: number;
+}
+export interface DoneHistory {
+  /** The completions of the last 14 days, newest first. */
+  entries: HistoryEntry[];
+  /** Older days by count only, oldest first. */
+  counts: { day: string; count: number }[];
+}
+export const getDoneHistory = () => invoke<DoneHistory>("get_done_history");
+/** Forgets the whole history on this PC. */
+export const clearDoneHistory = () => invoke<void>("clear_done_history");
 
 export const setView = (view: View) => invoke<void>("set_view", { view });
 export const setGroupCollapsed = (group: string, collapsed: boolean) =>
@@ -750,7 +829,8 @@ export const googleForgetClient = () => invoke<void>("google_forget_client");
  * to the address of Google's page, to offer opening it again. How it ends
  * comes as `onGoogleSignIn`. Rejects with a message for the user.
  */
-export const googleSignIn = (tasks: boolean, calendar: boolean) => invoke<string>("google_sign_in", { tasks, calendar });
+export const googleSignIn = (tasks: boolean, calendar: boolean, calendarWrite = false) =>
+  invoke<string>("google_sign_in", { tasks, calendar, calendarWrite: calendar && calendarWrite });
 /** Stops a sign-in that is waiting for the browser. */
 export const googleCancelSignIn = () => invoke<void>("google_cancel_sign_in");
 /**
@@ -783,6 +863,30 @@ export const microsoftCalendars = () => invoke<CalendarInfo[]>("microsoft_calend
 export const setMicrosoftCalendars = (ids: string[]) => invoke<void>("set_microsoft_calendars", { ids });
 /** Outlook's events and how reading them goes; merged with Google's by the page. */
 export const getOutlookCalendarEvents = () => invoke<CalendarData>("get_outlook_calendar_events");
+// Changing Google Calendar events (milestone 15). Never sends invitations or
+// updates to guests; only `editable` events, and only on calendars the user owns.
+
+/** A new event. All-day when `start.date` is set (with `end.date` the day after its last day), else timed. */
+export interface NewEvent {
+  calendarId: string;
+  title: string;
+  start: EventTime;
+  end: EventTime;
+}
+/** A change to one event. Fields left out stay as they are; `start` and `end` come together. */
+export interface EventEdit {
+  title?: string;
+  start?: EventTime;
+  end?: EventTime;
+}
+/** The calendars an event can be added to: chosen for the widget, owned, the write permission granted. Primary first. */
+export const getEventCalendars = () => invoke<CalendarInfo[]>("get_event_calendars");
+/** Adds an event; resolves to it as the widget shows it. Rejects with a message for the user. */
+export const addEvent = (event: NewEvent) => invoke<CalendarEvent>("add_event", { event });
+/** Changes an event (one occurrence of a repeating one); resolves to it as it is now. Rejects with a message for the user. */
+export const changeEvent = (key: string, edit: EventEdit) => invoke<CalendarEvent>("change_event", { key, edit });
+/** Deletes an event (cancels one occurrence of a repeating one). Rejects with a message for the user. */
+export const deleteEvent = (key: string) => invoke<void>("delete_event", { key });
 
 // The focus task and its timer: kept on this PC only, never in the service.
 // Mirrors src-tauri/src/focus.rs.
@@ -874,6 +978,8 @@ export const onOutlookCalendarEvents = on<CalendarData>("outlook-calendar-events
 export const onCalendarEvents = on<CalendarData>("calendar-events");
 /** The focus task or its timer has changed: from a command, or because a phase ended. */
 export const onFocusChanged = on<FocusState>("focus-changed");
+/** The done history has changed. */
+export const onDoneHistory = on<DoneHistory>("done-history");
 /**
  * The quick-add popup is on screen. `focused` is false when it does not have
  * the keyboard: Windows would not hand it over, or the popup came back by

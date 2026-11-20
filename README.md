@@ -85,12 +85,28 @@
   </tr>
 </table>
 
-Also: five views (Today, Upcoming, All projects, a project, a Todoist filter),
+Also: six views (Today, Timeline, Upcoming, All projects, a project, a Todoist
+filter),
 reschedule and edit in place, drag a task to another day, move everything
 overdue to today in one go, search every task (offline too), a focus task with
 a timer, full keyboard control while peeking, and an offline copy when the
 internet drops.
 
+- **Timeline.** Today on one time axis: your events and your tasks with a time,
+  in order, with the free time between them and a line for now. All-day items
+  and overdue tasks sit above it. Every task action works there as it does in
+  Today.
+- **Morning summary.** One quiet notification a day, at a time you choose, such
+  as "Today: 4 tasks, 2 events". It is made on your PC. You can switch it off.
+- **Done history.** A strip of the last seven days over Done today, a click on
+  a day to see what you finished, and a streak of days in a row. It is kept on
+  this PC only.
+- **Add and change calendar events.** Add an event from the add box or quick
+  add, change, move or delete it from its details, drag it to another day, or
+  block time for a task. Tickpane changes only your own events without guests,
+  on calendars you own, and never sends an invitation or an update. Leave one
+  box unticked at sign-in and the calendar stays read only. Outlook events are
+  always read only.
 - **Changes made offline are kept.** Tick, add or edit a task with no internet
   and it shows at once, with a small clock and "2 waiting to send" at the
   bottom. Everything is sent in order when your service is back, even after a
@@ -142,8 +158,8 @@ in the [install guide](docs/install.md).
 | **Google Tasks** | Your task lists, notes and subtasks | [Sign in with your own Google client](docs/sources.md#using-google-tasks-and-calendar) |
 | **Microsoft To Do** | Your To Do lists, due dates, Important, notes and steps | [Sign in with your own Microsoft app registration](docs/sources.md#using-microsoft-to-do-and-outlook) |
 | **On this PC** (Markdown notes) | The `- [ ]` tasks in a text file, `Documents\Tickpane\Tickpane.md`, made for you in one click, or in any folder of notes, such as an Obsidian vault, in the Tasks plugin's format. **No account** | [Keep my tasks on this PC](docs/markdown.md#keeping-your-tasks-on-this-pc), or choose another folder (try a copy first) |
-| **Google Calendar** | Today's and the week's events beside your tasks, read only | Same Google sign-in |
-| **Outlook Calendar** | Your Outlook events beside your tasks, read only | Same Microsoft sign-in |
+| **Google Calendar** | Today's and the week's events beside your tasks, and the Timeline. You can add and change your own events without guests, if you allow it at sign-in; everything else is read only | Same Google sign-in |
+| **Outlook Calendar** | Your Outlook events beside your tasks and in the Timeline, read only | Same Microsoft sign-in |
 
 One task source at a time; switch in Settings. "On this PC" has dates only (no
 times of day) and no calendar of its own; see its
@@ -184,8 +200,9 @@ Both hotkeys can be changed or switched off in Settings.
 - [Installing, updating and uninstalling](docs/install.md)
 - [Sources: Todoist, Notion, Google and Microsoft](docs/sources.md)
 - [On this PC: Markdown notes and Obsidian](docs/markdown.md)
-- [Using Tickpane](docs/using.md): the widget, views, tasks, moving tasks, search,
-  focus and timer, done today, quick add, peeking, reminders
+- [Using Tickpane](docs/using.md): the widget, views, the Timeline, tasks,
+  calendar events, moving tasks, search, focus and timer, done today and the
+  week, quick add, peeking, reminders
 - [Settings and hotkeys](docs/settings.md)
 - [Making a skin](docs/skins.md)
 - [Where your data is kept](docs/data-and-privacy.md)
@@ -195,7 +212,8 @@ Both hotkeys can be changed or switched off in Settings.
 ## Privacy
 
 Tickpane sends nothing anywhere except to the service you chose: Todoist,
-Notion, Google or Microsoft. With "On this PC", nothing leaves your PC (unless you keep the
+Notion, Google or Microsoft (and the calendar events you add or change go to Google
+Calendar). With "On this PC", nothing leaves your PC (unless you keep the
 folder in OneDrive or Dropbox), and no account or internet is needed. Tokens live in
 Windows Credential Manager, never in a file.
 Tickpane has no accounts of its own, no analytics and no telemetry.

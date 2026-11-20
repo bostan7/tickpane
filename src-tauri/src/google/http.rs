@@ -12,7 +12,7 @@
 
 use std::time::Duration;
 
-use reqwest::header::{DATE, RETRY_AFTER};
+use reqwest::header::{DATE, IF_MATCH, RETRY_AFTER};
 use serde_json::Value;
 
 use super::GoogleAuth;
@@ -35,6 +35,8 @@ pub enum Method {
     Get,
     Post,
     Patch,
+    /// Google answers 204 with an empty body, which `call` takes as `Null`.
+    Delete,
 }
 
 /// What a request carries besides its address.
@@ -53,6 +55,10 @@ pub struct Request<'a> {
     /// The access token, for the APIs; none for the OAuth endpoints.
     pub bearer: Option<&'a str>,
     pub body: Body<'a>,
+    /// An `If-Match` header: the etag the resource must still have, for a
+    /// change of an event. None for every other request, which then goes out
+    /// exactly as before.
+    pub if_match: Option<&'a str>,
 }
 
 /// What came back for one request.
@@ -99,11 +105,15 @@ impl Transport for Http {
                 Method::Get => self.http.get(&request.url),
                 Method::Post => self.http.post(&request.url),
                 Method::Patch => self.http.patch(&request.url),
+                Method::Delete => self.http.delete(&request.url),
             };
             let mut builder = match request.bearer {
                 Some(token) => builder.bearer_auth(token),
                 None => builder,
             };
+            if let Some(etag) = request.if_match {
+                builder = builder.header(IF_MATCH, etag);
+            }
             builder = match request.body {
                 Body::Empty => builder,
                 // Also sets Content-Type: application/json.
@@ -229,6 +239,11 @@ impl GoogleFailure {
             _ => None,
         }
     }
+
+    /// A 403 for want of a permission the sign-in did not grant.
+    pub fn is_scope_refusal(&self) -> bool {
+        matches!(self, GoogleFailure::Status { status: 403, reason, message } if not_allowed(reason, message))
+    }
 }
 
 /// What must be done when an API was left out of the sign-in.
@@ -292,12 +307,27 @@ pub fn oauth_error(body: &str) -> String {
 /// follows the API's base (`…/tasks/v1/`, `…/calendar/v3/`); every id in it
 /// must have gone through `segment` or `query_value`.
 pub async fn call(auth: &GoogleAuth, secret: &str, api: Api, method: Method, path_and_query: &str, body: Option<Value>) -> Result<Answer, GoogleFailure> {
+    call_matching(auth, secret, api, method, path_and_query, body, None).await
+}
+
+/// As `call`, with `If-Match: <if_match>` when one is given: Google then
+/// changes the resource only while its etag is still that one, and answers
+/// 412 otherwise. Every try (after a 401, after a limit) carries it.
+pub async fn call_matching(
+    auth: &GoogleAuth,
+    secret: &str,
+    api: Api,
+    method: Method,
+    path_and_query: &str,
+    body: Option<Value>,
+    if_match: Option<&str>,
+) -> Result<Answer, GoogleFailure> {
     let base = auth.api_base(api)?;
     let url = format!("{base}{path_and_query}");
     let (mut refreshed, mut retries) = (false, 0);
     loop {
         let token = auth.access(secret).await?;
-        let request = Request { method, url: url.clone(), bearer: Some(&token), body: body.as_ref().map_or(Body::Empty, Body::Json) };
+        let request = Request { method, url: url.clone(), bearer: Some(&token), body: body.as_ref().map_or(Body::Empty, Body::Json), if_match };
         let reply = auth.transport().send(request).await.map_err(GoogleFailure::Network)?;
         if (200..300).contains(&reply.status) {
             let parsed = if reply.body.trim().is_empty() { Ok(Value::Null) } else { serde_json::from_str(&reply.body) };
@@ -395,6 +425,8 @@ pub mod script {
         pub bearer: Option<String>,
         pub json: Option<Value>,
         pub form: Vec<(String, String)>,
+        /// The `If-Match` header, when the request had one.
+        pub if_match: Option<String>,
     }
 
     impl Sent {
@@ -451,7 +483,14 @@ pub mod script {
                 Body::Json(body) => (Some(body.clone()), Vec::new()),
                 Body::Form(form) => (None, form.iter().map(|(key, value)| (key.to_string(), value.to_string())).collect()),
             };
-            self.sent.lock().unwrap().push(Sent { method: request.method, path: path.clone(), bearer: request.bearer.map(str::to_string), json, form });
+            self.sent.lock().unwrap().push(Sent {
+                method: request.method,
+                path: path.clone(),
+                bearer: request.bearer.map(str::to_string),
+                json,
+                form,
+                if_match: request.if_match.map(str::to_string),
+            });
             let bare = path.split('?').next().unwrap_or(&path).to_string();
             let mut routes = self.routes.lock().unwrap();
             let reply = match routes.iter_mut().find(|route| route.method == request.method && route.path == bare) {
@@ -465,6 +504,11 @@ pub mod script {
 
     pub fn ok(body: Value) -> Reply {
         Reply { status: 200, retry_after: None, date: None, body: body.to_string() }
+    }
+
+    /// A success without a body, as Google answers a delete.
+    pub fn empty(status: u16) -> Reply {
+        Reply { status, retry_after: None, date: None, body: String::new() }
     }
 
     pub fn dated(reply: Reply, date: &str) -> Reply {
@@ -533,6 +577,63 @@ mod tests {
         assert!(matches!(status(403, "accessNotConfigured", "").into_api(Api::Calendar), ApiError::Setup(message) if message.contains("Google Calendar API")));
         // Any other refusal is that request's.
         assert!(matches!(status(403, "forbidden", "Forbidden").into_api(Api::Tasks), ApiError::Rejected { status: 403, .. }));
+
+        // A refusal for want of a permission, told from the others.
+        assert!(status(403, "insufficientPermissions", "Insufficient Permission").is_scope_refusal());
+        assert!(status(403, "ACCESS_TOKEN_SCOPE_INSUFFICIENT", "x").is_scope_refusal());
+        assert!(status(403, "PERMISSION_DENIED", "Request had insufficient authentication scopes.").is_scope_refusal());
+        assert!(!status(403, "PERMISSION_DENIED", "The caller does not have permission").is_scope_refusal());
+        assert!(!status(403, "forbidden", "You need to have writer access to this calendar.").is_scope_refusal());
+        assert!(!status(401, "insufficientPermissions", "x").is_scope_refusal());
+        assert!(!GoogleFailure::Network("no connection".into()).is_scope_refusal());
+    }
+
+    #[test]
+    fn a_delete_s_empty_answer_is_a_success() {
+        use crate::google::http::script::{self, Script};
+        use crate::google::testing;
+        use std::sync::Arc;
+
+        let script = Arc::new(Script::new().on(Method::Post, "/token", vec![script::access("a")]).on(Method::Delete, "/calendar/v3/calendars/c/events/e", vec![script::empty(204)]));
+        let auth = testing::auth(&testing::store(Some(("refresh-1", &testing::write_scope()))), &script);
+        let secret = auth.sign_in_secret().unwrap();
+        let answer = tauri::async_runtime::block_on(call(&auth, &secret, Api::Calendar, Method::Delete, "calendars/c/events/e?sendUpdates=none", None)).unwrap();
+        assert_eq!((answer.status, answer.body), (204, Value::Null));
+        let sent = script.sent();
+        assert_eq!((sent[1].method, sent[1].path.as_str(), sent[1].json.as_ref()), (Method::Delete, "/calendar/v3/calendars/c/events/e?sendUpdates=none", None));
+        assert_eq!(sent[1].bearer.as_deref(), Some("a"));
+    }
+
+    #[test]
+    fn only_a_matching_call_sends_if_match_and_every_try_of_it_does() {
+        use crate::google::http::script::{self, Script};
+        use crate::google::testing;
+        use std::sync::Arc;
+
+        const ONE: &str = "/calendar/v3/calendars/c/events/e";
+        let script = Arc::new(
+            Script::new()
+                .on(Method::Post, "/token", vec![script::access("a"), script::access("b")])
+                .on(Method::Patch, ONE, vec![script::error(401, "authError", "Invalid Credentials"), script::ok(json!({ "id": "e" })), script::error(412, "conditionNotMet", "Precondition Failed")])
+                .on(Method::Get, "/calendar/v3/users/me/calendarList", vec![script::ok(json!({ "items": [] }))]),
+        );
+        let auth = testing::auth(&testing::store(Some(("refresh-1", &testing::write_scope()))), &script);
+        let secret = auth.sign_in_secret().unwrap();
+        fn run<T>(future: impl std::future::Future<Output = T>) -> T {
+            tauri::async_runtime::block_on(future)
+        }
+        // Sent again after the 401 with the fresh token, and with the same etag.
+        run(call_matching(&auth, &secret, Api::Calendar, Method::Patch, "calendars/c/events/e?sendUpdates=none", Some(json!({ "summary": "x" })), Some("\"3181\""))).unwrap();
+        // Google's answer when the etag is no longer the event's.
+        let refused = run(call_matching(&auth, &secret, Api::Calendar, Method::Patch, "calendars/c/events/e?sendUpdates=none", Some(json!({ "summary": "y" })), Some("\"3181\""))).unwrap_err();
+        assert_eq!(refused.status(), Some(412));
+        // An ordinary call has none.
+        run(call(&auth, &secret, Api::Calendar, Method::Get, "users/me/calendarList", None)).unwrap();
+        let sent: Vec<(Method, Option<String>, Option<String>)> =
+            script.sent().into_iter().filter(|each| each.path != "/token").map(|each| (each.method, each.bearer, each.if_match)).collect();
+        let (etag, a, b) = (Some("\"3181\"".to_string()), Some("a".to_string()), Some("b".to_string()));
+        assert_eq!(sent, [(Method::Patch, a, etag.clone()), (Method::Patch, b.clone(), etag.clone()), (Method::Patch, b.clone(), etag), (Method::Get, b, None)]);
+        assert!(script.sent().iter().filter(|each| each.path == "/token").all(|each| each.if_match.is_none()));
     }
 
     #[test]

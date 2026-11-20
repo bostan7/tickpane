@@ -92,9 +92,15 @@ describe("capabilities of the source", () => {
 
 describe("the view to show", () => {
   it("keeps every view Todoist has", () => {
-    for (const view of [{ kind: "today" }, { kind: "project", projectId: "p" }, { kind: "filter", query: "p1" }, { kind: "projects" }] as const) {
+    for (const view of [{ kind: "today" }, { kind: "day" }, { kind: "project", projectId: "p" }, { kind: "filter", query: "p1" }, { kind: "projects" }] as const) {
       expect(effectiveView(view, TODOIST_CAPABILITIES)).toBe(view);
     }
+  });
+
+  it("keeps the Timeline for every source, with times of day or without", () => {
+    const day = { kind: "day" } as const;
+    expect(effectiveView(day, NOTION)).toBe(day);
+    expect(effectiveView(day, { ...NOTION, timesOfDay: false })).toBe(day);
   });
 
   it("turns a saved filter into Today where there are no filters", () => {

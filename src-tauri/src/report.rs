@@ -304,6 +304,7 @@ fn settings_text(settings: &Settings) -> String {
 fn view_word(view: &View) -> &'static str {
     match view {
         View::Today => "today",
+        View::Day => "timeline",
         View::Upcoming => "upcoming",
         View::Projects => "projects",
         View::Project { .. } => "project view",

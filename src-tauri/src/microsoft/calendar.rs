@@ -37,7 +37,7 @@ use super::todo::page_of;
 use super::{sentence, Account, MicrosoftAuth, MICROSOFT_SIGNED_OUT};
 use crate::calendar::{CalendarData, CalendarState};
 use crate::diagnostics;
-use crate::google::calendar::{self as google_calendar, CalendarEvent, CalendarInfo, EventTime};
+use crate::google::calendar::{self as google_calendar, CalendarEvent, CalendarInfo, CalendarProvider, EventTime};
 use crate::google::http::query_value;
 use crate::links;
 use crate::markdown::clock;
@@ -165,6 +165,8 @@ fn infos(calendars: &[KnownCalendar], chosen: &[String]) -> Vec<CalendarInfo> {
             color: calendar.color.clone(),
             primary: calendar.primary,
             chosen: chosen.contains(&calendar.id),
+            // Outlook's calendars are only read: Tickpane adds no events to them.
+            writable: false,
         })
         .collect()
 }
@@ -482,10 +484,14 @@ fn event_key(calendar_id: &str, event_id: &str) -> String {
 }
 
 /// An event as the pages show it. Every `CalendarEvent` of Outlook is made
-/// here and nowhere else.
+/// here and nowhere else: provider Outlook, never editable (Tickpane only
+/// reads Outlook; the calendar engine's writes refuse its `outlook|` keys).
 fn shown(calendar_id: &str, calendar: Option<&KnownCalendar>, event: &StoredEvent) -> CalendarEvent {
     CalendarEvent {
         key: event_key(calendar_id, &event.id),
+        provider: CalendarProvider::Outlook,
+        // Outlook's events are read-only: Tickpane never changes them.
+        editable: false,
         calendar_id: calendar_id.to_string(),
         calendar_name: calendar.map_or(UNKNOWN_CALENDAR, |calendar| calendar.name.as_str()).to_string(),
         color: calendar.and_then(|calendar| calendar.color.clone()),

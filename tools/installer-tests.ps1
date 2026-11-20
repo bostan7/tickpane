@@ -16,8 +16,8 @@
 #                                        0.18.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.16.0, commit
-#                                        1b788b1) in a detached git worktree with
+#                                        the user has installed (0.17.0, commit
+#                                        7ba138e) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
@@ -62,8 +62,8 @@ param(
     [string]$Second = '0.18.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.16.0',
-    [string]$PreviousCommit = '1b788b1',
+    [string]$Previous = '0.17.0',
+    [string]$PreviousCommit = '7ba138e',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
@@ -844,9 +844,9 @@ function Test-Update {
 }
 
 # $First over a $Previous copy that was installed and started but never
-# connected: its settings file exists, there is no token. An existing install
-# keeps its screens, so the chooser stays away and the Todoist connect screen
-# shows as before.
+# connected: its settings file exists, there is no token. The update keeps its
+# screens: the Todoist connect screen as before, and the first-start chooser
+# only when that copy offered it too (0.16.0 and later, see below).
 function Test-UpdateUnconnected {
     $folder = "previous-$Previous"
     Section "An update from $Previous to $First over a copy that never connected"

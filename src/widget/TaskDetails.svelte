@@ -21,6 +21,7 @@
     oncomplete,
     onopenlink,
     onopentask,
+    onblocktime,
   }: {
     task: Task;
     subtasks: SubtaskRow[];
@@ -32,6 +33,8 @@
     oncomplete: (task: Task) => void;
     onopenlink: (url: string) => void;
     onopentask: () => void;
+    /** Opens the add box on an event for the task ("Add to calendar"); without it, the button does not show. */
+    onblocktime?: () => void;
   } = $props();
 
   // A source whose descriptions come on demand is asked once, when the task is opened.
@@ -123,14 +126,25 @@
     </ul>
   {/if}
 
-  <button class="open" type="button" onclick={onopentask}>
-    Open in {openTargetName(sourceName)}
-    <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-      <path d="M9.5 2.5h4v4" />
-      <path d="M13.5 2.5 7.5 8.5" />
-      <path d="M12 9.5V12a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 3 12V6a1.5 1.5 0 0 1 1.5-1.5H7" />
-    </svg>
-  </button>
+  <div class="buttons">
+    <button class="open" type="button" onclick={onopentask}>
+      Open in {openTargetName(sourceName)}
+      <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M9.5 2.5h4v4" />
+        <path d="M13.5 2.5 7.5 8.5" />
+        <path d="M12 9.5V12a1.5 1.5 0 0 1-1.5 1.5h-6A1.5 1.5 0 0 1 3 12V6a1.5 1.5 0 0 1 1.5-1.5H7" />
+      </svg>
+    </button>
+    {#if onblocktime}
+      <button class="open quiet-button" type="button" title="Block time for this task in Google Calendar" onclick={onblocktime}>
+        <svg width="11" height="11" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="2.5" y="3.5" width="11" height="10" rx="2" />
+          <path d="M2.5 6.5h11M5.5 2v3M10.5 2v3M8 8.5v3M6.5 10h3" />
+        </svg>
+        Add to calendar
+      </button>
+    {/if}
+  </div>
 </div>
 
 <style>
@@ -276,8 +290,22 @@
     transition: background-color 120ms ease;
   }
 
-  .open {
+  .buttons {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 6px;
     margin-top: 2px;
+  }
+
+  /* Beside the main button, without its fill. */
+  .open.quiet-button {
+    border-color: transparent;
+    background: transparent;
+    color: var(--text-2);
+  }
+
+  .open.quiet-button:hover {
+    color: var(--text);
   }
 
   .quiet {

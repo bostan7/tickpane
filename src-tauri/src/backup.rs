@@ -14,6 +14,10 @@
 //! differs from what was previewed.
 //!
 //! Nothing here logs a path or a name: the log gets counts only.
+//!
+//! The done history (`history.rs`) and the morning summary's note of the day
+//! it was shown (`summary.rs`) are never in a backup: they are kept in the
+//! cache folder, and an export reads only the settings and the skins folder.
 
 use std::collections::BTreeSet;
 use std::fs::{self, File};
@@ -145,7 +149,7 @@ pub struct Checked {
 /// tray's business, and folded groups are ids of the service's projects. The
 /// Markdown notes' folder is not in the settings at all (it is the source's
 /// secret); their options are.
-const FIELDS: [(&str, &str); 17] = [
+const FIELDS: [(&str, &str); 19] = [
     ("locked", "Locked"),
     ("geometry", "Place on screen"),
     ("placements", "Places for other monitors"),
@@ -157,6 +161,8 @@ const FIELDS: [(&str, &str); 17] = [
     ("compact", "Compact"),
     ("reminders", "Reminders"),
     ("reminderLead", "Reminder lead time"),
+    ("morningSummary", "Morning summary"),
+    ("morningSummaryMinutes", "Morning summary time"),
     ("skin", "Skin"),
     ("notion", "Notion mapping"),
     ("google", "Calendars shown"),
@@ -339,7 +345,7 @@ fn rounded(value: &Value) -> Option<f64> {
 fn field_ok(key: &str, value: &Value) -> bool {
     let within = |lowest: f64, highest: f64| rounded(value).is_some_and(|number| (lowest..=highest).contains(&number));
     match key {
-        "locked" | "compact" | "reminders" | "parseAddText" => value.is_boolean(),
+        "locked" | "compact" | "reminders" | "morningSummary" | "parseAddText" => value.is_boolean(),
         // Every field there is of its kind, and the whole passes the checks Settings makes.
         "markdown" => value.as_object().is_some_and(|object| {
             let texts = ["inbox", "heading", "tagFilter"].iter().all(|key| object.get(*key).is_none_or(|text| text.as_str().is_some_and(|text| text.len() <= 500)));
@@ -350,6 +356,8 @@ fn field_ok(key: &str, value: &Value) -> bool {
         "textSize" => within(f64::from(settings::MIN_TEXT_SIZE), f64::from(settings::MAX_TEXT_SIZE)),
         // Only a lead time on offer.
         "reminderLead" => rounded(value).is_some_and(|minutes| settings::REMINDER_LEADS.iter().any(|lead| f64::from(*lead) == minutes)),
+        // A minute of the day, 00:00 to 23:59.
+        "morningSummaryMinutes" => within(0.0, f64::from(settings::LAST_MINUTE)),
         "hotkey" | "peekHotkey" => value.as_str().is_some_and(|text| hotkey::parse(text).is_ok()),
         "skin" => value.as_str().is_some_and(skins::is_plausible_id),
         "view" => serde_json::from_value::<View>(value.clone()).is_ok_and(|view| view_ok(&view)),
@@ -450,6 +458,12 @@ impl Checked {
         if has("reminderLead") {
             next.reminder_lead = patch.reminder_lead;
         }
+        if has("morningSummary") {
+            next.morning_summary = patch.morning_summary;
+        }
+        if has("morningSummaryMinutes") {
+            next.morning_summary_minutes = patch.morning_summary_minutes;
+        }
         if has("skin") {
             next.skin = patch.skin.clone();
         }
@@ -521,6 +535,8 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
     push("Compact", on_off(current.compact), on_off(next.compact));
     push("Reminders", on_off(current.reminders), on_off(next.reminders));
     push("Reminder lead time", lead_text(current.reminder_lead), lead_text(next.reminder_lead));
+    push("Morning summary", on_off(current.morning_summary), on_off(next.morning_summary));
+    push("Morning summary time", clock_text(current.morning_summary_minutes), clock_text(next.morning_summary_minutes));
     push("Quick add hotkey", hotkey_text(&current.hotkey), hotkey_text(&next.hotkey));
     push("Peek hotkey", hotkey_text(&current.peek_hotkey), hotkey_text(&next.peek_hotkey));
     push("Skin", skin_text(&current.skin), skin_text(&next.skin));
@@ -612,6 +628,11 @@ fn lead_text(minutes: u16) -> String {
     }
 }
 
+/// A minute of the day as a 24-hour clock reads it: 480 is "08:00".
+fn clock_text(minutes: u16) -> String {
+    format!("{:02}:{:02}", minutes / 60, minutes % 60)
+}
+
 fn hotkey_text(combination: &str) -> String {
     match tidy_hotkey(combination) {
         tidy if tidy.is_empty() => "off".into(),
@@ -630,6 +651,7 @@ fn skin_text(id: &str) -> String {
 fn view_text(view: &View) -> String {
     match view {
         View::Today => "Today".into(),
+        View::Day => "Timeline".into(),
         View::Upcoming => "Upcoming".into(),
         View::Projects => "Projects".into(),
         View::Project { .. } => "One project".into(),

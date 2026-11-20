@@ -11,7 +11,9 @@
 //! sign-in is in memory only (`MemoryStore`), never in Credential Manager.
 //!
 //! `calendar_mock_end_to_end` does the same for Google Calendar's events
-//! (`calendar::CalendarEngine` on Tauri's mock runtime):
+//! (`calendar::CalendarEngine` on Tauri's mock runtime), reads and, since
+//! milestone 15, writes of the user's own events (only ever the mock's),
+//! with `If-Match` refused for an event changed elsewhere since it was read:
 //!
 //! ```text
 //! TICKPANE_GOOGLE_API_BASE=http://127.0.0.1:8789 cargo test --offline -- --ignored calendar_mock
@@ -31,11 +33,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde_json::Value;
 use tauri::Manager;
 
-use super::calendar::CalendarEvent;
+use super::calendar::{CalendarEvent, CalendarProvider, EventTime};
 use super::http::{Http, Pace, NO_MOCK};
 use super::oauth::{self, Outcome, SignIn};
 use super::{client_entry, sign_in_entry, GoogleAuth, GoogleUrls, CLIENT_REFUSED, GOOGLE_SIGNED_OUT, REVOKE_FAILED};
-use crate::calendar::{CalendarEngine, CalendarState, CACHE_FILE, GONE};
+use crate::calendar::{CalendarEngine, CalendarState, EventEdit, NewEvent, CACHE_FILE, CHANGED_ELSEWHERE, GONE, NOT_YOURS, WRITE_OFFLINE};
 use crate::credentials::MemoryStore;
 use crate::links;
 use crate::source::google_tasks::GoogleTasksSource;
@@ -88,12 +90,13 @@ impl Mock {
     /// answers with a redirect at once), then the redirect to the listener.
     /// Returns how the sign-in ended and the page the browser was shown.
     fn sign_in(&self, auth: &Arc<GoogleAuth>, tasks: bool, calendar: bool) -> (Outcome, String) {
-        self.sign_in_then(auth, tasks, calendar, || {})
+        self.sign_in_then(auth, tasks, calendar, false, || {})
     }
 
-    /// As `sign_in`, with `after` run once the browser has its page back.
-    fn sign_in_then(&self, auth: &Arc<GoogleAuth>, tasks: bool, calendar: bool, after: impl FnOnce()) -> (Outcome, String) {
-        let pending = run(SignIn::start(auth.clone(), tasks, calendar)).unwrap();
+    /// As `sign_in`, with `calendar_write` also asked for and `after` run once
+    /// the browser has its page back.
+    fn sign_in_then(&self, auth: &Arc<GoogleAuth>, tasks: bool, calendar: bool, calendar_write: bool, after: impl FnOnce()) -> (Outcome, String) {
+        let pending = run(SignIn::start(auth.clone(), tasks, calendar, calendar_write)).unwrap();
         let consent = pending.url().to_string();
         assert!(consent.starts_with(&format!("{}/o/oauth2/v2/auth?", self.base)), "{consent}");
         let browser = reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).timeout(Duration::from_secs(30)).build().unwrap();
@@ -306,7 +309,7 @@ fn google_mock_end_to_end() {
     }
     // An answer with another state is turned away and the sign-in waits on, until it is cancelled here.
     mock.control("authorize", &[("mode", "wrong-state")]);
-    let (outcome, page) = mock.sign_in_then(&auth, true, false, || auth.cancel_sign_in());
+    let (outcome, page) = mock.sign_in_then(&auth, true, false, false, || auth.cancel_sign_in());
     assert!(matches!(outcome, Outcome::Cancelled));
     assert!(page.contains("did not belong to the sign-in"), "{page}");
     // Still signed out by Google: none of them replaced the sign-in.
@@ -340,7 +343,7 @@ fn google_mock_end_to_end() {
 
     // A test run without a stand-in for Google reaches nothing at all.
     let nowhere = Arc::new(GoogleAuth::with_transport(store.clone(), true, Err(NO_MOCK.to_string()), Arc::new(Http::new().unwrap()), Pace::GOOGLE));
-    assert!(run(SignIn::start(nowhere.clone(), true, false)).is_err());
+    assert!(run(SignIn::start(nowhere.clone(), true, false, false)).is_err());
     let offline = GoogleTasksSource::new(nowhere);
     assert_eq!(run(offline.forget_account(Some(&partial.secret))).unwrap().as_deref(), Some(REVOKE_FAILED));
 }
@@ -542,13 +545,13 @@ fn calendar_mock_end_to_end() {
     let today = start["today"].as_str().unwrap().to_string();
     let (personal, work) = (calendar_id(&start, "Personal"), calendar_id(&start, "Work Test Calendar"));
 
-    // ------------------------------------------------ signing in, for Calendar only
+    // ------------------------------------------------ signing in, for Calendar only, with its write permission
     let store = Arc::new(MemoryStore::default());
     let auth = mock.auth(&store);
     auth.save_client(CLIENT_ID, CLIENT_SECRET).unwrap();
-    let (outcome, page) = mock.sign_in(&auth, false, true);
+    let (outcome, page) = mock.sign_in_then(&auth, false, true, true, || {});
     let Outcome::Done(signed_in) = outcome else { panic!("not signed in: {page}") };
-    assert!(signed_in.granted.calendar && !signed_in.granted.tasks);
+    assert!(signed_in.granted.calendar && signed_in.granted.calendar_write && !signed_in.granted.tasks);
     let secret = signed_in.secret;
 
     let dir = std::env::temp_dir().join(format!("tickpane-calendar-mock-{}", std::process::id()));
@@ -567,7 +570,10 @@ fn calendar_mock_end_to_end() {
     let calendars = run(engine.calendars(handle)).unwrap();
     let names: Vec<(&str, bool, bool)> = calendars.iter().map(|each| (each.name.as_str(), each.primary, each.chosen)).collect();
     // The free/busy-only calendar is left out; Work by the user's own name for it.
-    assert_eq!(names, [("Personal", true, false), ("Work", false, false), ("Holidays in Romania", false, false)]);
+    assert_eq!(names, [("Personal", true, false), ("Work", false, false), ("Holidays in Romania", false, false), ("Team (shared)", false, false)]);
+    // Which may be written to: the user's own, not a colleague's they have owner access to, not a read-only one.
+    let writable: Vec<bool> = calendars.iter().map(|each| each.writable).collect();
+    assert_eq!(writable, [true, true, false, false]);
     assert_eq!(calendars[0].color.as_deref(), Some("#9fe1e7"));
     let listed = mock.log();
     let list_request = listed.iter().rev().find(|entry| entry["path"] == "/calendar/v3/users/me/calendarList").unwrap();
@@ -696,6 +702,105 @@ fn calendar_mock_end_to_end() {
     assert_eq!(log.iter().skip(mark).filter(|entry| entry["path"] == "/token").count(), 1);
     assert!(event_requests(&log, mark).iter().any(|read| read["status"] == 401));
 
+    // ------------------------------------------------ writing the user's own events
+    let events = engine.data().events;
+    // The user's own without guests may change; with guests, or organized by someone else, not.
+    assert!(one(&events, "Focus block").editable && one(&events, "Dentist, moved").editable);
+    for title in ["Design sync", "Planning chat with Alex"] {
+        assert!(!one(&events, title).editable, "{title}");
+    }
+    assert!(events.iter().all(|event| event.provider == CalendarProvider::Google));
+    let addable: Vec<String> = engine.event_calendars().into_iter().map(|each| each.id).collect();
+    assert_eq!(addable, [personal.clone(), work.clone()]);
+    // A refusal sends nothing.
+    let mark = mock.log().len();
+    let design = one(&events, "Design sync").key.clone();
+    assert_eq!(run(engine.change_event(handle, &design, EventEdit { title: Some("Renamed".into()), ..EventEdit::default() })).unwrap_err(), NOT_YOURS);
+    assert_eq!(run(engine.delete_event(handle, &design)).unwrap_err(), NOT_YOURS);
+    assert_eq!(mock.log().len(), mark);
+    mock.control("writes", &[("clear", "1")]);
+
+    // Added, at a time of Bucharest, sending nobody anything.
+    const HOUR: u64 = 3_600_000;
+    let from = now_ms() / HOUR * HOUR + 26 * HOUR;
+    let at = |ms: u64| EventTime { date: None, date_time: Some(format_instant(ms)), time_zone: Some("Europe/Bucharest".into()) };
+    let added = run(engine.add_event(handle, NewEvent { calendar_id: personal.clone(), title: " Book club ".into(), start: at(from), end: at(from + HOUR) })).unwrap();
+    assert!(added.editable && added.key.starts_with(&format!("{personal}|")) && added.title == "Book club");
+    assert_eq!(added.start.date_time.as_deref().and_then(parse_instant), Some(from));
+    assert_eq!(one(&engine.data().events, "Book club").key, added.key);
+    let book_club = event_id(&mock.state(), &personal, "Book club");
+    assert_eq!(added.key, format!("{personal}|{book_club}"));
+    // Moved an hour later, then made an all-day event of tomorrow.
+    let later = run(engine.change_event(handle, &added.key, EventEdit { title: None, start: Some(at(from + HOUR)), end: Some(at(from + 2 * HOUR)) })).unwrap();
+    assert_eq!(later.start.date_time.as_deref().and_then(parse_instant), Some(from + HOUR));
+    let tomorrow = day_plus(&today, 1);
+    let whole_day = EventEdit { title: None, start: Some(EventTime { date: Some(tomorrow.clone()), ..EventTime::default() }), end: Some(EventTime { date: Some(day_plus(&today, 2)), ..EventTime::default() }) };
+    let all_day = run(engine.change_event(handle, &added.key, whole_day)).unwrap();
+    assert!(all_day.all_day && all_day.start.date.as_deref() == Some(tomorrow.as_str()) && all_day.start.date_time.is_none());
+    // One occurrence of the weekly series cancelled: the others stay.
+    let weekly: Vec<CalendarEvent> = titled(&engine.data().events, "Weekly review").into_iter().cloned().collect();
+    assert!(weekly.len() >= 2, "{weekly:?}");
+    assert!(weekly.iter().all(|occurrence| occurrence.recurring && occurrence.editable));
+    run(engine.delete_event(handle, &weekly[0].key)).unwrap();
+    let left: Vec<String> = titled(&engine.data().events, "Weekly review").iter().map(|occurrence| occurrence.key.clone()).collect();
+    assert_eq!(left, weekly[1..].iter().map(|occurrence| occurrence.key.clone()).collect::<Vec<_>>());
+    // And the added event deleted.
+    run(engine.delete_event(handle, &added.key)).unwrap();
+    assert!(titled(&engine.data().events, "Book club").is_empty());
+    // What the mock was sent: each once, never sending updates, the occurrence by its own id.
+    let writes = mock.control("writes", &[]);
+    let writes = writes.as_array().unwrap();
+    let kinds: Vec<(&str, Option<&str>, u64)> = writes.iter().map(|write| (write["method"].as_str().unwrap(), write["sendUpdates"].as_str(), write["status"].as_u64().unwrap_or(0))).collect();
+    assert_eq!(kinds, [("POST", Some("none"), 200), ("PATCH", Some("none"), 200), ("PATCH", Some("none"), 200), ("PATCH", Some("none"), 200), ("DELETE", Some("none"), 204)]);
+    assert_eq!(writes[0]["body"]["summary"], "Book club");
+    assert_eq!(writes[0]["body"].as_object().unwrap().len(), 3, "{}", writes[0]["body"]);
+    assert_eq!(writes[2]["body"]["start"], serde_json::json!({ "date": tomorrow, "dateTime": null, "timeZone": null }));
+    let occurrence_id = weekly[0].key.rsplit_once('|').unwrap().1;
+    assert_eq!((writes[3]["eventId"].as_str(), &writes[3]["body"]), (Some(occurrence_id), &serde_json::json!({ "status": "cancelled" })));
+    assert_eq!(writes[4]["eventId"].as_str(), Some(book_club.as_str()));
+    assert!(writes.iter().all(|write| write["calendarId"] == personal.as_str()));
+    // Each change and delete only of the event as it was read or answered: with its etag.
+    assert!(writes[0]["ifMatch"].is_null(), "{}", writes[0]);
+    assert!(writes[1..].iter().all(|write| write["ifMatch"].as_str().is_some_and(|etag| etag.len() > 2)), "{writes:?}");
+    assert_ne!(writes[1]["ifMatch"], writes[2]["ifMatch"], "the answer's new etag was kept");
+    // The next read of changes agrees.
+    run(engine.cycle(handle));
+    let events = engine.data().events;
+    assert_eq!(engine.data().state, CalendarState::Ok);
+    assert!(titled(&events, "Book club").is_empty());
+    assert_eq!(titled(&events, "Weekly review").len(), weekly.len() - 1);
+    one(&events, "Focus block");
+    // Google out of reach: refused, nothing queued, nothing made.
+    mock.control("offline", &[("on", "1")]);
+    assert_eq!(run(engine.add_event(handle, NewEvent { calendar_id: personal.clone(), title: "Offline".into(), start: at(from), end: at(from + HOUR) })).unwrap_err(), WRITE_OFFLINE);
+    mock.control("offline", &[("on", "0")]);
+    run(engine.cycle(handle));
+    assert!(titled(&engine.data().events, "Offline").is_empty());
+    // Changed in Google Calendar since the widget read it: the widget's change
+    // and delete of it are refused and change nothing; the next read shows it,
+    // and then the change goes to it as it is.
+    let focus = one(&engine.data().events, "Focus block").clone();
+    let focus_id = focus.key.rsplit_once('|').unwrap().1.to_string();
+    let elsewhere = mock.control("event-edit", &[("cal", &personal), ("id", &focus_id), ("title", "Focus block, renamed elsewhere")]);
+    mock.control("writes", &[("clear", "1")]);
+    let rename = || EventEdit { title: Some("Deep work".into()), ..EventEdit::default() };
+    assert_eq!(run(engine.change_event(handle, &focus.key, rename())).unwrap_err(), CHANGED_ELSEWHERE);
+    assert_eq!(run(engine.delete_event(handle, &focus.key)).unwrap_err(), CHANGED_ELSEWHERE);
+    let refused = mock.control("writes", &[]);
+    let refused: Vec<(&str, u64, bool)> =
+        refused.as_array().unwrap().iter().map(|write| (write["method"].as_str().unwrap(), write["status"].as_u64().unwrap_or(0), write["ifMatch"].is_string() && write["ifMatch"] != elsewhere["etag"])).collect();
+    assert_eq!(refused, [("PATCH", 412, true), ("DELETE", 412, true)]);
+    assert_eq!(event_id(&mock.state(), &personal, "Focus block, renamed elsewhere"), focus_id, "nothing was changed or deleted");
+    one(&engine.data().events, "Focus block");
+    run(engine.cycle(handle));
+    assert!(titled(&engine.data().events, "Focus block").is_empty());
+    one(&engine.data().events, "Focus block, renamed elsewhere");
+    let renamed = run(engine.change_event(handle, &focus.key, rename())).unwrap();
+    assert_eq!((renamed.title.as_str(), renamed.key.as_str()), ("Deep work", focus.key.as_str()));
+    let last = mock.control("writes", &[]);
+    let last = last.as_array().unwrap().last().unwrap().clone();
+    assert_eq!((last["status"].as_u64(), &last["ifMatch"]), (Some(200), &elsewhere["etag"]));
+
     // ------------------------------------------------ a chosen calendar deleted
     mock.control("calendar-delete", &[("id", &work)]);
     run(engine.cycle(handle));
@@ -706,7 +811,7 @@ fn calendar_mock_end_to_end() {
     one(&data.events, "Dentist, moved");
     // Settings no longer lists it.
     let names: Vec<String> = run(engine.calendars(handle)).unwrap().into_iter().map(|each| each.name).collect();
-    assert_eq!(names, ["Personal", "Holidays in Romania"]);
+    assert_eq!(names, ["Personal", "Holidays in Romania", "Team (shared)"]);
 
     // ------------------------------------------------ Google refusing the sign-in
     mock.control("expire-refresh", &[]);

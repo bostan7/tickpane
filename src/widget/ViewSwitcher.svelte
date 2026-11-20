@@ -66,6 +66,7 @@
   {#if open}
     <div class="menu" role="menu" aria-label="Views">
       <button type="button" role="menuitemradio" aria-checked={view.kind === "today"} onclick={() => choose({ kind: "today" })}>Today</button>
+      <button type="button" role="menuitemradio" aria-checked={view.kind === "day"} title="Today laid out by time, with your events" onclick={() => choose({ kind: "day" })}>Timeline</button>
       <button type="button" role="menuitemradio" aria-checked={view.kind === "upcoming"} onclick={() => choose({ kind: "upcoming" })}>Upcoming</button>
       <button type="button" role="menuitemradio" aria-checked={view.kind === "projects"} onclick={() => choose({ kind: "projects" })}>{showProjects ? "All projects" : "All tasks"}</button>
 

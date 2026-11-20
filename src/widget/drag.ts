@@ -1,34 +1,42 @@
-// Dragging a task to another day, with pointer events rather than HTML drag
-// and drop: the widget window keeps Tauri's own file-drop handler, which on
-// Windows stops HTML drag and drop inside the web view. A press with the left
-// mouse button or a pen on the text of a task row becomes a drag once the
+// Dragging a task or a calendar event to another day, with pointer events
+// rather than HTML drag and drop: the widget window keeps Tauri's own
+// file-drop handler, which on Windows stops HTML drag and drop inside the web
+// view. A press with the left mouse button or a pen on the text of a task row,
+// or on the line of an event row that may be changed, becomes a drag once the
 // pointer has moved a few pixels; touch keeps scrolling. While it lasts, the
 // list has the pointer, scrolls by itself near its edges, and tells the widget
 // which drop target (an element with `data-drop-day`) is under the pointer.
 // Esc, losing the pointer or the window losing the keyboard cancels it. The
-// rules (how far, how fast) are in src/lib/moves.ts.
+// rules (which press, how far, how fast) are in src/lib/drag-press.ts and
+// src/lib/moves.ts.
 
+import { pressedRow } from "../lib/drag-press";
 import { autoScrollStep, dragBegins } from "../lib/moves";
 
-/** On `<html>` while a task is dragged: the cursor, and no hover bars on the rows. */
+/** On `<html>` while a task or an event is dragged: the cursor, and no hover bars on the rows. */
 export const DRAGGING_CLASS = "dragging-task";
 
 export interface DragHandlers {
-  /** The task a press on this row would drag, or null when it may not be dragged. */
-  pick(row: HTMLElement): string | null;
+  /**
+   * What a press on this row would drag, as an id the widget makes for it, or
+   * null when it may not be dragged. `kind` says whether the row is a task's
+   * (`data-row`) or an event's (`data-event-key`).
+   */
+  pick(row: HTMLElement, kind: "task" | "event"): string | null;
   /** The press has become a drag, at (x, y) in the window. */
-  begin(taskId: string, x: number, y: number): void;
+  begin(id: string, x: number, y: number): void;
   /** The pointer is at (x, y), over the drop target `target` (its `data-drop-day`), or over none. */
   move(x: number, y: number, target: string | null): void;
-  /** The task was let go over a drop target. Called before `end`. */
-  drop(taskId: string, target: string): void;
+  /** What `pick` named was let go over a drop target. Called before `end`. */
+  drop(id: string, target: string): void;
   /** The drag is over, dropped or not. */
   end(): void;
 }
 
 interface Press {
   pointerId: number;
-  taskId: string;
+  /** What `pick` named. */
+  id: string;
   startX: number;
   startY: number;
   x: number;
@@ -37,9 +45,6 @@ interface Press {
   dragging: boolean;
   frame: number;
 }
-
-/** What a press must not start on: the row's buttons and tick, a field, the editor, the calendar. */
-const NOT_A_HANDLE = "button, input, textarea, select, a, form, [role='menu'], [data-keys='own']";
 
 /** Follows presses in `list`. Returns what stops it, which also cancels a drag under way. */
 export function attachDrag(list: HTMLElement, handlers: DragHandlers): () => void {
@@ -58,13 +63,12 @@ export function attachDrag(list: HTMLElement, handlers: DragHandlers): () => voi
     else release();
     if (event.button !== 0 || event.pointerType === "touch" || !event.isPrimary) return;
     if (!(event.target instanceof Element)) return;
-    const handle = event.target.closest("[data-drag-handle]");
-    if (!handle || !list.contains(handle) || event.target.closest(NOT_A_HANDLE)) return;
-    const row = handle.closest<HTMLElement>("[data-row]");
-    if (!row || row.dataset.depth !== "0" || row.closest("[data-leaving]")) return;
-    const taskId = handlers.pick(row);
-    if (taskId === null) return;
-    press = { pointerId: event.pointerId, taskId, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, dragging: false, frame: 0 };
+    // Only on a drag handle, never on the tick, a row's buttons, a field or a menu (src/lib/drag-press.ts).
+    const pressed = pressedRow<Element>(event.target, list);
+    if (!pressed || !(pressed.row instanceof HTMLElement)) return;
+    const id = handlers.pick(pressed.row, pressed.kind);
+    if (id === null) return;
+    press = { pointerId: event.pointerId, id, startX: event.clientX, startY: event.clientY, x: event.clientX, y: event.clientY, dragging: false, frame: 0 };
     window.addEventListener("pointermove", onPointerMove, true);
     window.addEventListener("pointerup", onPointerUp, true);
     window.addEventListener("pointercancel", onPointerCancel, true);
@@ -101,7 +105,7 @@ export function attachDrag(list: HTMLElement, handlers: DragHandlers): () => voi
     window.addEventListener("keydown", onKeyDown, true);
     window.addEventListener("blur", cancel);
     document.documentElement.classList.add(DRAGGING_CLASS);
-    handlers.begin(current.taskId, current.x, current.y);
+    handlers.begin(current.id, current.x, current.y);
     handlers.move(current.x, current.y, targetAt(current.x, current.y));
     current.frame = requestAnimationFrame(scroll);
   }
@@ -126,12 +130,12 @@ export function attachDrag(list: HTMLElement, handlers: DragHandlers): () => voi
 
   function onPointerUp(event: PointerEvent) {
     if (!press || event.pointerId !== press.pointerId) return;
-    const { dragging, taskId } = press;
+    const { dragging, id } = press;
     const target = dragging ? targetAt(event.clientX, event.clientY) : null;
     release();
     if (!dragging) return;
     swallowClick();
-    if (target !== null) handlers.drop(taskId, target);
+    if (target !== null) handlers.drop(id, target);
     handlers.end();
   }
 

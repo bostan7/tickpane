@@ -71,10 +71,11 @@ export function searchStatus(query: string, shown: number, total: number): strin
  * The views to look in, in order, to show a task the user wants to see (a
  * search result, the focus task, a reminder): the view on screen, Today,
  * Upcoming, the task's own project where the source has projects and the
- * project is known, then every project.
+ * project is known, then every project. On the Timeline, Today is left out:
+ * the Timeline lists what Today lists, and a task it lists stays on it.
  */
 export function placeCandidates(current: View, task: Pick<Task, "project_id"> | null | undefined, projects: Pick<Project, "id">[], hasProjects: boolean): View[] {
-  const candidates: View[] = [current, { kind: "today" }, { kind: "upcoming" }];
+  const candidates: View[] = [current, ...(current.kind === "day" ? [] : [{ kind: "today" } as View]), { kind: "upcoming" }];
   const projectId = task?.project_id ?? null;
   if (hasProjects && projectId !== null && projects.some((each) => each.id === projectId)) {
     candidates.push({ kind: "project", projectId });

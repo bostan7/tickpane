@@ -1,5 +1,5 @@
-//! Google Calendar's events beside the tasks: a read-only engine of its own,
-//! whatever task source is in use. Events are never tasks.
+//! Google Calendar's events beside the tasks: an engine of its own, whatever
+//! task source is in use. Events are never tasks.
 //!
 //! It reads the calendars chosen in Settings as a window around now: all of
 //! it every hour, when the PC's date changes, when calendars are chosen and
@@ -9,8 +9,19 @@
 //! and removed at sign-out. With Calendar not allowed, nobody signed in, or
 //! no calendar chosen, it is "off": nothing shown and nothing asked of Google.
 //!
+//! With the write permission (`calendar.events.owned`) it also adds, changes
+//! and deletes the user's own events (`add_event`, `change_event`,
+//! `delete_event`): only on calendars they own that the widget shows, only
+//! events they organize without guests, never sending anyone an update. Every
+//! check is made here, before anything is sent; what the page says an event
+//! allows is never taken. A change or delete goes with the etag the event was
+//! read with (`If-Match`): one changed elsewhere since is left as it is, and
+//! read again at once. There is no queue: what cannot reach Google is
+//! refused. Google's answer goes into the cache at once.
+//!
 //! Calendar ids are often email addresses and events are the user's own, so
-//! neither is ever logged; the messages name no account.
+//! neither is ever logged, nor a title or Google's own message; the messages
+//! name no account.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs;
@@ -22,25 +33,69 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::Notify;
-use windows_sys::Win32::Foundation::SYSTEMTIME;
-use windows_sys::Win32::System::Time::{GetDynamicTimeZoneInformation, SystemTimeToTzSpecificLocalTimeEx, DYNAMIC_TIME_ZONE_INFORMATION, TIME_ZONE_ID_INVALID};
+
+use serde_json::Value;
 
 use crate::diagnostics;
-use crate::google::calendar::{self as wire, CalendarEvent, CalendarInfo, EventsRead, KnownCalendar, Shown, StoredEvent, Window};
-use crate::google::http::{not_allowed_sentence, Api};
-use crate::google::{sentence, GoogleAuth, GOOGLE_SIGNED_OUT};
+use crate::google::calendar::{self as wire, CalendarEvent, CalendarInfo, CalendarProvider, EventChange, EventTime, EventsRead, KnownCalendar, Shown, StoredEvent, Window};
+use crate::google::http::{not_allowed_sentence, Api, GoogleFailure};
+use crate::google::{sentence, GoogleAuth, CLIENT_REFUSED, GOOGLE_SIGNED_OUT};
 use crate::links;
-use crate::source::model::{civil_from_days, days_from_civil, ApiError};
+use crate::source::model::{civil_from_days, parse_instant, ApiError};
 
 /// The cache, in the cache folder (the mock folder in a test run).
 pub const CACHE_FILE: &str = "calendar-google.json";
-const CACHE_VERSION: u32 = 1;
+/// 2 since milestone 15: calendars keep their access role and owner, events
+/// who organizes them and whether they have guests. An older cache lacks
+/// those, so the first start reads everything again.
+const CACHE_VERSION: u32 = 2;
 /// Tells the pages what to show (`CalendarData`).
 pub const EVENTS_EVENT: &str = "calendar-events";
 pub const GONE: &str = "A calendar chosen in Settings is no longer available.";
 pub const SIGN_IN_FIRST: &str = "Sign in with Google first (Settings → Google).";
 pub const NO_LINK: &str = "This event has no Google Calendar link.";
 pub const NOT_THERE: &str = "That event is no longer in Google Calendar.";
+
+// What a write of an event is refused with, before anything is sent or after Google's answer.
+pub const ONLY_GOOGLE: &str = "Only Google Calendar events can be changed from Tickpane.";
+pub const WRITE_NOT_ALLOWED: &str =
+    "Changing events was not allowed when you signed in. Sign in with Google again and tick “Add and change events” (Settings → Google).";
+pub const NOT_YOURS: &str = "Tickpane changes only your own events without guests, on calendars you own. Change this one in Google Calendar.";
+pub const NOT_ADDABLE: &str = "Tickpane can add events only to calendars you own that the widget shows.";
+pub const NO_NAME: &str = "Give the event a name.";
+pub const NAME_TOO_LONG: &str = "That name is too long.";
+pub const END_FIRST: &str = "The end must be after the start.";
+pub const MIXED_TIMES: &str = "The start and the end must both be all-day or both have a time.";
+pub const UNREADABLE_TIME: &str = "Tickpane could not read that date or time.";
+pub const UNREADABLE_ZONE: &str = "Tickpane could not read that time zone.";
+pub const TOO_LONG_EVENT: &str = "An event can last at most 366 days.";
+pub const START_AND_END: &str = "Change the start and the end together.";
+pub const WRITE_REFUSED: &str = "Google Calendar did not let Tickpane change this event.";
+/// Any other refusal of a write (400, 409 and the like). Google's own message
+/// is never shown: it can quote what was sent.
+pub const WRITE_NOT_ACCEPTED: &str = "Google Calendar did not accept that change.";
+/// The event's etag is no longer the one read (412): it was changed elsewhere
+/// since, and nothing was changed here. What Google holds is read at once.
+pub const CHANGED_ELSEWHERE: &str = "This event was changed in Google Calendar meanwhile. Look at it again after the refresh.";
+/// A write Google answered with something that could not be read: it may
+/// well have gone through, so what Google holds is read at once.
+pub const ANSWER_UNREADABLE: &str = "Google Calendar had a problem: its answer could not be read.";
+/// Said whenever the answer did not come back, though the request may have
+/// reached Google: the next read shows what Google holds.
+pub const WRITE_OFFLINE: &str = "Could not reach Google Calendar, so the change may not have been made. It shows after the next refresh if it was.";
+/// Google still limits the write after `http::call` has sent it three more
+/// times (waiting as Retry-After says, else 1, 2 and 4 seconds): only then is
+/// the user told. Nothing tries it again after that.
+pub const WRITE_LIMITED: &str = "Google Calendar is limiting requests. Try again in a moment.";
+/// The longest name of an event, in characters.
+const MAX_TITLE: usize = 1024;
+/// The longest time zone name taken, in characters.
+const MAX_ZONE: usize = 100;
+/// The longest `dateTime` taken, in bytes.
+const MAX_DATE_TIME: usize = 64;
+/// The longest event, in days.
+const MAX_DAYS: i64 = 366;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
 
 /// How reading the calendar goes. Mirrored by `CalendarState` in src/lib/backend.ts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -98,7 +153,7 @@ impl Default for Timings {
     }
 }
 
-/// The cache file: `{"version":1,"calendars":[…],"listSyncToken":…,"perCalendar":{"<id>":{"syncToken":…,"fullAt":<ms>,"events":[…]}},"syncedAt":<ms>}`.
+/// The cache file: `{"version":2,"calendars":[…],"listSyncToken":…,"perCalendar":{"<id>":{"syncToken":…,"fullAt":<ms>,"events":[…]}},"syncedAt":<ms>}`.
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct Cache {
@@ -212,6 +267,8 @@ struct Inner {
 struct Facts {
     secret: Option<String>,
     calendar: bool,
+    /// Events may be added and changed on the user's own calendars.
+    calendar_write: bool,
     signed_in: bool,
 }
 
@@ -268,8 +325,9 @@ fn plan_of(inner: &Inner, secret: String, now: u64, every_ms: u64, day_of: impl 
     Plan { account: inner.account, generation: inner.generation, secret, list: forced || any_full || !inner.listed, forced, calendars }
 }
 
-/// The events the pages show and how reading them goes.
-fn view(inner: &Inner, mode: &Mode, now: u64) -> CalendarData {
+/// The events the pages show and how reading them goes. `write`: the write
+/// permission is granted; events are editable only while they are read.
+fn view(inner: &Inner, mode: &Mode, write: bool, now: u64) -> CalendarData {
     let (state, message) = match mode {
         Mode::Off => return CalendarData { events: Vec::new(), state: CalendarState::Off, message: None, synced_at: None },
         Mode::SignedOut => (CalendarState::SignedOut, Some(GOOGLE_SIGNED_OUT.to_string())),
@@ -281,12 +339,14 @@ fn view(inner: &Inner, mode: &Mode, now: u64) -> CalendarData {
             Phase::SignedOut => (CalendarState::SignedOut, Some(GOOGLE_SIGNED_OUT.to_string())),
         },
     };
+    let write = write && matches!(mode, Mode::Read(_));
     let order = wire::precedence(&inner.chosen, &inner.cache.calendars);
     let shown: Vec<Shown<'_>> = order
         .iter()
         .filter_map(|&id| {
             let per = inner.cache.per_calendar.get(id)?;
-            Some(Shown { id, calendar: inner.cache.calendars.iter().find(|calendar| calendar.id == id), events: &per.events })
+            let calendar = inner.cache.calendars.iter().find(|calendar| calendar.id == id);
+            Some(Shown { id, calendar, events: &per.events, writable: write && writable(inner, id) })
         })
         .collect();
     CalendarData { events: wire::assemble(&shown, Window::around(now)), state, message, synced_at: inner.cache.synced_at }
@@ -328,39 +388,230 @@ fn error_word(error: &ApiError) -> &'static str {
     }
 }
 
+/// Whether Tickpane may change events on calendar `id`, the write permission
+/// granted: it is chosen for the widget, and the user owns it.
+fn writable(inner: &Inner, id: &str) -> bool {
+    let calendars = &inner.cache.calendars;
+    inner.chosen.iter().any(|chosen| chosen == id) && calendars.iter().find(|calendar| calendar.id == id).is_some_and(|calendar| wire::owned(calendar, wire::primary_id(calendars)))
+}
+
+/// The chosen calendar and the event that `key` (`<calendarId>|<eventId>`) names, from what was read.
+fn held(inner: &Inner, key: &str) -> Option<(String, StoredEvent)> {
+    inner.chosen.iter().find_map(|id| {
+        let event_id = key.strip_prefix(id.as_str())?.strip_prefix('|')?;
+        let event = inner.cache.per_calendar.get(id)?.events.iter().find(|event| event.id == event_id)?;
+        Some((id.clone(), event.clone()))
+    })
+}
+
+/// A new event from the page. Mirrored by `NewEvent` in src/lib/backend.ts.
+#[derive(Clone, Debug, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct NewEvent {
+    pub calendar_id: String,
+    pub title: String,
+    /// `date` for an all-day event (with the end the day after its last day), else `dateTime` with its offset.
+    pub start: EventTime,
+    pub end: EventTime,
+}
+
+/// A change to one event from the page; what is left out stays. Mirrored by
+/// `EventEdit` in src/lib/backend.ts.
+#[derive(Clone, Debug, Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventEdit {
+    #[serde(default)]
+    pub title: Option<String>,
+    /// Comes with `end`.
+    #[serde(default)]
+    pub start: Option<EventTime>,
+    #[serde(default)]
+    pub end: Option<EventTime>,
+}
+
+/// A name for a new event: trimmed, 1 to 1024 characters. The error is a sentence.
+fn checked_title(title: &str) -> Result<String, String> {
+    match checked_new_title(title)? {
+        title if title.is_empty() => Err(NO_NAME.to_string()),
+        title => Ok(title),
+    }
+}
+
+/// A new name for an event: trimmed, at most 1024 characters. Empty takes
+/// the name away (the Undo of naming an event that had none sends that).
+fn checked_new_title(title: &str) -> Result<String, String> {
+    let title = title.trim();
+    if title.chars().count() > MAX_TITLE {
+        return Err(NAME_TOO_LONG.to_string());
+    }
+    Ok(title.to_string())
+}
+
+/// A start or end the page gave, read.
+enum Moment {
+    /// A day, as days from 1970-01-01, and as it was written.
+    Day(i64, String),
+    /// An instant in Unix ms, as it was written, and the zone it is in.
+    At(i64, String, Option<String>),
+}
+
+fn present(text: &Option<String>) -> Option<&str> {
+    text.as_deref().map(str::trim).filter(|text| !text.is_empty())
+}
+
+/// `YYYY-MM-DD` of a day there is, as days from 1970-01-01.
+fn day_number(date: &str) -> Option<i64> {
+    let days = wire::day_ms(date)? / DAY_MS;
+    let (year, month, day) = civil_from_days(days);
+    (format!("{year:04}-{month:02}-{day:02}") == date).then_some(days)
+}
+
+/// Written exactly as RFC 3339 has it, as Google takes it:
+/// `YYYY-MM-DDTHH:MM:SS`, a fraction if any, then `Z` or `±hh:mm`; an
+/// uppercase `T` and `Z`, nothing before or after. The values themselves are
+/// `parse_instant`'s to check, which the other sources share and which takes
+/// more ways of writing a time than Google does.
+fn is_strict_rfc3339(text: &str) -> bool {
+    let bytes = text.as_bytes();
+    let digits = |from: usize, to: usize| bytes.get(from..to).is_some_and(|part| part.iter().all(u8::is_ascii_digit));
+    let shaped = bytes.len() >= 20
+        && digits(0, 4)
+        && bytes[4] == b'-'
+        && digits(5, 7)
+        && bytes[7] == b'-'
+        && digits(8, 10)
+        && bytes[10] == b'T'
+        && digits(11, 13)
+        && bytes[13] == b':'
+        && digits(14, 16)
+        && bytes[16] == b':'
+        && digits(17, 19);
+    if !shaped {
+        return false;
+    }
+    let mut rest = &bytes[19..];
+    if let Some(fraction) = rest.strip_prefix(b".") {
+        let count = fraction.iter().take_while(|byte| byte.is_ascii_digit()).count();
+        if count == 0 {
+            return false;
+        }
+        rest = &fraction[count..];
+    }
+    match rest {
+        [b'Z'] => true,
+        [b'+' | b'-', h1, h2, b':', m1, m2] => {
+            [h1, h2, m1, m2].iter().all(|byte| byte.is_ascii_digit()) && (h1 - b'0') * 10 + (h2 - b'0') <= 23 && (m1 - b'0') * 10 + (m2 - b'0') <= 59
+        }
+        _ => false,
+    }
+}
+
+/// One of `date` (all day) or `dateTime` (strict RFC 3339 with its offset),
+/// readable, and a time zone of at most 100 characters without control characters.
+fn moment(time: &EventTime) -> Result<Moment, String> {
+    let unreadable = || UNREADABLE_TIME.to_string();
+    match (present(&time.date), present(&time.date_time)) {
+        (Some(date), None) => day_number(date).map(|day| Moment::Day(day, date.to_string())).ok_or_else(unreadable),
+        (None, Some(at)) => {
+            let ms = Some(at)
+                .filter(|at| at.len() <= MAX_DATE_TIME && is_strict_rfc3339(at))
+                .and_then(parse_instant)
+                .and_then(|ms| i64::try_from(ms).ok())
+                .ok_or_else(unreadable)?;
+            let zone = present(&time.time_zone);
+            if zone.is_some_and(|zone| zone.chars().count() > MAX_ZONE || zone.chars().any(char::is_control)) {
+                return Err(UNREADABLE_ZONE.to_string());
+            }
+            Ok(Moment::At(ms, at.to_string(), zone.map(str::to_string)))
+        }
+        _ => Err(unreadable()),
+    }
+}
+
+/// The length of an event, which must be more than nothing and at most `most`.
+fn length_fits(length: i64, most: i64) -> Result<(), String> {
+    if length <= 0 {
+        Err(END_FIRST.to_string())
+    } else if length > most {
+        Err(TOO_LONG_EVENT.to_string())
+    } else {
+        Ok(())
+    }
+}
+
+/// The start and end of an event as they are sent: both all-day or both
+/// timed, readable, the end after the start, at most 366 days apart. An
+/// all-day event's zone is left out. The error is a sentence.
+fn checked_times(start: &EventTime, end: &EventTime) -> Result<(EventTime, EventTime), String> {
+    match (moment(start)?, moment(end)?) {
+        (Moment::Day(from, start), Moment::Day(to, end)) => {
+            length_fits(to - from, MAX_DAYS)?;
+            let day = |date: String| EventTime { date: Some(date), date_time: None, time_zone: None };
+            Ok((day(start), day(end)))
+        }
+        (Moment::At(from, start, start_zone), Moment::At(to, end, end_zone)) => {
+            length_fits(to - from, MAX_DAYS * DAY_MS)?;
+            Ok((EventTime { date: None, date_time: Some(start), time_zone: start_zone }, EventTime { date: None, date_time: Some(end), time_zone: end_zone }))
+        }
+        _ => Err(MIXED_TIMES.to_string()),
+    }
+}
+
+/// What a write Google refused means.
+#[derive(Debug, PartialEq)]
+enum Refusal {
+    /// 404 or 410: the event, or its calendar, is not there.
+    Gone,
+    /// A sentence for the user.
+    Said(String),
+    /// A sentence for the user, and what Google holds is read now: the event
+    /// changed meanwhile (412), or the write may have gone through though its
+    /// answer could not be read.
+    Reread(String),
+}
+
+/// A refused write, for the user, and a word for the log that holds nothing
+/// of the account. Every sentence is Tickpane's own: none quotes Google's
+/// message, which can hold what was sent.
+fn refusal(failure: GoogleFailure) -> (Refusal, &'static str) {
+    if failure.is_scope_refusal() {
+        return (Refusal::Said(WRITE_NOT_ALLOWED.to_string()), "not allowed");
+    }
+    match failure {
+        GoogleFailure::Status { status: 403, .. } => (Refusal::Said(WRITE_REFUSED.to_string()), "refused, 403"),
+        GoogleFailure::Status { status: 404 | 410, .. } => (Refusal::Gone, "not there"),
+        GoogleFailure::Status { status: 412, .. } => (Refusal::Reread(CHANGED_ELSEWHERE.to_string()), "changed elsewhere, 412"),
+        // Still 401 with a fresh access token.
+        GoogleFailure::Status { status: 401, .. } | GoogleFailure::SignedOut => (Refusal::Said(GOOGLE_SIGNED_OUT.to_string()), "unauthorized"),
+        GoogleFailure::Status { status: 400..=499, .. } => (Refusal::Said(WRITE_NOT_ACCEPTED.to_string()), "rejected"),
+        GoogleFailure::Status { status, .. } => (Refusal::Said(describe(&ApiError::Server(format!("it answered {status}")))), "server"),
+        GoogleFailure::RateLimited { .. } => (Refusal::Said(WRITE_LIMITED.to_string()), "rate-limited"),
+        GoogleFailure::Network(_) | GoogleFailure::NoMock => (Refusal::Said(WRITE_OFFLINE.to_string()), "offline"),
+        GoogleFailure::Client => (Refusal::Said(CLIENT_REFUSED.to_string()), "setup"),
+        GoogleFailure::Unreadable(_) => (Refusal::Reread(ANSWER_UNREADABLE.to_string()), "its answer could not be read"),
+    }
+}
+
+/// A write went through: `what` is add, change, delete or occurrence cancel.
+fn noted(what: &str) {
+    diagnostics::info("calendar", &format!("event {what}: done"));
+}
+
+/// A write did not go through, by the kind of its failure only.
+fn not_done(what: &str, word: &str) {
+    eprintln!("google calendar: an event {what} did not go through ({word})");
+    diagnostics::warn("calendar", &format!("event {what} failed: {word}"));
+}
+
 fn now_ms() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|elapsed| elapsed.as_millis() as u64).unwrap_or(0)
 }
 
-/// The PC's local date at `ms` (Unix ms), as days from 1970-01-01, daylight saving time included.
+/// The PC's local date at `ms` (Unix ms), as days from 1970-01-01, daylight
+/// saving time included; `None` should Windows not say. Windows is asked
+/// through the one copy of that code, `summary::LocalClock`.
 fn local_day(ms: u64) -> Option<i64> {
-    let seconds = i64::try_from(ms / 1_000).ok()?;
-    let (days, of_day) = (seconds.div_euclid(86_400), seconds.rem_euclid(86_400));
-    let (year, month, day) = civil_from_days(days);
-    if !(1601..=30827).contains(&year) {
-        return None;
-    }
-    let utc = SYSTEMTIME {
-        wYear: year as u16,
-        wMonth: month as u16,
-        wDayOfWeek: 0,
-        wDay: day as u16,
-        wHour: (of_day / 3_600) as u16,
-        wMinute: (of_day % 3_600 / 60) as u16,
-        wSecond: (of_day % 60) as u16,
-        wMilliseconds: 0,
-    };
-    // SAFETY: plain structures that Windows fills in; zeroed is a valid value for both.
-    let mut zone: DYNAMIC_TIME_ZONE_INFORMATION = unsafe { std::mem::zeroed() };
-    if unsafe { GetDynamicTimeZoneInformation(&mut zone) } == TIME_ZONE_ID_INVALID {
-        return None;
-    }
-    let mut local: SYSTEMTIME = unsafe { std::mem::zeroed() };
-    // SAFETY: valid pointers to initialised structures, for the length of the call.
-    if unsafe { SystemTimeToTzSpecificLocalTimeEx(&zone, &utc, &mut local) } == 0 {
-        return None;
-    }
-    Some(days_from_civil(local.wYear.into(), local.wMonth.into(), local.wDay.into()))
+    crate::summary::local_clock().at(ms).map(|local| local.day)
 }
 
 pub struct CalendarEngine {
@@ -421,14 +672,15 @@ impl CalendarEngine {
 
     fn facts(&self) -> Facts {
         let secret = self.auth.sign_in_secret();
-        Facts { calendar: self.auth.granted().calendar, signed_in: self.auth.status().signed_in, secret }
+        let granted = self.auth.granted();
+        Facts { calendar: granted.calendar, calendar_write: granted.calendar_write, signed_in: self.auth.status().signed_in, secret }
     }
 
     /// What the pages show now.
     pub fn data(&self) -> CalendarData {
         let facts = self.facts();
         let inner = self.lock();
-        view(&inner, &mode(&facts, &inner), now_ms())
+        view(&inner, &mode(&facts, &inner), facts.calendar_write, now_ms())
     }
 
     /// Tells the pages what they show, when it is not what they were told last.
@@ -437,7 +689,7 @@ impl CalendarEngine {
         let facts = self.facts();
         let data = {
             let mut inner = self.lock();
-            let data = view(&inner, &mode(&facts, &inner), now_ms());
+            let data = view(&inner, &mode(&facts, &inner), facts.calendar_write, now_ms());
             if inner.sent.as_ref() == Some(&data) {
                 return;
             }
@@ -534,7 +786,7 @@ impl CalendarEngine {
             if inner.account != account {
                 return Err(SIGN_IN_FIRST.to_string());
             }
-            (wire::infos(&inner.cache.calendars, &inner.chosen), (!inner.cache.same_as(&before)).then(|| inner.cache.clone()))
+            (wire::infos(&inner.cache.calendars, &inner.chosen, facts.calendar_write), (!inner.cache.same_as(&before)).then(|| inner.cache.clone()))
         };
         if let Some(cache) = to_save {
             self.write_file(account, &cache);
@@ -561,6 +813,235 @@ impl CalendarEngine {
             }
         }
         Err(NOT_THERE.to_string())
+    }
+
+    /// The calendars an event can be added to, from memory: chosen for the
+    /// widget, owned by the user, with the write permission granted; the
+    /// primary calendar first, then as they were chosen. None without the
+    /// write permission.
+    pub fn event_calendars(&self) -> Vec<CalendarInfo> {
+        let facts = self.facts();
+        if facts.secret.is_none() || !facts.calendar_write {
+            return Vec::new();
+        }
+        let inner = self.lock();
+        wire::precedence(&inner.chosen, &inner.cache.calendars)
+            .into_iter()
+            .filter(|id| writable(&inner, id))
+            .filter_map(|id| inner.cache.calendars.iter().find(|calendar| calendar.id == id))
+            .map(|calendar| wire::info(calendar, true, true))
+            .collect()
+    }
+
+    /// Adds an event to a calendar the user owns that the widget shows, and
+    /// returns it as the pages show it. The error is a sentence for the user.
+    pub async fn add_event<R: Runtime>(&self, app: &AppHandle<R>, event: NewEvent) -> Result<CalendarEvent, String> {
+        // One read or write at a time: a read that began before would not have it.
+        let _one = self.reading.lock().await;
+        let (secret, account) = self.writer()?;
+        let addable = writable(&self.lock(), &event.calendar_id);
+        if !addable {
+            return Err(NOT_ADDABLE.to_string());
+        }
+        let title = checked_title(&event.title)?;
+        let (start, end) = checked_times(&event.start, &event.end)?;
+        match wire::insert_event(&self.auth, &secret, &event.calendar_id, wire::insert_body(&title, &start, &end)).await {
+            Ok(answer) => self.took(app, account, &event.calendar_id, &answer, "add"),
+            Err(failure) => {
+                let (refusal, word) = refusal(failure);
+                not_done("add", word);
+                Err(match refusal {
+                    Refusal::Gone => GONE.to_string(),
+                    Refusal::Said(sentence) => sentence,
+                    Refusal::Reread(sentence) => self.read_soon(sentence),
+                })
+            }
+        }
+    }
+
+    /// Has what Google holds read now, past Refresh's limit, and gives back
+    /// `sentence`: a write was refused for an out-of-date copy of the event,
+    /// or may have gone through without an answer that could be read.
+    fn read_soon(&self, sentence: String) -> String {
+        self.wake.notify_one();
+        sentence
+    }
+
+    /// Renames, moves or retimes one of the user's own events (one occurrence
+    /// of a repeating one), and returns it as it is now. The error is a
+    /// sentence for the user.
+    pub async fn change_event<R: Runtime>(&self, app: &AppHandle<R>, key: &str, edit: EventEdit) -> Result<CalendarEvent, String> {
+        if CalendarProvider::of_key(key) != CalendarProvider::Google {
+            return Err(ONLY_GOOGLE.to_string());
+        }
+        let _one = self.reading.lock().await;
+        let (secret, account) = self.writer()?;
+        let (calendar_id, event) = self.changeable(key)?;
+        // An empty name takes the event's name away, as Google Calendar allows.
+        let title = edit.title.as_deref().map(checked_new_title).transpose()?;
+        let times = match (&edit.start, &edit.end) {
+            (Some(start), Some(end)) => Some(checked_times(start, end)?),
+            (None, None) => None,
+            _ => return Err(START_AND_END.to_string()),
+        };
+        if title.is_none() && times.is_none() {
+            // Nothing to change: the event as it is.
+            let inner = self.lock();
+            return Ok(wire::shown(&calendar_id, inner.cache.calendars.iter().find(|calendar| calendar.id == calendar_id), true, &event));
+        }
+        let body = wire::edit_body(title.as_deref(), times.as_ref().map(|(start, end)| (start, end)));
+        // Only the event as it was read: changed elsewhere since, Google answers 412.
+        match wire::patch_event(&self.auth, &secret, &calendar_id, &event.id, event.etag.as_deref(), body).await {
+            Ok(answer) => self.took(app, account, &calendar_id, &answer, "change"),
+            Err(failure) => {
+                let (refusal, word) = refusal(failure);
+                not_done("change", word);
+                match refusal {
+                    Refusal::Gone => {
+                        self.forget_event(app, account, &calendar_id, &event.id);
+                        Err(NOT_THERE.to_string())
+                    }
+                    Refusal::Said(sentence) => Err(sentence),
+                    Refusal::Reread(sentence) => Err(self.read_soon(sentence)),
+                }
+            }
+        }
+    }
+
+    /// Deletes one of the user's own events; of a repeating one, only the
+    /// occurrence is cancelled. One already gone (410, or 404) counts as
+    /// deleted. Only the event as it was read: one changed elsewhere since is
+    /// left as it is (412). The error is a sentence for the user.
+    pub async fn delete_event<R: Runtime>(&self, app: &AppHandle<R>, key: &str) -> Result<(), String> {
+        if CalendarProvider::of_key(key) != CalendarProvider::Google {
+            return Err(ONLY_GOOGLE.to_string());
+        }
+        let _one = self.reading.lock().await;
+        let (secret, account) = self.writer()?;
+        // Gone from what was read, as when a read during the Undo time found it
+        // deleted elsewhere: there is nothing left to delete, so nothing is sent
+        // and it counts as done, as a 404 or 410 from Google would.
+        if held(&self.lock(), key).is_none() {
+            noted("delete of an event already gone");
+            return Ok(());
+        }
+        let (calendar_id, event) = self.changeable(key)?;
+        let etag = event.etag.as_deref();
+        let (what, sent) = match &event.series {
+            // One occurrence: cancelled by its own id, as Google's guide does it.
+            Some(_) => ("occurrence cancel", wire::patch_event(&self.auth, &secret, &calendar_id, &event.id, etag, wire::cancel_body()).await.map(|_| ())),
+            None => ("delete", wire::delete_event(&self.auth, &secret, &calendar_id, &event.id, etag).await),
+        };
+        let refused = match sent {
+            Ok(()) => None,
+            // An occurrence already cancelled, or no longer there: deleted all the same.
+            Err(failure) if matches!(failure.status(), Some(404 | 410)) => None,
+            Err(failure) => Some(refusal(failure)),
+        };
+        match refused {
+            None => {
+                if !self.forget_event(app, account, &calendar_id, &event.id) {
+                    return Err(SIGN_IN_FIRST.to_string());
+                }
+                noted(what);
+                Ok(())
+            }
+            Some((Refusal::Gone, word)) => {
+                not_done(what, word);
+                self.forget_event(app, account, &calendar_id, &event.id);
+                Err(NOT_THERE.to_string())
+            }
+            Some((Refusal::Said(sentence), word)) => {
+                not_done(what, word);
+                Err(sentence)
+            }
+            Some((Refusal::Reread(sentence), word)) => {
+                not_done(what, word);
+                Err(self.read_soon(sentence))
+            }
+        }
+    }
+
+    /// The sign-in a write goes with, and the account it is for: signed in,
+    /// not refused by Google, and with the write permission. The error is a sentence.
+    fn writer(&self) -> Result<(String, u64), String> {
+        let facts = self.facts();
+        let inner = self.lock();
+        let Some(secret) = facts.secret else {
+            return Err(SIGN_IN_FIRST.to_string());
+        };
+        if !facts.signed_in || inner.phase == Phase::SignedOut {
+            return Err(GOOGLE_SIGNED_OUT.to_string());
+        }
+        if !facts.calendar_write {
+            return Err(WRITE_NOT_ALLOWED.to_string());
+        }
+        Ok((secret, inner.account))
+    }
+
+    /// The calendar and the event `key` names, when Tickpane may change it:
+    /// worked out here from what was read, never taken from the page.
+    fn changeable(&self, key: &str) -> Result<(String, StoredEvent), String> {
+        let inner = self.lock();
+        let (calendar_id, event) = held(&inner, key).ok_or_else(|| NOT_THERE.to_string())?;
+        if !(writable(&inner, &calendar_id) && wire::may_change(&event)) {
+            return Err(NOT_YOURS.to_string());
+        }
+        Ok((calendar_id, event))
+    }
+
+    /// Puts the event Google answered a write with into its calendar's
+    /// events, saves the cache and tells the pages; returns the event as the
+    /// pages show it. Nothing is kept when the account changed meanwhile.
+    fn took<R: Runtime>(&self, app: &AppHandle<R>, account: u64, calendar_id: &str, answer: &Value, what: &str) -> Result<CalendarEvent, String> {
+        let Some(event) = wire::stored_event(answer) else {
+            not_done(what, "its answer could not be read");
+            // It may well have gone through: the next read shows it.
+            return Err(self.read_soon(ANSWER_UNREADABLE.to_string()));
+        };
+        let change = wire::event_change(answer, Window::around(now_ms()));
+        let (shown, to_save) = {
+            let mut inner = self.lock();
+            if inner.account != account {
+                return Err(SIGN_IN_FIRST.to_string());
+            }
+            let writable = writable(&inner, calendar_id);
+            let changed = match change {
+                // An event outside the window is not kept, as a read would not keep it.
+                Some(change) if inner.chosen.iter().any(|id| id == calendar_id) => {
+                    let per = inner.cache.per_calendar.entry(calendar_id.to_string()).or_default();
+                    wire::merge_events(&mut per.events, vec![change])
+                }
+                _ => false,
+            };
+            let calendar = inner.cache.calendars.iter().find(|calendar| calendar.id == calendar_id);
+            (wire::shown(calendar_id, calendar, writable, &event), changed.then(|| inner.cache.clone()))
+        };
+        if let Some(cache) = to_save {
+            self.write_file(account, &cache);
+        }
+        self.publish(app);
+        noted(what);
+        Ok(shown)
+    }
+
+    /// An event deleted, or one Google says is not there, leaves its
+    /// calendar's events. `false` when the account changed meanwhile: then
+    /// nothing is touched.
+    fn forget_event<R: Runtime>(&self, app: &AppHandle<R>, account: u64, calendar_id: &str, event_id: &str) -> bool {
+        let to_save = {
+            let mut inner = self.lock();
+            if inner.account != account {
+                return false;
+            }
+            let changed = inner.cache.per_calendar.get_mut(calendar_id).is_some_and(|per| wire::merge_events(&mut per.events, vec![EventChange::Remove(event_id.to_string())]));
+            changed.then(|| inner.cache.clone())
+        };
+        if let Some(cache) = to_save {
+            self.write_file(account, &cache);
+        }
+        self.publish(app);
+        true
     }
 
     /// One turn of the loop. Returns how long to wait before the next one.
@@ -766,10 +1247,12 @@ mod tests {
 
     use super::*;
     use crate::credentials::MemoryStore;
-    use crate::google::http::script::{self, Script};
-    use crate::google::http::{query_value, Method, Reply};
-    use crate::google::{testing, TASKS_SCOPE};
+    use crate::google::calendar::CalendarProvider;
+    use crate::google::http::script::{self, Script, BASE, QUICK};
+    use crate::google::http::{query_value, Method, Reply, Request, Transport};
+    use crate::google::{testing, GoogleUrls, TASKS_SCOPE};
     use crate::source::model::format_instant;
+    use crate::source::Fut;
 
     const ME: &str = "me@example.com";
     const WORK: &str = "work@example.com";
@@ -954,7 +1437,7 @@ mod tests {
 
         // The cache, as the contract has it.
         let written = rig.written();
-        assert_eq!(written["version"], 1);
+        assert_eq!(written["version"], 2);
         assert_eq!(written["listSyncToken"], "list-1");
         assert_eq!(written["calendars"].as_array().unwrap().len(), 2);
         assert_eq!(written["perCalendar"][ME]["syncToken"], "me-1");
@@ -1154,9 +1637,9 @@ mod tests {
         assert!(!rig.cache_file().exists());
         assert!(rig.script.sent().is_empty());
 
-        // A cache of another version, or unreadable, is not used.
+        // A cache of another version (the one before milestone 15), or unreadable, is not used.
         let dir = folder("odd-cache");
-        fs::write(dir.join(CACHE_FILE), r#"{"version":2,"calendars":[],"perCalendar":{}}"#).unwrap();
+        fs::write(dir.join(CACHE_FILE), r#"{"version":1,"calendars":[],"perCalendar":{}}"#).unwrap();
         assert!(load_cache(&dir.join(CACHE_FILE)).is_empty());
         fs::write(dir.join(CACHE_FILE), "not json").unwrap();
         assert_eq!(load_cache(&dir.join(CACHE_FILE)), Cache::empty());
@@ -1211,8 +1694,8 @@ mod tests {
         assert_eq!(
             serde_json::to_value(&infos).unwrap(),
             json!([
-                { "id": WORK, "name": "Work", "color": "#f83a22", "primary": false, "chosen": false },
-                { "id": ME, "name": "Personal", "color": "#9fe1e7", "primary": true, "chosen": true }
+                { "id": WORK, "name": "Work", "color": "#f83a22", "primary": false, "chosen": false, "writable": false },
+                { "id": ME, "name": "Personal", "color": "#9fe1e7", "primary": true, "chosen": true, "writable": false }
             ])
         );
         let infos = run(rig.engine().calendars(rig.handle())).unwrap();
@@ -1272,6 +1755,752 @@ mod tests {
         let plan = plan_of(&inner(false), "s".into(), 11 * HOUR + 60 * 1000, HOUR, day_of);
         assert_eq!(plan.calendars, [(ME.to_string(), None), (WORK.to_string(), None)]);
         assert!(plan.list);
+    }
+
+    // ------------------------------------------------------------ writing events
+
+    const TEAM: &str = "team@group.calendar.google.com";
+    const TEAM_EVENTS: &str = "/calendar/v3/calendars/team%40group.calendar.google.com/events";
+
+    /// Personal (primary), Work (the user's own: its data is theirs) and Team
+    /// (owner access to a colleague's calendar: not the user's).
+    fn owned_list() -> Reply {
+        script::ok(json!({
+            "items": [
+                { "id": WORK, "summary": "Work", "backgroundColor": "#f83a22", "accessRole": "owner", "dataOwner": ME },
+                { "id": ME, "summary": "Personal", "backgroundColor": "#9fe1e7", "primary": true, "accessRole": "owner" },
+                { "id": TEAM, "summary": "Team", "accessRole": "owner", "dataOwner": "colleague@example.com" }
+            ],
+            "nextSyncToken": "list-1"
+        }))
+    }
+
+    /// An event the user organizes, without guests, with the etag `"<id>-1"`.
+    fn own(id: &str, title: &str, start: u64) -> Value {
+        let mut event = event(id, title, start);
+        event["organizer"] = json!({ "email": ME, "self": true });
+        event["etag"] = json!(format!("\"{id}-1\""));
+        event
+    }
+
+    /// The same, with another etag: as Google answers a change of it.
+    fn tagged(mut event: Value, etag: &str) -> Value {
+        event["etag"] = json!(etag);
+        event
+    }
+
+    /// An occurrence of the user's own weekly series `s`.
+    fn occurrence(id: &str, start: u64) -> Value {
+        let mut event = own(id, "Weekly review", start);
+        event["recurringEventId"] = json!("s");
+        event
+    }
+
+    /// The reads of the three calendars: on Personal an own event, one with a
+    /// guest and two occurrences; on Work an own event; on Team an event the
+    /// user organized on a calendar that is not theirs.
+    fn reads(now: u64) -> Script {
+        let mut guest = own("m2", "Design sync", now + 3 * HOUR);
+        guest["attendees"] = json!([{ "email": ME, "self": true, "organizer": true }, { "email": "alex@example.com", "responseStatus": "needsAction" }]);
+        Script::new()
+            .on(Method::Post, "/token", vec![script::access("a")])
+            .on(Method::Get, LIST, vec![owned_list()])
+            .on(Method::Get, ME_EVENTS, vec![page(vec![own("m1", "Dentist", now + 2 * HOUR), guest, occurrence("s_1", now + 5 * HOUR), occurrence("s_2", now + 29 * HOUR)], "me-1")])
+            .on(Method::Get, WORK_EVENTS, vec![page(vec![own("w1", "Stand-up", now + 4 * HOUR)], "work-1")])
+            .on(Method::Get, TEAM_EVENTS, vec![page(vec![own("t1", "Retro", now + 6 * HOUR)], "team-1")])
+    }
+
+    /// Signed in with the write permission, the three calendars chosen and read once.
+    fn writing(name: &str, script: Script) -> Rig {
+        let rig = rigged(name, script, Some(&testing::write_scope()), &[ME, WORK, TEAM]);
+        rig.cycle();
+        rig
+    }
+
+    fn at(ms: u64) -> EventTime {
+        EventTime { date: None, date_time: Some(format_instant(ms)), time_zone: None }
+    }
+
+    fn day(date: &str) -> EventTime {
+        EventTime { date: Some(date.to_string()), date_time: None, time_zone: None }
+    }
+
+    fn renamed(title: &str) -> EventEdit {
+        EventEdit { title: Some(title.to_string()), start: None, end: None }
+    }
+
+    fn moved(start: EventTime, end: EventTime) -> EventEdit {
+        EventEdit { title: None, start: Some(start), end: Some(end) }
+    }
+
+    fn new(calendar: &str, title: &str, start: EventTime, end: EventTime) -> NewEvent {
+        NewEvent { calendar_id: calendar.to_string(), title: title.to_string(), start, end }
+    }
+
+    impl Rig {
+        fn add(&self, event: NewEvent) -> Result<CalendarEvent, String> {
+            run(self.engine().add_event(self.handle(), event))
+        }
+
+        fn change(&self, key: &str, edit: EventEdit) -> Result<CalendarEvent, String> {
+            run(self.engine().change_event(self.handle(), key, edit))
+        }
+
+        fn delete(&self, key: &str) -> Result<(), String> {
+            run(self.engine().delete_event(self.handle(), key))
+        }
+
+        /// The writes sent so far: "Method /path?query" and the body.
+        fn writes(&self) -> Vec<(String, Option<Value>)> {
+            self.script.sent().into_iter().filter(|sent| sent.method != Method::Get && sent.path != "/token").map(|sent| (format!("{:?} {}", sent.method, sent.path), sent.json)).collect()
+        }
+
+        fn keys(&self) -> Vec<String> {
+            self.data().events.iter().map(|event| event.key.clone()).collect()
+        }
+
+        /// The writes sent so far: "Method /path" (without the query) and the `If-Match` they carried.
+        fn matched(&self) -> Vec<(String, Option<String>)> {
+            self.script
+                .sent()
+                .into_iter()
+                .filter(|sent| sent.method != Method::Get && sent.path != "/token")
+                .map(|sent| (format!("{:?} {}", sent.method, sent.path.split('?').next().unwrap_or_default()), sent.if_match))
+                .collect()
+        }
+
+        /// The event `id` of `calendar` as the engine holds it.
+        fn held(&self, calendar: &str, id: &str) -> Option<StoredEvent> {
+            self.engine().lock().cache.per_calendar.get(calendar)?.events.iter().find(|event| event.id == id).cloned()
+        }
+
+        /// Whether the engine was woken for a read since this was last asked; takes the wake-up.
+        fn woken(&self) -> bool {
+            run(async { tokio::time::timeout(Duration::from_millis(20), self.engine().wake.notified()).await.is_ok() })
+        }
+
+        fn cached(&self, calendar: &str) -> Vec<String> {
+            let written = self.written();
+            written["perCalendar"][calendar]["events"].as_array().map(|events| events.iter().map(|event| event["id"].as_str().unwrap().to_string()).collect()).unwrap_or_default()
+        }
+    }
+
+    fn key(calendar: &str, id: &str) -> String {
+        format!("{calendar}|{id}")
+    }
+
+    #[test]
+    fn events_are_editable_only_when_their_own_on_an_owned_calendar_with_the_write_permission() {
+        let now = now();
+        let rig = writing("editable", reads(now));
+        let editable: Vec<(String, bool)> = rig.data().events.iter().map(|event| (event.key.clone(), event.editable)).collect();
+        assert_eq!(
+            editable,
+            [
+                (key(ME, "m1"), true),
+                (key(ME, "m2"), false),
+                (key(WORK, "w1"), true),
+                (key(ME, "s_1"), true),
+                (key(TEAM, "t1"), false),
+                (key(ME, "s_2"), true)
+            ]
+        );
+        let heard = rig.heard();
+        let last = heard.last().unwrap();
+        assert_eq!((&last["events"][0]["provider"], &last["events"][0]["editable"]), (&json!("google"), &json!(true)));
+        assert!(rig.data().events.iter().all(|event| event.provider == CalendarProvider::Google));
+
+        // Signed in without the write permission: nothing is editable.
+        let read_only = rigged("editable-read-only", reads(now), Some(&testing::every_scope()), &[ME, WORK, TEAM]);
+        read_only.cycle();
+        assert!(read_only.data().events.iter().all(|event| !event.editable));
+        // Refused by Google: nothing is, until the next sign-in.
+        rig.engine().lock().phase = Phase::SignedOut;
+        assert!(rig.data().events.iter().all(|event| !event.editable));
+    }
+
+    #[test]
+    fn every_refusal_comes_before_anything_is_sent() {
+        let now = now();
+        let rig = writing("refusals", reads(now));
+        let asked = rig.script.sent().len();
+        let (m1, hour) = (key(ME, "m1"), |hours: u64| at(now + hours * HOUR));
+        let today = format_instant(now)[..10].to_string();
+
+        // Only Google's events.
+        assert_eq!(rig.change("outlook|AAMkAGI2", renamed("x")).unwrap_err(), ONLY_GOOGLE);
+        assert_eq!(rig.delete("outlook|AAMkAGI2").unwrap_err(), ONLY_GOOGLE);
+        // Not held, or not the user's own without guests on a calendar they own.
+        assert_eq!(rig.change(&key(ME, "unknown"), renamed("x")).unwrap_err(), NOT_THERE);
+        // A delete of an event that is not among what was read (gone since, or
+        // never one of the calendars shown) has nothing to delete: done, and nothing sent.
+        assert_eq!(rig.delete("m1"), Ok(()));
+        assert_eq!(rig.delete(&key("holidays@example.com", "m1")), Ok(()));
+        assert_eq!(rig.delete(&key(ME, "unknown")), Ok(()));
+        assert_eq!(rig.change(&key(ME, "m2"), renamed("x")).unwrap_err(), NOT_YOURS);
+        assert_eq!(rig.delete(&key(ME, "m2")).unwrap_err(), NOT_YOURS);
+        assert_eq!(rig.change(&key(TEAM, "t1"), renamed("x")).unwrap_err(), NOT_YOURS);
+        assert_eq!(rig.delete(&key(TEAM, "t1")).unwrap_err(), NOT_YOURS);
+        // What the cache says decides, whatever the page believes.
+        rig.engine().lock().cache.per_calendar.get_mut(ME).unwrap().events[0].guests = true;
+        assert_eq!(rig.change(&m1, renamed("x")).unwrap_err(), NOT_YOURS);
+        rig.engine().lock().cache.per_calendar.get_mut(ME).unwrap().events[0].guests = false;
+        // Adding only to the user's own calendars that the widget shows.
+        assert_eq!(rig.add(new(TEAM, "x", hour(1), hour(2))).unwrap_err(), NOT_ADDABLE);
+        assert_eq!(rig.add(new("other@example.com", "x", hour(1), hour(2))).unwrap_err(), NOT_ADDABLE);
+        // A name, of at most 1024 characters.
+        assert_eq!(rig.add(new(ME, " \n ", hour(1), hour(2))).unwrap_err(), NO_NAME);
+        assert_eq!(rig.add(new(ME, &"é".repeat(1025), hour(1), hour(2))).unwrap_err(), NAME_TOO_LONG);
+        assert_eq!(rig.change(&m1, renamed(&"é".repeat(1025))).unwrap_err(), NAME_TOO_LONG);
+        // Times of one kind, readable, the end after the start, at most 366 days.
+        assert_eq!(rig.add(new(ME, "x", hour(2), hour(1))).unwrap_err(), END_FIRST);
+        assert_eq!(rig.add(new(ME, "x", hour(1), hour(1))).unwrap_err(), END_FIRST);
+        assert_eq!(rig.add(new(ME, "x", day(&today), day(&today))).unwrap_err(), END_FIRST);
+        assert_eq!(rig.add(new(ME, "x", day(&today), hour(1))).unwrap_err(), MIXED_TIMES);
+        assert_eq!(rig.add(new(ME, "x", hour(1), at(now + HOUR + 367 * 24 * HOUR))).unwrap_err(), TOO_LONG_EVENT);
+        assert_eq!(rig.change(&m1, moved(day("2026-02-30"), day("2026-03-01"))).unwrap_err(), UNREADABLE_TIME);
+        assert_eq!(rig.change(&m1, moved(EventTime { date: Some(today.clone()), ..hour(1) }, hour(2))).unwrap_err(), UNREADABLE_TIME);
+        assert_eq!(rig.change(&m1, moved(EventTime::default(), hour(2))).unwrap_err(), UNREADABLE_TIME);
+        let local = EventTime { date: None, date_time: Some("2026-11-16T09:00:00".into()), time_zone: Some("Europe/Bucharest".into()) };
+        assert_eq!(rig.change(&m1, moved(local, hour(2))).unwrap_err(), UNREADABLE_TIME);
+        // Strict RFC 3339 only, though the other sources read these.
+        let loosen: [fn(String) -> String; 4] = [|at| at.replace('T', "t"), |at| at.replace('T', " "), |at| at.replace('Z', "z"), |at| at.replace('Z', "+0000")];
+        for loosen in loosen {
+            let loose = |ms: u64| EventTime { date: None, date_time: Some(loosen(format_instant(ms))), time_zone: None };
+            let shown = loose(now + HOUR).date_time.unwrap();
+            assert!(parse_instant(&shown).is_some(), "{shown}");
+            assert_eq!(rig.change(&m1, moved(loose(now + HOUR), hour(2))).unwrap_err(), UNREADABLE_TIME, "{shown}");
+            assert_eq!(rig.add(new(ME, "x", hour(1), loose(now + 2 * HOUR))).unwrap_err(), UNREADABLE_TIME, "{shown}");
+        }
+        assert_eq!(rig.change(&m1, moved(EventTime { time_zone: Some("Europe/\u{1}Bucharest".into()), ..hour(1) }, hour(2))).unwrap_err(), UNREADABLE_ZONE);
+        assert_eq!(rig.change(&m1, moved(hour(1), EventTime { time_zone: Some("x".repeat(101)), ..hour(2) })).unwrap_err(), UNREADABLE_ZONE);
+        // The start and the end together.
+        assert_eq!(rig.change(&m1, EventEdit { title: None, start: Some(hour(1)), end: None }).unwrap_err(), START_AND_END);
+        assert_eq!(rig.change(&m1, EventEdit { title: Some("x".into()), start: None, end: Some(hour(1)) }).unwrap_err(), START_AND_END);
+        // Nothing to change: the event as it is, and no request.
+        let unchanged = rig.change(&m1, EventEdit::default()).unwrap();
+        assert_eq!(unchanged, rig.data().events.into_iter().find(|event| event.key == m1).unwrap());
+        assert_eq!(rig.script.sent().len(), asked, "nothing was sent: {:?}", rig.writes());
+
+        // Without the write permission, signed out, or refused by Google.
+        let read_only = rigged("refusals-read-only", reads(now), Some(&testing::every_scope()), &[ME, WORK, TEAM]);
+        read_only.cycle();
+        let nobody = rigged("refusals-nobody", Script::new(), None, &[ME]);
+        for (rig, sentence) in [(&read_only, WRITE_NOT_ALLOWED), (&nobody, SIGN_IN_FIRST)] {
+            let asked = rig.script.sent().len();
+            assert_eq!(rig.change(&m1, renamed("x")).unwrap_err(), sentence);
+            assert_eq!(rig.delete(&m1).unwrap_err(), sentence);
+            assert_eq!(rig.add(new(ME, "x", hour(1), hour(2))).unwrap_err(), sentence);
+            // An Outlook event is said to be one first.
+            assert_eq!(rig.delete("outlook|x").unwrap_err(), ONLY_GOOGLE);
+            assert_eq!(rig.script.sent().len(), asked);
+        }
+        rig.engine().lock().phase = Phase::SignedOut;
+        assert_eq!(rig.change(&m1, renamed("x")).unwrap_err(), GOOGLE_SIGNED_OUT);
+        assert_eq!(rig.add(new(ME, "x", hour(1), hour(2))).unwrap_err(), GOOGLE_SIGNED_OUT);
+        assert_eq!(rig.script.sent().len(), asked);
+    }
+
+    #[test]
+    fn outlook_events_and_calendars_are_refused_with_a_sentence_before_anything_is_sent() {
+        let now = now();
+        let rig = writing("outlook-refused", reads(now));
+        let asked = rig.script.sent().len();
+        let hour = |hours: u64| at(now + hours * HOUR);
+        // Keys as the Outlook engine makes them (`outlook|<calendarId>|<eventId>`),
+        // even one whose rest is the key of an editable Google event held here.
+        let outlook = format!("{}{}", crate::microsoft::calendar::KEY_PREFIX, key(ME, "m1"));
+        assert!(rig.data().events.iter().any(|event| event.key == key(ME, "m1") && event.editable));
+        for key in ["outlook|AAMkCalendar=|AAMkE1=", outlook.as_str(), "outlook|"] {
+            assert_eq!(rig.change(key, renamed("x")).unwrap_err(), ONLY_GOOGLE, "{key}");
+            // Nothing to change is refused too, not answered with an event.
+            assert_eq!(rig.change(key, EventEdit::default()).unwrap_err(), ONLY_GOOGLE, "{key}");
+            assert_eq!(rig.change(key, moved(hour(1), hour(2))).unwrap_err(), ONLY_GOOGLE, "{key}");
+            assert_eq!(rig.delete(key).unwrap_err(), ONLY_GOOGLE, "{key}");
+        }
+        // An Outlook calendar is none Tickpane adds to.
+        assert_eq!(rig.add(new("AAMkCalendar=", "x", hour(1), hour(2))).unwrap_err(), NOT_ADDABLE);
+        assert_eq!(rig.add(new("outlook|AAMkCalendar=", "x", hour(1), hour(2))).unwrap_err(), NOT_ADDABLE);
+        assert!(rig.engine().event_calendars().iter().all(|calendar| !calendar.id.starts_with("outlook|") && calendar.id != "AAMkCalendar="));
+        assert_eq!(rig.script.sent().len(), asked, "nothing was sent: {:?}", rig.writes());
+        // The Google event is still there, unchanged.
+        assert!(rig.data().events.iter().any(|event| event.key == key(ME, "m1") && event.title == "Dentist"));
+    }
+
+    #[test]
+    fn names_and_times_are_checked_and_sent_tidied() {
+        assert_eq!(checked_title("  Dentist \n").unwrap(), "Dentist");
+        assert_eq!(checked_title(&"é".repeat(1024)).unwrap().chars().count(), 1024);
+        assert_eq!(checked_title(&"é".repeat(1025)).unwrap_err(), NAME_TOO_LONG);
+        // All day: the zone left out; 366 days at most.
+        let zoned = EventTime { date: Some("2026-11-16".into()), date_time: None, time_zone: Some("Europe/Bucharest".into()) };
+        assert_eq!(checked_times(&zoned, &day("2026-11-17")).unwrap(), (day("2026-11-16"), day("2026-11-17")));
+        assert!(checked_times(&day("2026-01-01"), &day("2027-01-02")).is_ok());
+        assert_eq!(checked_times(&day("2026-01-01"), &day("2027-01-03")).unwrap_err(), TOO_LONG_EVENT);
+        assert_eq!(checked_times(&day("2024-02-29"), &day("2024-03-01")).unwrap().0, day("2024-02-29"));
+        assert_eq!(checked_times(&day("2026-02-29"), &day("2026-03-01")).unwrap_err(), UNREADABLE_TIME);
+        assert_eq!(checked_times(&day("2026-11-16 "), &day("2026-11-17")).unwrap().0, day("2026-11-16"));
+        // Timed: as written, with its zone; blank zones are none.
+        let start = EventTime { date: Some(" ".into()), date_time: Some("2026-11-16T09:00:00+02:00".into()), time_zone: Some("Europe/Bucharest".into()) };
+        let end = EventTime { date: None, date_time: Some("2026-11-16T07:30:00Z".into()), time_zone: Some(" ".into()) };
+        let (start, end) = checked_times(&start, &end).unwrap();
+        assert_eq!(start, EventTime { date: None, date_time: Some("2026-11-16T09:00:00+02:00".into()), time_zone: Some("Europe/Bucharest".into()) });
+        assert_eq!(end, EventTime { date: None, date_time: Some("2026-11-16T07:30:00Z".into()), time_zone: None });
+        // 09:00 at +02:00 is 07:00Z: an end at 06:59Z is before it.
+        assert_eq!(checked_times(&start, &at(parse_instant("2026-11-16T06:59:00Z").unwrap())).unwrap_err(), END_FIRST);
+        assert!(checked_times(&at(0), &at(366 * 24 * 3_600_000)).is_ok());
+        assert_eq!(checked_times(&at(0), &at(366 * 24 * 3_600_000 + 1_000)).unwrap_err(), TOO_LONG_EVENT);
+        let long = EventTime { date: None, date_time: Some(format!("2026-11-16T09:00:00.{}Z", "0".repeat(60))), time_zone: None };
+        assert_eq!(checked_times(&long, &at(parse_instant("2026-11-16T10:00:00Z").unwrap())).unwrap_err(), UNREADABLE_TIME);
+        assert!(checked_times(&EventTime { time_zone: Some("z".repeat(100)), ..start.clone() }, &end).is_ok());
+        // What Google takes as a dateTime, and nothing looser.
+        for strict in ["2026-11-16T09:00:00Z", "2026-11-16T09:00:00+02:00", "2026-11-16T09:00:00-05:30", "2026-11-16T09:00:00.5Z", "2026-11-16T09:00:00.123456+23:59"] {
+            assert!(is_strict_rfc3339(strict), "{strict}");
+        }
+        for loose in [
+            "2026-11-16t09:00:00Z",
+            "2026-11-16 09:00:00Z",
+            "2026-11-16T09:00:00z",
+            "2026-11-16T09:00:00+0200",
+            "2026-11-16T09:00:00+02",
+            "2026-11-16T09:00:00+24:00",
+            "2026-11-16T09:00:00+02:60",
+            "2026-11-16T09:00:00.Z",
+            "2026-11-16T09:00:00",
+            "2026-11-16T09:00Z",
+            " 2026-11-16T09:00:00Z",
+            "2026-11-16T09:00:00Z ",
+            "2026-11-16T09:00:00+0:200",
+            "２026-11-16T09:00:00Z",
+        ] {
+            assert!(!is_strict_rfc3339(loose), "{loose}");
+        }
+        let loose = EventTime { date: None, date_time: Some("2026-11-16 09:00:00+02:00".into()), time_zone: None };
+        assert_eq!(checked_times(&loose, &end).unwrap_err(), UNREADABLE_TIME);
+    }
+
+    #[test]
+    fn an_add_is_posted_as_it_is_and_shows_at_once() {
+        let now = now();
+        let mut made = own("new1", "Planning", now + 7 * HOUR);
+        made["start"]["timeZone"] = json!("Europe/Bucharest");
+        let far = own("far1", "Next year", now + 400 * 24 * HOUR);
+        let rig = writing(
+            "add",
+            reads(now).on(Method::Post, ME_EVENTS, vec![script::ok(made.clone()), script::ok(far)]).on(Method::Post, WORK_EVENTS, vec![script::ok(own("new2", "Review", now + 8 * HOUR))]),
+        );
+        let start = EventTime { time_zone: Some("Europe/Bucharest".into()), ..at(now + 7 * HOUR) };
+        let added = rig.add(new(ME, "  Planning ", start.clone(), at(now + 8 * HOUR))).unwrap();
+        assert_eq!(
+            rig.writes(),
+            [(
+                format!("Post {ME_EVENTS}?sendUpdates=none"),
+                Some(json!({
+                    "summary": "Planning",
+                    "start": { "date": null, "dateTime": format_instant(now + 7 * HOUR), "timeZone": "Europe/Bucharest" },
+                    "end": { "date": null, "dateTime": format_instant(now + 8 * HOUR), "timeZone": null }
+                }))
+            )]
+        );
+        assert_eq!((added.key.as_str(), added.provider, added.editable, added.title.as_str()), ("me@example.com|new1", CalendarProvider::Google, true, "Planning"));
+        assert_eq!(added.calendar_name, "Personal");
+        // In the events, the cache and what the pages heard, without a read.
+        let reads_before = rig.requests().iter().filter(|request| request.starts_with("Get ")).count();
+        assert_eq!(rig.data().events.iter().find(|event| event.key == added.key), Some(&added));
+        assert!(rig.cached(ME).contains(&"new1".to_string()));
+        assert_eq!(rig.heard().last().unwrap(), &serde_json::to_value(rig.data()).unwrap());
+        // To Work, the user's own by its data owner.
+        let review = rig.add(new(WORK, "Review", at(now + 8 * HOUR), at(now + 9 * HOUR))).unwrap();
+        assert_eq!((review.key.as_str(), review.editable), ("work@example.com|new2", true));
+        assert_eq!(rig.writes()[1].0, format!("Post {WORK_EVENTS}?sendUpdates=none"));
+        // Far ahead: made and returned, but not kept, as a read would not keep it.
+        let next_year = rig.add(new(ME, "Next year", at(now + 400 * 24 * HOUR), at(now + 400 * 24 * HOUR + HOUR))).unwrap();
+        assert_eq!(next_year.key, "me@example.com|far1");
+        assert!(!rig.keys().contains(&next_year.key) && !rig.cached(ME).contains(&"far1".to_string()));
+        assert_eq!(rig.requests().iter().filter(|request| request.starts_with("Get ")).count(), reads_before);
+    }
+
+    #[test]
+    fn an_edit_sends_only_what_changed_and_a_move_to_all_day_clears_the_time() {
+        let now = now();
+        let (today, tomorrow) = (format_instant(now)[..10].to_string(), format_instant(now + 24 * HOUR)[..10].to_string());
+        let one = format!("{ME_EVENTS}/m1");
+        let mut all_day = own("m1", "Dentist, moved", now);
+        all_day["start"] = json!({ "date": today });
+        all_day["end"] = json!({ "date": tomorrow });
+        let mut cancelled_time = occurrence("s_1", now + 6 * HOUR);
+        cancelled_time["summary"] = json!("Weekly review, later");
+        let rig = writing(
+            "edit",
+            reads(now)
+                .on(Method::Patch, &one, vec![script::ok(own("m1", "Dentist, moved", now + 2 * HOUR)), script::ok(own("m1", "Dentist, moved", now + 3 * HOUR)), script::ok(all_day)])
+                .on(Method::Patch, &format!("{ME_EVENTS}/s_1"), vec![script::ok(cancelled_time)]),
+        );
+        let m1 = key(ME, "m1");
+        let changed = rig.change(&m1, renamed(" Dentist, moved ")).unwrap();
+        assert_eq!((changed.title.as_str(), changed.editable), ("Dentist, moved", true));
+        let later = rig.change(&m1, moved(at(now + 3 * HOUR), at(now + 4 * HOUR))).unwrap();
+        assert_eq!(later.start, at(now + 3 * HOUR));
+        let whole_day = rig.change(&m1, moved(day(&today), day(&tomorrow))).unwrap();
+        assert!(whole_day.all_day);
+        let time = |date_time: u64| json!({ "date": null, "dateTime": format_instant(date_time), "timeZone": null });
+        let patch = format!("Patch {one}?sendUpdates=none");
+        assert_eq!(
+            rig.writes(),
+            [
+                (patch.clone(), Some(json!({ "summary": "Dentist, moved" }))),
+                (patch.clone(), Some(json!({ "start": time(now + 3 * HOUR), "end": time(now + 4 * HOUR) }))),
+                (patch, Some(json!({ "start": { "date": today, "dateTime": null, "timeZone": null }, "end": { "date": tomorrow, "dateTime": null, "timeZone": null } }))),
+            ]
+        );
+        // The widget shows the answer, and the cache keeps it.
+        let shown = rig.data().events.into_iter().find(|event| event.key == m1).unwrap();
+        assert_eq!(shown, whole_day);
+        assert_eq!(rig.written()["perCalendar"][ME]["events"].as_array().unwrap().iter().find(|event| event["id"] == "m1").unwrap()["allDay"], true);
+
+        // An occurrence is changed by its own id: the others stay as they were.
+        let one_week = rig.change(&key(ME, "s_1"), EventEdit { title: Some("Weekly review, later".into()), start: Some(at(now + 6 * HOUR)), end: Some(at(now + 7 * HOUR)) }).unwrap();
+        assert!(one_week.recurring && one_week.editable);
+        assert_eq!(rig.writes()[3].0, format!("Patch {ME_EVENTS}/s_1?sendUpdates=none"));
+        assert_eq!(rig.writes()[3].1.as_ref().unwrap().as_object().unwrap().len(), 3);
+        let titles = rig.titles();
+        assert!(titles.contains(&"Weekly review, later".to_string()) && titles.contains(&"Weekly review".to_string()));
+    }
+
+    #[test]
+    fn a_delete_takes_the_event_away_and_of_a_series_only_the_occurrence() {
+        let now = now();
+        let rig = writing(
+            "delete",
+            reads(now)
+                .on(Method::Delete, &format!("{ME_EVENTS}/m1"), vec![script::empty(204)])
+                .on(Method::Patch, &format!("{ME_EVENTS}/s_1"), vec![script::ok(json!({ "id": "s_1", "status": "cancelled", "recurringEventId": "s" }))])
+                .on(Method::Delete, &format!("{WORK_EVENTS}/w1"), vec![script::error(410, "deleted", "Resource has been deleted")]),
+        );
+        rig.delete(&key(ME, "m1")).unwrap();
+        rig.delete(&key(ME, "s_1")).unwrap();
+        // Already gone from Google: done.
+        rig.delete(&key(WORK, "w1")).unwrap();
+        assert_eq!(
+            rig.writes(),
+            [
+                (format!("Delete {ME_EVENTS}/m1?sendUpdates=none"), None),
+                (format!("Patch {ME_EVENTS}/s_1?sendUpdates=none"), Some(json!({ "status": "cancelled" }))),
+                (format!("Delete {WORK_EVENTS}/w1?sendUpdates=none"), None),
+            ]
+        );
+        assert_eq!(rig.keys(), [key(ME, "m2"), key(TEAM, "t1"), key(ME, "s_2")]);
+        assert_eq!(rig.cached(ME), ["m2", "s_2"]);
+        assert!(rig.cached(WORK).is_empty());
+        assert_eq!(rig.heard().last().unwrap(), &serde_json::to_value(rig.data()).unwrap());
+        // Deleted: no more to change.
+        assert_eq!(rig.change(&key(ME, "m1"), renamed("x")).unwrap_err(), NOT_THERE);
+    }
+
+    #[test]
+    fn a_refused_write_says_why_and_an_event_google_no_longer_has_leaves() {
+        let now = now();
+        let rig = writing(
+            "refused",
+            reads(now)
+                .on(
+                    Method::Patch,
+                    &format!("{ME_EVENTS}/m1"),
+                    vec![
+                        script::error(403, "insufficientPermissions", "Insufficient Permission"),
+                        script::error(403, "forbidden", "You need to have writer access to this calendar."),
+                        script::error(400, "invalid", "Invalid start time."),
+                        script::error(404, "notFound", "Not Found"),
+                    ],
+                )
+                .on(Method::Patch, &format!("{WORK_EVENTS}/w1"), vec![script::error(410, "deleted", "Resource has been deleted")])
+                .on_results(Method::Post, ME_EVENTS, vec![Err("no connection".to_string())])
+                .on(Method::Post, WORK_EVENTS, vec![script::error(404, "notFound", "Not Found")])
+                .on(Method::Patch, &format!("{ME_EVENTS}/s_2"), vec![script::error(410, "deleted", "Resource has been deleted")])
+                .on(Method::Patch, &format!("{ME_EVENTS}/s_1"), vec![script::error(500, "backendError", "Backend Error"), script::error(404, "notFound", "Not Found")]),
+        );
+        let m1 = key(ME, "m1");
+        assert_eq!(rig.change(&m1, renamed("x")).unwrap_err(), WRITE_NOT_ALLOWED);
+        assert_eq!(rig.change(&m1, renamed("x")).unwrap_err(), WRITE_REFUSED);
+        // Google's own message is not shown.
+        assert_eq!(rig.change(&m1, renamed("x")).unwrap_err(), WRITE_NOT_ACCEPTED);
+        assert!(rig.keys().contains(&m1), "still there after the refusals");
+        // Not there any more: it leaves the widget and the cache.
+        assert_eq!(rig.change(&m1, renamed("x")).unwrap_err(), NOT_THERE);
+        assert!(!rig.keys().contains(&m1) && !rig.cached(ME).contains(&"m1".to_string()));
+        assert_eq!(rig.change(&key(WORK, "w1"), renamed("x")).unwrap_err(), NOT_THERE);
+        assert!(rig.cached(WORK).is_empty());
+        // Unreachable: nothing was changed, nothing is queued.
+        assert_eq!(rig.add(new(ME, "Lunch", at(now + 9 * HOUR), at(now + 10 * HOUR))).unwrap_err(), WRITE_OFFLINE);
+        assert!(!rig.titles().contains(&"Lunch".to_string()));
+        assert_eq!(rig.add(new(WORK, "Lunch", at(now + 9 * HOUR), at(now + 10 * HOUR))).unwrap_err(), GONE);
+        // An occurrence already cancelled is deleted; a server problem is said.
+        rig.delete(&key(ME, "s_2")).unwrap();
+        assert!(!rig.keys().contains(&key(ME, "s_2")));
+        assert_eq!(rig.delete(&key(ME, "s_1")).unwrap_err(), "Google Calendar had a problem: it answered 500.");
+        assert!(rig.keys().contains(&key(ME, "s_1")));
+        // Not there any more: deleted all the same, and it leaves.
+        rig.delete(&key(ME, "s_1")).unwrap();
+        assert!(!rig.keys().contains(&key(ME, "s_1")) && rig.cached(ME) == ["m2"]);
+        // Each was sent once: no queue, no retry.
+        let writes: Vec<String> = rig.writes().into_iter().map(|(request, _)| request).collect();
+        assert_eq!(writes.len(), 10, "{writes:?}");
+        assert_eq!(rig.data().state, CalendarState::Ok, "a refused write does not change how reading goes");
+        // The mapping on its own: every sentence is Tickpane's, none quotes Google.
+        let status = |status: u16, reason: &str| GoogleFailure::Status { status, reason: reason.into(), message: "Google's own words about Dentist".into() };
+        let (gone, word) = refusal(status(410, "deleted"));
+        assert_eq!((gone, word), (Refusal::Gone, "not there"));
+        assert_eq!(refusal(GoogleFailure::NoMock).0, Refusal::Said(WRITE_OFFLINE.to_string()));
+        assert_eq!(refusal(GoogleFailure::SignedOut).0, Refusal::Said(GOOGLE_SIGNED_OUT.to_string()));
+        assert_eq!(refusal(status(401, "authError")).0, Refusal::Said(GOOGLE_SIGNED_OUT.to_string()));
+        assert_eq!(refusal(status(403, "accessNotConfigured")).0, Refusal::Said(WRITE_REFUSED.to_string()));
+        for (code, reason) in [(400, "invalid"), (400, "timeRangeEmpty"), (409, "duplicate"), (413, "tooLarge"), (422, "x")] {
+            assert_eq!(refusal(status(code, reason)), (Refusal::Said(WRITE_NOT_ACCEPTED.to_string()), "rejected"), "{code}");
+        }
+        assert_eq!(refusal(status(412, "conditionNotMet")).0, Refusal::Reread(CHANGED_ELSEWHERE.to_string()));
+        assert_eq!(refusal(status(503, "backendError")).0, Refusal::Said("Google Calendar had a problem: it answered 503.".to_string()));
+        assert_eq!(refusal(GoogleFailure::RateLimited { seconds: 4 }).0, Refusal::Said(WRITE_LIMITED.to_string()));
+        assert_eq!(refusal(GoogleFailure::Client).0, Refusal::Said(CLIENT_REFUSED.to_string()));
+        assert_eq!(refusal(GoogleFailure::Unreadable("expected value at line 1 column 1".into())).0, Refusal::Reread(ANSWER_UNREADABLE.to_string()));
+        let every = [
+            status(400, "invalid"),
+            status(401, "authError"),
+            status(403, "forbidden"),
+            status(404, "notFound"),
+            status(409, "duplicate"),
+            status(412, "conditionNotMet"),
+            status(500, "backendError"),
+            GoogleFailure::Unreadable("Google's own words about Dentist".into()),
+        ];
+        for failure in every {
+            let said = match refusal(failure).0 {
+                Refusal::Gone => NOT_THERE.to_string(),
+                Refusal::Said(sentence) | Refusal::Reread(sentence) => sentence,
+            };
+            assert!(!said.contains("Google's own words") && !said.contains("Dentist"), "{said}");
+        }
+    }
+
+    #[test]
+    fn a_change_or_a_delete_goes_only_to_the_event_as_it_was_read() {
+        let now = now();
+        let one = |calendar: &str, id: &str| format!("{calendar}/{id}");
+        let rig = writing(
+            "if-match",
+            reads(now)
+                .on(
+                    Method::Patch,
+                    &one(ME_EVENTS, "m1"),
+                    vec![
+                        script::ok(tagged(own("m1", "Dentist, renamed", now + 2 * HOUR), "\"m1-2\"")),
+                        script::error(412, "conditionNotMet", "Precondition Failed"),
+                        script::ok(tagged(own("m1", "Plain", now + 2 * HOUR), "\"m1-3\"")),
+                    ],
+                )
+                .on(Method::Patch, &one(ME_EVENTS, "s_1"), vec![script::error(412, "conditionNotMet", "Precondition Failed"), script::ok(json!({ "id": "s_1", "status": "cancelled", "recurringEventId": "s" }))])
+                .on(Method::Delete, &one(WORK_EVENTS, "w1"), vec![script::error(412, "conditionNotMet", "Precondition Failed"), script::empty(204)])
+                .on(Method::Post, ME_EVENTS, vec![script::ok(tagged(own("new1", "Planning", now + 7 * HOUR), "\"new1-1\""))]),
+        );
+        let (m1, s_1, w1) = (key(ME, "m1"), key(ME, "s_1"), key(WORK, "w1"));
+        assert!(!rig.woken());
+        // Each event keeps the etag it was read with.
+        assert_eq!(rig.held(ME, "m1").unwrap().etag.as_deref(), Some("\"m1-1\""));
+        // A change sends it; the answer's new etag is kept, in memory and in the cache file.
+        assert_eq!(rig.change(&m1, renamed("Dentist, renamed")).unwrap().title, "Dentist, renamed");
+        assert_eq!(rig.held(ME, "m1").unwrap().etag.as_deref(), Some("\"m1-2\""));
+        let kept = rig.written()["perCalendar"][ME]["events"].as_array().unwrap().iter().find(|event| event["id"] == "m1").unwrap()["etag"].clone();
+        assert_eq!(kept, json!("\"m1-2\""));
+        assert!(!rig.woken());
+        // Changed in Google Calendar since: nothing changes here, it is said, and a read comes now.
+        let before = rig.engine().lock().cache.clone();
+        let written = rig.written();
+        assert_eq!(rig.change(&m1, renamed("Again")).unwrap_err(), CHANGED_ELSEWHERE);
+        assert!(rig.woken(), "a read is asked for at once");
+        assert_eq!(rig.engine().lock().cache, before);
+        assert_eq!(rig.written(), written);
+        assert_eq!(rig.data().events.iter().find(|event| event.key == m1).unwrap().title, "Dentist, renamed");
+        // An occurrence cancel and a delete carry it too, and are left undone the same way.
+        assert_eq!(rig.delete(&s_1).unwrap_err(), CHANGED_ELSEWHERE);
+        assert!(rig.woken() && rig.keys().contains(&s_1));
+        assert_eq!(rig.delete(&w1).unwrap_err(), CHANGED_ELSEWHERE);
+        assert!(rig.woken() && rig.keys().contains(&w1));
+        // Once read again (here: as they answer now), they go.
+        rig.delete(&s_1).unwrap();
+        rig.delete(&w1).unwrap();
+        assert!(!rig.keys().contains(&s_1) && !rig.keys().contains(&w1));
+        // An event cached without an etag (a cache from before) is changed without one.
+        rig.engine().lock().cache.per_calendar.get_mut(ME).unwrap().events.iter_mut().find(|event| event.id == "m1").unwrap().etag = None;
+        assert_eq!(rig.change(&m1, renamed("Plain")).unwrap().title, "Plain");
+        assert_eq!(rig.held(ME, "m1").unwrap().etag.as_deref(), Some("\"m1-3\""));
+        // An add has nothing to match.
+        rig.add(new(ME, "Planning", at(now + 7 * HOUR), at(now + 8 * HOUR))).unwrap();
+        assert_eq!(rig.held(ME, "new1").unwrap().etag.as_deref(), Some("\"new1-1\""));
+        let sent = |what: &str, etag: Option<&str>| (what.to_string(), etag.map(str::to_string));
+        assert_eq!(
+            rig.matched(),
+            [
+                sent(&format!("Patch {ME_EVENTS}/m1"), Some("\"m1-1\"")),
+                sent(&format!("Patch {ME_EVENTS}/m1"), Some("\"m1-2\"")),
+                sent(&format!("Patch {ME_EVENTS}/s_1"), Some("\"s_1-1\"")),
+                sent(&format!("Delete {WORK_EVENTS}/w1"), Some("\"w1-1\"")),
+                sent(&format!("Patch {ME_EVENTS}/s_1"), Some("\"s_1-1\"")),
+                sent(&format!("Delete {WORK_EVENTS}/w1"), Some("\"w1-1\"")),
+                sent(&format!("Patch {ME_EVENTS}/m1"), None),
+                sent(&format!("Post {ME_EVENTS}"), None),
+            ]
+        );
+        // Reads never carry one.
+        assert!(rig.script.sent().iter().filter(|sent| sent.method == Method::Get).all(|sent| sent.if_match.is_none()));
+    }
+
+    #[test]
+    fn a_name_can_be_taken_away_but_an_event_is_added_with_one() {
+        let now = now();
+        let mut nameless = own("m1", "", now + 2 * HOUR);
+        nameless.as_object_mut().unwrap().remove("summary");
+        let rig = writing("no-name", reads(now).on(Method::Patch, &format!("{ME_EVENTS}/m1"), vec![script::ok(nameless)]));
+        let m1 = key(ME, "m1");
+        let changed = rig.change(&m1, renamed("  ")).unwrap();
+        assert_eq!(rig.writes(), [(format!("Patch {ME_EVENTS}/m1?sendUpdates=none"), Some(json!({ "summary": "" })))]);
+        assert_eq!(changed.title, "(No title)");
+        assert_eq!(rig.data().events.iter().find(|event| event.key == m1).unwrap().title, "(No title)");
+        // A new event still needs one, and a name is at most 1024 characters either way.
+        assert_eq!(rig.add(new(ME, " ", at(now + HOUR), at(now + 2 * HOUR))).unwrap_err(), NO_NAME);
+        assert_eq!(rig.change(&m1, renamed(&"x".repeat(1025))).unwrap_err(), NAME_TOO_LONG);
+        assert_eq!(rig.writes().len(), 1);
+        assert_eq!(checked_new_title("  "), Ok(String::new()));
+        assert_eq!(checked_new_title(" Lunch "), Ok("Lunch".to_string()));
+        assert_eq!(checked_title(" "), Err(NO_NAME.to_string()));
+    }
+
+    #[test]
+    fn deleting_an_event_already_gone_is_done_and_an_answer_that_cannot_be_read_asks_for_a_read() {
+        let now = now();
+        let unreadable = Reply { status: 200, retry_after: None, date: None, body: "<html>Bad gateway</html>".into() };
+        let rig = writing(
+            "gone-or-unreadable",
+            reads(now)
+                .on(Method::Delete, &format!("{ME_EVENTS}/m1"), vec![script::error(404, "notFound", "Not Found")])
+                .on(Method::Patch, &format!("{WORK_EVENTS}/w1"), vec![unreadable.clone(), script::ok(json!({ "summary": "no id" })), script::error(404, "notFound", "Not Found")])
+                .on(Method::Delete, &format!("{WORK_EVENTS}/w1"), vec![unreadable])
+                .on(Method::Post, ME_EVENTS, vec![Reply { status: 200, retry_after: None, date: None, body: "not json".into() }]),
+        );
+        // 404 on a delete: deleted all the same, and it leaves.
+        rig.delete(&key(ME, "m1")).unwrap();
+        assert!(!rig.keys().contains(&key(ME, "m1")) && !rig.cached(ME).contains(&"m1".to_string()));
+        assert!(!rig.woken());
+        // A change whose answer cannot be read may have gone through: said, and read now.
+        let w1 = key(WORK, "w1");
+        let before = rig.engine().lock().cache.clone();
+        assert_eq!(rig.change(&w1, renamed("x")).unwrap_err(), ANSWER_UNREADABLE);
+        assert!(rig.woken());
+        assert_eq!(rig.engine().lock().cache, before, "nothing is guessed");
+        // An answer that is JSON but no event: the same.
+        assert_eq!(rig.change(&w1, renamed("x")).unwrap_err(), ANSWER_UNREADABLE);
+        assert!(rig.woken());
+        // A delete or an add the same way.
+        assert_eq!(rig.delete(&w1).unwrap_err(), ANSWER_UNREADABLE);
+        assert!(rig.woken() && rig.keys().contains(&w1));
+        assert_eq!(rig.add(new(ME, "Lunch", at(now + 9 * HOUR), at(now + 10 * HOUR))).unwrap_err(), ANSWER_UNREADABLE);
+        assert!(rig.woken());
+        // But a 404 on a change is no success: the event is not there.
+        assert_eq!(rig.change(&w1, renamed("x")).unwrap_err(), NOT_THERE);
+        assert!(!rig.keys().contains(&w1));
+    }
+
+    /// Passes requests on to a script, and runs `hook` as the first write goes out.
+    struct Hooked {
+        script: Arc<Script>,
+        hook: StdMutex<Option<Box<dyn FnOnce() + Send>>>,
+    }
+
+    impl Transport for Hooked {
+        fn send<'a>(&'a self, request: Request<'a>) -> Fut<'a, Result<Reply, String>> {
+            if request.method != Method::Get && !request.url.ends_with("/token") {
+                let hook = self.hook.lock().unwrap().take();
+                if let Some(hook) = hook {
+                    hook();
+                }
+            }
+            self.script.send(request)
+        }
+    }
+
+    #[test]
+    fn a_write_that_ends_after_a_sign_out_keeps_nothing() {
+        let now = now();
+        let dir = folder("late-write");
+        let script = Arc::new(reads(now).on(Method::Post, ME_EVENTS, vec![script::ok(own("new1", "Planning", now + 7 * HOUR))]));
+        let hooked = Arc::new(Hooked { script: script.clone(), hook: StdMutex::new(None) });
+        let store = testing::store(Some(("refresh-1", &testing::write_scope())));
+        let auth = Arc::new(GoogleAuth::with_transport(store, true, Ok(GoogleUrls::stand_in(BASE)), hooked.clone(), QUICK));
+        let app = mock_app();
+        app.manage(CalendarEngine::with_timings(auth.clone(), &dir, vec![ME.to_string()], Timings::default()));
+        let heard: Arc<StdMutex<Vec<Value>>> = Arc::default();
+        let rig = Rig { app, script, auth: auth.clone(), dir, heard };
+        rig.cycle();
+        assert!(rig.cache_file().exists());
+        // The user signs out while the add is on its way.
+        let handle = rig.handle().clone();
+        *hooked.hook.lock().unwrap() = Some(Box::new(move || {
+            auth.sign_out_local().unwrap();
+            handle.state::<CalendarEngine>().signed_out(&handle);
+        }));
+        assert_eq!(rig.add(new(ME, "Planning", at(now + 7 * HOUR), at(now + 8 * HOUR))).unwrap_err(), SIGN_IN_FIRST);
+        assert_eq!(rig.writes().len(), 1, "it was sent");
+        assert!(!rig.cache_file().exists(), "and nothing was written after the sign-out");
+        assert_eq!(rig.data(), off());
+        assert!(rig.engine().lock().cache.is_empty());
+        // A delete or a refusal that comes back late touches nothing either.
+        let stale = rig.engine().lock().account - 1;
+        assert!(!rig.engine().forget_event(rig.handle(), stale, ME, "m1"));
+        assert!(rig.engine().took(rig.handle(), stale, ME, &own("x", "Late", now + HOUR), "change").is_err());
+        assert!(!rig.cache_file().exists());
+    }
+
+    #[test]
+    fn the_add_form_gets_the_user_s_own_chosen_calendars_primary_first_from_memory() {
+        let now = now();
+        let rig = rigged("event-calendars", reads(now), Some(&testing::write_scope()), &[WORK, TEAM, ME]);
+        // Nothing known yet.
+        assert!(rig.engine().event_calendars().is_empty());
+        rig.cycle();
+        let asked = rig.script.sent().len();
+        let calendars = rig.engine().event_calendars();
+        assert_eq!(
+            serde_json::to_value(&calendars).unwrap(),
+            json!([
+                { "id": ME, "name": "Personal", "color": "#9fe1e7", "primary": true, "chosen": true, "writable": true },
+                { "id": WORK, "name": "Work", "color": "#f83a22", "primary": false, "chosen": true, "writable": true }
+            ])
+        );
+        assert_eq!(rig.script.sent().len(), asked, "from memory");
+        // Settings says which may be written to, chosen or not.
+        let infos = run(rig.engine().calendars(rig.handle())).unwrap();
+        let writable: Vec<(&str, bool)> = infos.iter().map(|info| (info.id.as_str(), info.writable)).collect();
+        assert_eq!(writable, [(WORK, true), (ME, true), (TEAM, false)]);
+        // Without the write permission, none.
+        let read_only = rigged("event-calendars-read-only", reads(now), Some(&testing::every_scope()), &[ME, WORK]);
+        read_only.cycle();
+        assert!(read_only.engine().event_calendars().is_empty());
+        assert!(run(read_only.engine().calendars(read_only.handle())).unwrap().iter().all(|info| !info.writable));
+        assert!(rigged("event-calendars-nobody", Script::new(), None, &[ME]).engine().event_calendars().is_empty());
+    }
+
+    #[test]
+    fn what_the_page_sends_reads_as_the_contract_has_it() {
+        let event: NewEvent = serde_json::from_value(json!({
+            "calendarId": ME, "title": "Lunch",
+            "start": { "date": null, "dateTime": "2026-11-16T12:00:00+02:00", "timeZone": "Europe/Bucharest" },
+            "end": { "date": null, "dateTime": "2026-11-16T13:00:00+02:00", "timeZone": "Europe/Bucharest" }
+        }))
+        .unwrap();
+        assert_eq!((event.calendar_id.as_str(), event.title.as_str(), event.start.time_zone.as_deref()), (ME, "Lunch", Some("Europe/Bucharest")));
+        let edit: EventEdit = serde_json::from_value(json!({ "title": "Renamed" })).unwrap();
+        assert_eq!((edit.title.as_deref(), edit.start.is_none(), edit.end.is_none()), (Some("Renamed"), true, true));
+        let edit: EventEdit = serde_json::from_value(json!({ "start": { "date": "2026-11-16" }, "end": { "date": "2026-11-17" } })).unwrap();
+        assert_eq!((edit.title, edit.start.unwrap().date.as_deref()), (None, Some("2026-11-16")));
+        assert!(serde_json::from_value::<EventEdit>(json!({})).unwrap().title.is_none());
     }
 
     #[test]

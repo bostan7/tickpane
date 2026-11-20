@@ -91,6 +91,9 @@ pub struct DoneToday {
     pub stale_since: Option<u64>,
     /// False until the source has been asked once: there is no count to show yet.
     pub ready: bool,
+    /// The source the list was read for, as the engine held it when the list
+    /// was made: the done history files it under that one.
+    pub source_kind: SourceKind,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -227,7 +230,7 @@ fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>
         (None, _) => (DoneSource::Source, None, None),
     };
     let ready = done.listed.is_some() || done.problem.is_some();
-    let view = DoneToday { items: listed.iter().map(|each| each.entry.clone()).collect(), source, problem, stale_since, ready };
+    let view = DoneToday { items: listed.iter().map(|each| each.entry.clone()).collect(), source, problem, stale_since, ready, source_kind: done.source };
     (view, listed)
 }
 

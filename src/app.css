@@ -117,6 +117,24 @@
   --event-surface: rgba(184, 164, 255, 0.1);
   --event-hover: rgba(184, 164, 255, 0.18);
 
+  /* Adding and changing calendar events: the event form's labels, its time
+     and date fields, the Task | Event switch of the add box, and an event
+     that is being dragged to another day. Not skinnable. */
+  --event-form-label-width: 50px;
+  --event-time-width: 64px;
+  --event-date-width: 136px;
+  /* The padding of the form's date, time and calendar fields, and of its buttons. */
+  --event-field-padding: 3px 8px;
+  --event-button-padding: 4px 13px;
+  /* The switch: the gap between its two buttons, the room under it, a button's padding and its pill shape. */
+  --add-mode-gap: 4px;
+  --add-mode-margin: 6px;
+  --add-mode-padding: 1px 9px;
+  --add-mode-radius: 999px;
+  --add-mode-selected: color-mix(in srgb, var(--accent) 16%, transparent);
+  --add-mode-selected-edge: color-mix(in srgb, var(--accent) 55%, transparent);
+  --event-dragging-opacity: 0.45;
+
   /* Find and plan: search matches, dragging a task to another day, the focus
      task and its timer. */
   --search-mark: rgba(255, 207, 92, 0.3);
@@ -140,6 +158,23 @@
   --drag-ghost-padding: 4px 10px;
   --drop-empty-height: 30px;
   --timer-line-height: 2px;
+
+  /* Day at a glance: the Timeline's axis (the times on its left, the line,
+     an item's dot, the free time and the line that says now) and the week
+     strip over Done today (its bars and their track). Derived from the
+     colours above, not skinnable. */
+  --timeline-gutter: 40px;
+  /* On a 12-hour clock ("10:00 AM"). */
+  --timeline-gutter-wide: 54px;
+  --timeline-time: var(--text-3);
+  --timeline-line: var(--hairline-strong);
+  --timeline-dot-size: 7px;
+  --timeline-task-dot: var(--accent);
+  --timeline-free: var(--text-3);
+  --timeline-now: var(--accent);
+  --week-bar: color-mix(in srgb, var(--done-mark) 75%, transparent);
+  --week-bar-track: var(--fill-hover);
+  --week-bar-height: 22px;
 }
 
 *,

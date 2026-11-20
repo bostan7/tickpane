@@ -296,7 +296,7 @@
         <h3 class="name">Outlook calendars in the widget</h3>
         <button class="link spaced" type="button" disabled={loading} onclick={() => void loadCalendars()}>{loading ? "Loading…" : "Reload"}</button>
       </div>
-      <p class="note">Tickpane only reads them. Their events show in Today and Upcoming.</p>
+      <p class="note">Tickpane only reads them. Their events show in Today, the Timeline and Upcoming.</p>
 
       {#if loading && calendars === null}
         <p class="note quiet" role="status">Loading your calendars…</p>

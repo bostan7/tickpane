@@ -8,7 +8,7 @@ vi.hoisted(() => {
 
 import type { CalendarEvent } from "./backend";
 import { formatTime } from "./dates";
-import { eventDays, eventsByDay, eventsOnDay, safeColor, whenInWords } from "./events";
+import { eventDays, eventsByDay, eventsOnDay, safeColor, spanOf, whenInWords } from "./events";
 
 let nextKey = 1;
 
@@ -18,6 +18,8 @@ function event(fields: Partial<CalendarEvent> & { from?: string; to?: string }):
   const time = (text?: string) => (text === undefined ? { date: null, dateTime: null, timeZone: null } : isDate(text) ? { date: text, dateTime: null, timeZone: null } : { date: null, dateTime: text, timeZone: null });
   return {
     key: `cal|${nextKey++}`,
+    provider: "google",
+    editable: false,
     calendarId: "cal",
     calendarName: "Personal",
     color: null,
@@ -194,6 +196,42 @@ describe("events outside the shown days", () => {
     expect(eventDays(bad)).toEqual([]);
     expect(eventsOnDay([bad], "2026-11-12", NOW)).toEqual([]);
     expect(whenInWords(bad, "2026-11-12")).toBe("");
+  });
+});
+
+describe("spanOf", () => {
+  it("gives an all-day event's days and no instants", () => {
+    expect(spanOf(event({ from: "2026-11-12", to: "2026-11-15" }))).toEqual({ allDay: true, firstDay: "2026-11-12", lastDay: "2026-11-14", startAt: null, endAt: null });
+    // An end missing or not after the start: one day.
+    expect(spanOf(event({ from: "2026-11-12" }))).toMatchObject({ firstDay: "2026-11-12", lastDay: "2026-11-12" });
+    expect(spanOf(event({ from: "2026-11-12", to: "2026-11-12" }))).toMatchObject({ firstDay: "2026-11-12", lastDay: "2026-11-12" });
+  });
+
+  it("gives a timed event's instants and the local days it touches", () => {
+    expect(spanOf(event({ from: "2026-11-12T22:00:00+02:00", to: "2026-11-13T02:00:00+02:00" }))).toEqual({
+      allDay: false,
+      firstDay: "2026-11-12",
+      lastDay: "2026-11-13",
+      startAt: at(2026, 11, 12, 22),
+      endAt: at(2026, 11, 13, 2),
+    });
+    // An end at midnight exactly does not touch the next day.
+    expect(spanOf(event({ from: "2026-11-12T22:00:00+02:00", to: "2026-11-13T00:00:00+02:00" }))?.lastDay).toBe("2026-11-12");
+    // In UTC, read in the PC's zone: 23:30 UTC is 01:30 the next day in Bucharest.
+    expect(spanOf(event({ from: "2026-11-12T23:30:00Z", to: "2026-11-13T00:30:00Z" }))).toMatchObject({ firstDay: "2026-11-13", lastDay: "2026-11-13" });
+  });
+
+  it("makes an event with no end, or one not after its start, a moment", () => {
+    for (const to of [undefined, "2026-11-12T09:00:00+02:00", "2026-11-12T08:00:00+02:00"]) {
+      expect(spanOf(event({ from: "2026-11-12T09:00:00+02:00", to }))).toEqual({ allDay: false, firstDay: "2026-11-12", lastDay: "2026-11-12", startAt: at(2026, 11, 12, 9), endAt: at(2026, 11, 12, 9) });
+    }
+  });
+
+  it("is null when the start cannot be read", () => {
+    const bad = event({});
+    bad.start = { date: null, dateTime: "not a time", timeZone: null };
+    expect(spanOf(bad)).toBeNull();
+    expect(spanOf(event({}))).toBeNull();
   });
 });
 

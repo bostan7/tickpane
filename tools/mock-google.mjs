@@ -107,6 +107,46 @@
 //   tentative, a cancelled one, a working-location one, one with an HTML description and a
 //   link, one without a title, and "Quarterly planning" on both Personal and Work (same
 //   iCalUID). Attendees use example.com addresses only.
+//   Since milestone 15 the list also has "Team (shared)" (team-shared@group.calendar.google.com,
+//   accessRole owner but dataOwner colleague@example.com, so NOT owned by the user) and the
+//   calendar list entries carry dataOwner on secondary calendars ("Work" is owned: its dataOwner is
+//   the primary calendar's id). "Owned" = primary, or accessRole owner with dataOwner = the primary id.
+//   Every event carries creator and organizer ({email, displayName?, self}). Added to the data (both
+//   modes): on Personal "Design sync" organised by Sam Example with attendees (the user's entry has
+//   self:true, accepted), "Planning chat with Alex" (the user's own, with a guest), "Weekly review"
+//   (own, repeating weekly from two weeks back, same weekday as today, 17:00), "Day off" (own,
+//   all-day), "Focus block" / "Call with Dana" / "Pick up the parcel" (plain own events today and in
+//   the next days); on Team (shared) "Team retro" and "Team offsite" (all-day).
+//
+// Calendar writes (Calendar API v3, since milestone 15)   behave as Google's events.insert/patch/delete
+//   POST   calendars/{id}/events          insert: summary, description, location, start, end (required),
+//        attendees, transparency, recurrence, optional id. Answers 200 with the event: a new id,
+//        status "confirmed", htmlLink, iCalUID, created/updated, creator and organizer self.
+//   PATCH  calendars/{id}/events/{eventId}   partial: only the given fields change; inside start/end a
+//        key set to null is removed (so {"start":{"date":"2026-11-16","dateTime":null,"timeZone":null}}
+//        turns a timed event all-day). On an instance id (<series>_<YYYYMMDDTHHMMSSZ>) it creates or
+//        updates the exception of that one occurrence, keeping recurringEventId and originalStartTime;
+//        {"status":"cancelled"} cancels just that occurrence. 200 with the event.
+//   DELETE calendars/{id}/events/{eventId}   204, empty body. The event is cancelled (reads with a sync
+//        token show {id, status:"cancelled"}); on an instance only that occurrence is cancelled. Already
+//        deleted: 410 deleted "Resource has been deleted". Unknown: 404 notFound.
+//   If-Match (PATCH and DELETE): every event and instance carries an `etag` that changes with every
+//        change of it (a write, or /control/event-edit, event-delete, decline: "made elsewhere"). With
+//        If-Match naming another etag (a comma list, or "*" for any) the write changes nothing and answers
+//        412 conditionNotMet "Precondition Failed" (location If-Match, status FAILED_PRECONDITION).
+//        Without If-Match, as before. A 404 or 410 comes before the 412.
+//   Checks: a write needs one of the scopes calendar, calendar.events, calendar.events.owned (full URLs),
+//        else 403 insufficientPermissions / PERMISSION_DENIED. A reader or free/busy calendar: 403
+//        forbidden "You need to have writer access to this calendar." with any scope; with only
+//        calendar.events.owned a calendar that is not owned gets the same 403. start and end must both be
+//        date or both dateTime (400 invalid "Invalid start time."), the end after the start (400
+//        timeRangeEmpty "The specified time range is empty."), insert without start/end 400 required
+//        "Missing end time.". sendUpdates (all|externalOnly|none) is validated and logged, not acted on
+//        (the mock sends no mail). Each write bumps the data version, so reads with a sync token return
+//        it. /control/offline and /control/fail?api=calendar act on writes like on reads.
+//   Write log: every write (method, decoded calendar id, event id, sendUpdates or null, ifMatch or null, body, status) is
+//        in /control/log and in /control/writes; the mock's stderr gets one line per write with
+//        sendUpdates.
 //
 // Control endpoints (GET, no auth; answers are JSON), for driving tests
 //   /control/state            lists, tasks, calendars and events, the settings below, the
@@ -119,7 +159,9 @@
 //                             (error=access_denied), partial-tasks (grants only the Tasks scope
 //                             of those asked), partial-calendar (only the calendar scopes),
 //                             calendar-events-only (everything asked but the calendarlist
-//                             scope), wrong-state (a different state comes back), no-refresh
+//                             scope), calendar-read-only (everything asked but calendar.events.owned:
+//                             granular consent with the write box unticked; approve grants it),
+//                             wrong-state (a different state comes back), no-refresh
 //                             (the token answer has no refresh_token), page (an HTML page
 //                             with Allow and Deny links, for a person)
 //   /control/access-ttl?seconds=N   lifetime of access tokens issued from now on (3599)
@@ -156,9 +198,11 @@
 //                             a date or N days from today (end is the day AFTER the last day;
 //                             default start+1)
 //   /control/event-edit?cal=&id=&title=&start=&end=   changes an event, or an instance id
-//                             (makes it a modified instance); bumps the sync version
+//                             (makes it a modified instance); bumps the sync version and its etag
+//                             (answers {ok, ver, etag}), so a write with the etag from before gets 412
 //   /control/event-delete?cal=&id=   cancels an event or one instance (like an EXDATE)
 //   /control/decline?cal=&id=   the user's own attendee entry becomes declined (added if missing)
+//   /control/writes           the Calendar write log (list); /control/writes?clear=1 empties it
 //   /control/expire-sync      every sync token issued so far (events and calendarList) answers 410
 //   /control/calendar-add?id=&summary=   /control/calendar-rename?id=&name=   /control/calendar-delete?id=
 //                             calendar list changes (for calendarList syncToken tests)
@@ -176,9 +220,12 @@ const PRIMARY = "tickpane-test@example.com";
 const WORK = "work-test@group.calendar.google.com";
 const HOLIDAYS = "en.romanian#holiday@group.v.calendar.google.com";
 const BUSY = "colleague-busy@group.calendar.google.com";
+const TEAM = "team-shared@group.calendar.google.com";
+const COLLEAGUE = "colleague@example.com";
 
 const G = "https://www.googleapis.com/auth/";
 const SCOPE = {
+  calWrite: G + "calendar.events.owned",
   tasks: G + "tasks",
   tasksRead: G + "tasks.readonly",
   calList: G + "calendar.calendarlist.readonly",
@@ -188,7 +235,8 @@ const TASKS_RW = [SCOPE.tasks];
 const TASKS_R = [SCOPE.tasks, SCOPE.tasksRead];
 const CAL_LIST = [G + "calendar", G + "calendar.readonly", G + "calendar.calendarlist", SCOPE.calList];
 const CAL_EVENTS = [G + "calendar", G + "calendar.readonly", G + "calendar.events", SCOPE.calEvents];
-const KNOWN_SCOPES = new Set([...TASKS_R, ...CAL_LIST, ...CAL_EVENTS, "openid", "email", "profile"]);
+const CAL_WRITE = [G + "calendar", G + "calendar.events", SCOPE.calWrite];
+const KNOWN_SCOPES = new Set([...TASKS_R, ...CAL_LIST, ...CAL_EVENTS, ...CAL_WRITE, "openid", "email", "profile"]);
 
 // ---------------------------------------------------------------- time helpers
 const DAY = 86400000;
@@ -278,7 +326,7 @@ class HttpError extends Error {
     this.headers = headers;
   }
 }
-const GRPC = { 400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 410: "GONE", 429: "RESOURCE_EXHAUSTED", 500: "INTERNAL" };
+const GRPC = { 400: "INVALID_ARGUMENT", 401: "UNAUTHENTICATED", 403: "PERMISSION_DENIED", 404: "NOT_FOUND", 410: "GONE", 412: "FAILED_PRECONDITION", 429: "RESOURCE_EXHAUSTED", 500: "INTERNAL" };
 function gErr(status, reason, message, extra = {}, headers = {}) {
   return new HttpError(status, {
     error: {
@@ -323,6 +371,7 @@ function init() {
     refresh: new Map(),
     secrets: new Set(),
     log: [],
+    writes: [],
   };
   clockOffset = 0;
   buildTasks();
@@ -701,8 +750,9 @@ function tasksApi(method, segs, q, body, grant) {
 // ---------------------------------------------------------------- Calendar data
 const CAL_BASE = {
   [PRIMARY]: { summary: "Personal", timeZone: BUC, backgroundColor: "#9fe1e7", foregroundColor: "#000000", accessRole: "owner", primary: true },
-  [WORK]: { summary: "Work Test Calendar", summaryOverride: "Work", timeZone: BUC, backgroundColor: "#f83a22", foregroundColor: "#000000", accessRole: "owner" },
+  [WORK]: { summary: "Work Test Calendar", summaryOverride: "Work", timeZone: BUC, backgroundColor: "#f83a22", foregroundColor: "#000000", accessRole: "owner", dataOwner: PRIMARY },
   [HOLIDAYS]: { summary: "Holidays in Romania", timeZone: "Europe/Bucharest", backgroundColor: "#16a765", foregroundColor: "#000000", accessRole: "reader" },
+  [TEAM]: { summary: "Team (shared)", timeZone: BUC, backgroundColor: "#fad165", foregroundColor: "#000000", accessRole: "owner", dataOwner: COLLEAGUE },
   [BUSY]: { summary: "Colleague (free/busy)", timeZone: "Europe/London", backgroundColor: "#a47ae2", foregroundColor: "#000000", accessRole: "freeBusyReader" },
 };
 function addCal(id, o) {
@@ -720,13 +770,34 @@ function addEvent(calId, o) {
   const tz = o.tz ?? cal.timeZone;
   const ev = {
     id, cal: calId, status: o.status ?? "confirmed", summary: o.summary, description: o.description, location: o.location,
-    allDay: !!o.allDay, tz, rrule: o.rrule ?? null, exceptions: new Map(), attendees: o.attendees, eventType: o.eventType ?? "default",
+    allDay: !!o.allDay, tz, rrule: o.rrule ?? null, exceptions: new Map(), attendees: o.attendees, organizer: o.organizer, creator: o.creator, eventType: o.eventType ?? "default",
     transparency: o.transparency, iCalUID: o.iCalUID ?? `${id}@google.com`, created: iso(now() - 20 * DAY), updated: iso(now() - 3 * DAY), ver: S.ver,
   };
   if (ev.allDay) { ev.startDay = o.s; ev.endDay = o.e ?? dayStr(dayNum(o.s) + 1); }
   else { ev.startMs = o.startMs ?? wallToInstant(o.s, tz); ev.endMs = o.endMs ?? wallToInstant(o.e, tz); }
   S.events.push(ev);
   return ev;
+}
+// Events added in milestone 15 (both modes): organiser/creator, guests, a repeating own event, an own
+// all-day event, plain own events, and two on the shared (not owned) Team calendar.
+function addM15Events() {
+  const SAM = { email: "sam@example.com", displayName: "Sam Example" };
+  addEvent(PRIMARY, {
+    summary: "Design sync", s: wallAt(1, 10), e: wallAt(1, 10, 45), organizer: { ...SAM, self: false }, creator: { ...SAM, self: false },
+    attendees: [{ ...SAM, organizer: true, responseStatus: "accepted" }, ME("accepted"), { email: "alex@example.com", responseStatus: "needsAction" }],
+  });
+  addEvent(PRIMARY, {
+    summary: "Planning chat with Alex", s: wallAt(2, 15), e: wallAt(2, 15, 30),
+    attendees: [{ email: PRIMARY, organizer: true, self: true, responseStatus: "accepted" }, { email: "alex@example.com", responseStatus: "needsAction" }],
+  });
+  addEvent(PRIMARY, { id: eid("series:own-weekly"), summary: "Weekly review", s: wallAt(-14, 17), e: wallAt(-14, 17, 30), rrule: "RRULE:FREQ=WEEKLY" });
+  addEvent(PRIMARY, { summary: "Day off", allDay: true, s: dayPlus(4), transparency: "transparent" });
+  addEvent(PRIMARY, { summary: "Focus block", s: wallAt(0, 10), e: wallAt(0, 11) });
+  addEvent(PRIMARY, { summary: "Call with Dana", s: wallAt(1, 14), e: wallAt(1, 14, 30) });
+  addEvent(PRIMARY, { summary: "Pick up the parcel", s: wallAt(3, 12), e: wallAt(3, 12, 30) });
+  const colleague = { email: COLLEAGUE, displayName: "Colleague", self: false };
+  addEvent(TEAM, { summary: "Team retro", s: wallAt(1, 15), e: wallAt(1, 16), creator: colleague });
+  addEvent(TEAM, { summary: "Team offsite", allDay: true, s: dayPlus(6), e: dayPlus(7), creator: colleague });
 }
 function buildCalendars() {
   for (const [id, base] of Object.entries(CAL_BASE)) if (!DEMO || id !== BUSY) addCal(id, base);
@@ -743,6 +814,7 @@ function buildCalendars() {
     addEvent(WORK, { summary: "Sprint planning", s: wallAt(2, 10), e: wallAt(2, 11, 30) });
     addEvent(WORK, { summary: "1:1 with Sam", s: wallAt(3, 16), e: wallAt(3, 16, 30) });
     addEvent(HOLIDAYS, { summary: "Local holiday", allDay: true, s: dayPlus(5), transparency: "transparent" });
+    addM15Events();
     return;
   }
   addEvent(PRIMARY, { summary: "Dentist appointment", s: wallAt(0, 15), e: wallAt(0, 16), location: "Dental clinic, 12 Example Street" });
@@ -783,6 +855,7 @@ function buildCalendars() {
   // holidays: all-day only
   addEvent(HOLIDAYS, { summary: "Local holiday", allDay: true, s: dayPlus(3), transparency: "transparent" });
   addEvent(HOLIDAYS, { summary: "Spring fair day", allDay: true, s: dayPlus(20), transparency: "transparent" });
+  addM15Events();
 }
 
 // ---------------------------------------------------------------- Calendar logic
@@ -795,6 +868,7 @@ function calJson(c) {
   };
   if (c.hidden) o.hidden = true;
   if (c.primary) o.primary = true;
+  if (c.dataOwner) o.dataOwner = c.dataOwner;
   if (c.accessRole === "owner") o.conferenceProperties = { allowedConferenceSolutionTypes: ["hangoutsMeet"] };
   return o;
 }
@@ -879,8 +953,8 @@ function eventJson(v) {
   if (v.summary !== undefined) o.summary = v.summary;
   if (v.description !== undefined) o.description = v.description;
   if (v.location !== undefined) o.location = v.location;
-  o.creator = { email: PRIMARY, self: true };
-  o.organizer = ev.cal === PRIMARY ? { email: PRIMARY, self: true } : { email: ev.cal, displayName: cal?.summary, self: ev.cal === WORK };
+  o.creator = ev.creator ? { ...ev.creator } : { email: PRIMARY, self: true };
+  o.organizer = ev.organizer ? { ...ev.organizer } : ev.cal === PRIMARY ? { email: PRIMARY, self: true } : { email: ev.cal, displayName: cal?.summary, self: ev.cal === WORK || ev.cal === TEAM };
   o.start = whenJson(v, "start");
   o.end = whenJson(v, "end");
   if (v.instance) { o.recurringEventId = ev.id; o.originalStartTime = v.originalStartTime; }
@@ -1023,8 +1097,177 @@ function findEvent(calId, id) {
   }
   return null;
 }
-function calendarApi(method, segs, q, grant) {
-  if (method !== "GET") throw notFound();
+// ---- Calendar writes
+const isOwned = (c) => !!c.primary || (c.accessRole === "owner" && c.dataOwner === PRIMARY);
+const noWriter = () => gErr(403, "forbidden", "You need to have writer access to this calendar.");
+const goneErr = () => gErr(410, "deleted", "Resource has been deleted");
+function parseWhen(w, which, tzDefault) {
+  const bad = () => gErr(400, "invalid", `Invalid ${which} time.`);
+  if (w === null || typeof w !== "object" || Array.isArray(w)) throw bad();
+  const hasDate = w.date !== undefined && w.date !== null;
+  const hasDt = w.dateTime !== undefined && w.dateTime !== null;
+  if (hasDate === hasDt) throw bad();
+  if (hasDate) {
+    if (typeof w.date !== "string" || !validDay(w.date)) throw bad();
+    return { allDay: true, day: w.date };
+  }
+  const tz = w.timeZone ?? tzDefault;
+  if (typeof w.dateTime !== "string" || typeof tz !== "string") throw bad();
+  try { new Intl.DateTimeFormat("en-US", { timeZone: tz }); } catch { throw bad(); }
+  let ms = parseRfc3339(w.dateTime);
+  if (Number.isNaN(ms) && w.timeZone != null) {
+    const m = /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2})$/.exec(w.dateTime);
+    if (m && !Number.isNaN(Date.parse(`${m[1]}Z`))) ms = wallToInstant(m[1], tz);
+  }
+  if (Number.isNaN(ms)) throw bad();
+  return { allDay: false, ms, tz };
+}
+// start/end objects -> {allDay, startDay,endDay | startMs,endMs, tz}
+function resolveTimes(sw, ew, tzDefault) {
+  const s = parseWhen(sw, "start", tzDefault);
+  const e = parseWhen(ew, "end", s.tz ?? tzDefault);
+  if (s.allDay !== e.allDay) throw gErr(400, "invalid", "Invalid start time.");
+  const empty = () => gErr(400, "timeRangeEmpty", "The specified time range is empty.");
+  if (s.allDay) {
+    if (dayNum(e.day) <= dayNum(s.day)) throw empty();
+    return { allDay: true, startDay: s.day, endDay: e.day };
+  }
+  if (e.ms <= s.ms) throw empty();
+  return { allDay: false, startMs: s.ms, endMs: e.ms, tz: s.tz };
+}
+// JSON-merge of a patched start/end into the current one: a key set to null is removed.
+function mergeWhen(cur, given) {
+  if (given === null || typeof given !== "object" || Array.isArray(given)) return given;
+  const out = { ...cur };
+  for (const [k, v] of Object.entries(given)) { if (v === null) delete out[k]; else out[k] = v; }
+  return out;
+}
+function normAttendees(arr) {
+  if (!Array.isArray(arr)) throw invalid();
+  const out = arr.map((a) => {
+    if (a === null || typeof a !== "object" || typeof a.email !== "string" || !a.email.includes("@")) throw invalid("Invalid attendee email.");
+    const r = { email: a.email };
+    if (typeof a.displayName === "string") r.displayName = a.displayName;
+    if (a.email === PRIMARY) { r.self = true; if (a.organizer) r.organizer = true; }
+    r.responseStatus = typeof a.responseStatus === "string" ? a.responseStatus : a.email === PRIMARY ? "accepted" : "needsAction";
+    return r;
+  });
+  if (out.length && !out.some((a) => a.email === PRIMARY)) out.unshift({ email: PRIMARY, organizer: true, self: true, responseStatus: "accepted" });
+  return out;
+}
+const textField = (b, k) => {
+  if (!(k in b)) return undefined;
+  if (b[k] !== null && typeof b[k] !== "string") throw invalid();
+  return b[k];
+};
+function checkStatus(b) {
+  if ("status" in b && !["confirmed", "tentative", "cancelled"].includes(b.status)) throw invalid("Invalid value for: status");
+}
+// If-Match on a patch or delete: the event (or instance) must still have one of the etags given
+// ("*" matches any), else 412 conditionNotMet "Precondition Failed", as Google answers it.
+const preconditionFailed = () => gErr(412, "conditionNotMet", "Precondition Failed", { location: "If-Match", locationType: "header" });
+function checkIfMatch(ifMatch, view) {
+  if (ifMatch === undefined || ifMatch === null) return;
+  const wanted = String(ifMatch).split(",").map((s) => s.trim()).filter(Boolean);
+  if (wanted.includes("*")) return;
+  if (!wanted.includes(eventJson(view).etag)) throw preconditionFailed();
+}
+function writeEvent(method, cal, segs, q, grant, body, ifMatch) {
+  needScope(grant, CAL_WRITE);
+  const c = calById(segs[1]);
+  if (!c) throw notFound();
+  if (c.accessRole !== "owner" && c.accessRole !== "writer") throw noWriter();
+  if (!grant.scope.some((s) => s === G + "calendar" || s === G + "calendar.events") && !isOwned(c)) throw noWriter();
+  const su = q.get("sendUpdates");
+  if (su !== null && !["all", "externalOnly", "none"].includes(su)) throw invalid("Invalid value for: sendUpdates");
+  const stamp = iso(now());
+  if (method === "POST") {
+    if (body === null || typeof body !== "object" || Array.isArray(body)) throw invalid();
+    if (!body.start) throw gErr(400, "required", "Missing end time.");
+    if (!body.end) throw gErr(400, "required", "Missing end time.");
+    checkStatus(body);
+    const r = resolveTimes(body.start, body.end, c.timeZone);
+    let id = body.id;
+    if (id !== undefined) {
+      if (typeof id !== "string" || !/^[a-v0-9]{5,1024}$/.test(id)) throw invalid("Invalid resource id value.");
+      if (S.events.some((e) => e.cal === c.id && e.id === id)) throw gErr(409, "duplicate", "The requested identifier already exists.");
+    } else {
+      const al = "0123456789abcdefghijklmnopqrstuv";
+      id = Array.from(crypto.randomBytes(26), (b) => al[b % 32]).join("");
+    }
+    const rec = Array.isArray(body.recurrence) && typeof body.recurrence[0] === "string" && /^RRULE:/.test(body.recurrence[0]) ? body.recurrence[0] : null;
+    const o = { id, summary: textField(body, "summary") ?? undefined, description: textField(body, "description") ?? undefined, location: textField(body, "location") ?? undefined, rrule: rec, transparency: body.transparency === "transparent" ? "transparent" : undefined, status: body.status ?? "confirmed" };
+    if (r.allDay) { o.allDay = true; o.s = r.startDay; o.e = r.endDay; } else { o.startMs = r.startMs; o.endMs = r.endMs; o.tz = r.tz; }
+    if (body.attendees) o.attendees = normAttendees(body.attendees);
+    const ev = addEvent(c.id, o);
+    ev.created = ev.updated = stamp;
+    ev.organizer = c.id === PRIMARY ? { email: PRIMARY, self: true } : { email: c.id, displayName: c.summary, self: true };
+    ev.creator = { email: PRIMARY, self: true };
+    ev.ver = bump();
+    return [200, eventJson(viewOf(ev))];
+  }
+  const f = findEvent(c.id, segs[3]);
+  if (!f) throw notFound();
+  if (method === "DELETE") {
+    if (f.stamp) {
+      if (f.view.status === "cancelled") throw goneErr();
+      checkIfMatch(ifMatch, f.view);
+      f.ev.exceptions.set(f.stamp, { ...(f.ev.exceptions.get(f.stamp) ?? {}), cancelled: true, ver: bump(), updated: stamp });
+    } else {
+      if (f.ev.status === "cancelled") throw goneErr();
+      checkIfMatch(ifMatch, f.view);
+      f.ev.status = "cancelled";
+      f.ev.updated = stamp;
+      f.ev.ver = bump();
+    }
+    return [204];
+  }
+  // PATCH
+  if (body === null || typeof body !== "object" || Array.isArray(body)) throw invalid();
+  checkStatus(body);
+  const v = f.view;
+  if (!f.stamp && f.ev.status === "cancelled" && body.status !== "confirmed") throw goneErr();
+  checkIfMatch(ifMatch, v);
+  let r = null;
+  if (body.start !== undefined || body.end !== undefined) {
+    const sw = body.start === undefined ? whenJson(v, "start") : mergeWhen(whenJson(v, "start"), body.start);
+    const ew = body.end === undefined ? whenJson(v, "end") : mergeWhen(whenJson(v, "end"), body.end);
+    r = resolveTimes(sw, ew, v.tz);
+    if ((f.stamp || f.ev.rrule) && r.allDay !== v.allDay) throw gErr(400, "invalid", "Invalid start time.");
+  }
+  const att = body.attendees === undefined ? undefined : body.attendees === null ? [] : normAttendees(body.attendees);
+  const fields = {};
+  for (const k of ["summary", "description", "location"]) { const t = textField(body, k); if (t !== undefined) fields[k] = t; }
+  const ver = bump();
+  if (f.stamp) {
+    const x = { ...(f.ev.exceptions.get(f.stamp) ?? {}), ver, updated: stamp };
+    for (const [k, t] of Object.entries(fields)) x[k] = t ?? "";
+    if (att !== undefined) x.attendees = att;
+    if (r) { if (r.allDay) { x.startDay = r.startDay; x.endDay = r.endDay; } else { x.startMs = r.startMs; x.endMs = r.endMs; } }
+    if (body.status === "cancelled") x.cancelled = true;
+    else if (body.status !== undefined) x.cancelled = false;
+    f.ev.exceptions.set(f.stamp, x);
+    return [200, eventJson(findEvent(c.id, segs[3]).view)];
+  }
+  const ev = f.ev;
+  for (const [k, t] of Object.entries(fields)) ev[k] = t === null ? undefined : t;
+  if (att !== undefined) ev.attendees = att.length ? att : undefined;
+  if (body.transparency !== undefined) ev.transparency = body.transparency === "transparent" ? "transparent" : undefined;
+  if (body.status !== undefined) ev.status = body.status;
+  if (r) {
+    ev.allDay = r.allDay;
+    if (r.allDay) { ev.startDay = r.startDay; ev.endDay = r.endDay; delete ev.startMs; delete ev.endMs; }
+    else { ev.startMs = r.startMs; ev.endMs = r.endMs; ev.tz = r.tz; delete ev.startDay; delete ev.endDay; }
+  }
+  ev.updated = stamp;
+  ev.ver = ver;
+  return [200, eventJson(viewOf(ev))];
+}
+function calendarApi(method, segs, q, grant, body, ifMatch) {
+  if (method !== "GET") {
+    if (segs[0] === "calendars" && segs[2] === "events" && ((segs.length === 3 && method === "POST") || (segs.length === 4 && (method === "PATCH" || method === "DELETE")))) return writeEvent(method, null, segs, q, grant, body, ifMatch);
+    throw notFound();
+  }
   if (segs[0] === "users" && segs[1] === "me" && segs[2] === "calendarList") {
     needScope(grant, CAL_LIST);
     if (segs.length === 3) return [200, calendarListApi(q)];
@@ -1059,6 +1302,7 @@ function grantedFor(asked, mode) {
   if (mode === "partial-tasks") return set.filter((s) => TASKS_R.includes(s));
   if (mode === "partial-calendar") return set.filter((s) => CAL_LIST.includes(s) || CAL_EVENTS.includes(s));
   if (mode === "calendar-events-only") return set.filter((s) => s !== SCOPE.calList);
+  if (mode === "calendar-read-only") return set.filter((s) => s !== SCOPE.calWrite);
   return set;
 }
 const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" })[c]);
@@ -1256,9 +1500,20 @@ async function route(req, res) {
   const rawBody = await readBody(req);
   const entry = logEntry(req, url, rawBody);
   let dropped = false;
+  // Calendar writes also go into the write log (the stderr line shows sendUpdates)
+  let writeEntry = null;
+  const wm = req.method !== "GET" ? /^\/calendar\/v3\/calendars\/([^/]+)\/events(?:\/([^/]+))?$/.exec(p) : null;
+  if (wm && ((req.method === "POST" && !wm[2]) || ((req.method === "PATCH" || req.method === "DELETE") && wm[2]))) {
+    let wbody = null;
+    try { wbody = rawBody ? JSON.parse(rawBody) : null; } catch { wbody = "(not shown)"; }
+    writeEntry = { n: S.writes.length + 1, time: iso(now()), method: req.method, calendarId: decodeURIComponent(wm[1]), eventId: wm[2] ? decodeURIComponent(wm[2]) : null, sendUpdates: url.searchParams.get("sendUpdates"), ifMatch: req.headers["if-match"] ?? null, body: wbody, status: null };
+    S.writes.push(writeEntry);
+    const we = writeEntry;
+    res.on("close", () => console.error(`write ${we.method} calendar=${we.calendarId} event=${we.eventId ?? "(new)"} sendUpdates=${we.sendUpdates ?? "(none given)"} -> ${we.status ?? "dropped"}`));
+  }
   if (S.offline) { dropped = true; res.on("close", () => { entry.status = "dropped"; }); return req.socket.destroy(); }
   const writeHead = res.writeHead.bind(res);
-  res.writeHead = (s, ...rest) => { entry.status = s; return writeHead(s, ...rest); };
+  res.writeHead = (s, ...rest) => { entry.status = s; if (writeEntry) writeEntry.status = s; return writeHead(s, ...rest); };
   res.on("close", () => { if (dropped) entry.status = "dropped"; });
   if (S.slowMs) await sleep(S.slowMs);
   const segsOf = (prefix) => p.slice(prefix.length).split("/").filter(Boolean).map((s) => decodeURIComponent(s));
@@ -1296,7 +1551,7 @@ async function route(req, res) {
     }
     const [status, obj] = api === "tasks"
       ? tasksApi(req.method, segsOf("/tasks/v1/"), url.searchParams, body, grant)
-      : calendarApi(req.method, segsOf("/calendar/v3/"), url.searchParams, grant);
+      : calendarApi(req.method, segsOf("/calendar/v3/"), url.searchParams, grant, body, req.headers["if-match"]);
     if (lostAnswer) { dropped = true; return req.socket.destroy(); }
     send(res, status, obj);
   } catch (e) {
@@ -1358,10 +1613,14 @@ function controlRun(name, q) {
   switch (name) {
     case "state": return state();
     case "log": return safeLog();
+    case "writes": {
+      if (q.get("clear") === "1") { S.writes = []; return ok(); }
+      return S.writes;
+    }
     case "reset": init(); return ok();
     case "authorize": {
       const mode = q.get("mode") ?? "approve";
-      if (!["approve", "deny", "partial-tasks", "partial-calendar", "calendar-events-only", "wrong-state", "no-refresh", "page"].includes(mode)) throw new Error("unknown mode");
+      if (!["approve", "deny", "partial-tasks", "partial-calendar", "calendar-events-only", "calendar-read-only", "wrong-state", "no-refresh", "page"].includes(mode)) throw new Error("unknown mode");
       S.mode = mode;
       return ok({ mode });
     }
@@ -1466,7 +1725,7 @@ function controlRun(name, q) {
         ev.updated = stamp;
         ev.ver = ver;
       }
-      return ok({ ver });
+      return ok({ ver, etag: eventJson(findEvent(cal.id, q.get("id")).view).etag });
     }
     case "event-delete": {
       const cal = calParam(q);
