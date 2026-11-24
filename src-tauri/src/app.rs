@@ -199,15 +199,18 @@ pub struct UiState {
     pub counts: Option<DueCounts>,
     /// Set when the settings file could not be read at startup, until the user has read this.
     pub settings_problem: Option<String>,
-    /// The name of the active source's token entry in Windows Credential Manager.
+    /// The name of the default source's token entry in Windows Credential Manager.
     pub token_entry: &'static str,
     /// A test run against stand-ins for the task services.
     pub mock_api: bool,
     pub version: &'static str,
-    /// The source the tasks come from now.
+    /// The default source: where new tasks go. With one source shown, the
+    /// one the tasks come from.
     pub source: SourceInfo,
-    /// Every source, Todoist first.
+    /// Every source, Todoist first; `active` for those shown.
     pub sources: Vec<SourceInfo>,
+    /// The sources whose tasks the widget shows, in `SourceKind::ALL` order.
+    pub shown: Vec<SourceKind>,
     /// The Google sign-in, for Google Tasks and Google Calendar.
     pub google: GoogleStatus,
     /// The Microsoft sign-in, for Microsoft To Do and Outlook Calendar.
@@ -236,7 +239,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
     let skin_notice = held(&state.skin_notice).clone();
     let engine = app.state::<SyncEngine>();
     let sources = engine.source_infos();
-    let source = sources.iter().find(|each| each.active).or(sources.first()).cloned().expect("there is always a source");
+    let source = sources.iter().find(|each| each.is_default).or(sources.first()).cloned().expect("there is always a source");
     let google = GoogleStatus { calendars: settings.google.calendars.clone(), ..app.state::<Arc<GoogleAuth>>().status() };
     let microsoft = MicrosoftStatus { calendars: settings.microsoft.calendars.clone(), ..app.state::<Arc<MicrosoftAuth>>().status() };
     let folder = engine.local_secret(SourceKind::Markdown);
@@ -277,6 +280,7 @@ pub fn ui_state(app: &AppHandle) -> UiState {
         version: env!("CARGO_PKG_VERSION"),
         source,
         sources,
+        shown: engine.shown(),
         google,
         microsoft,
         parse_add_text: settings.parse_add_text,
@@ -814,7 +818,7 @@ fn start_peek(app: &AppHandle) {
     // which the widget then takes it, so that it goes back there after the peek.
     quick_add::close(app);
     if desktop_pin::peek() {
-        // The list is being looked at: worth asking the source and the calendars for what changed.
+        // The list is being looked at: worth asking every shown source and the calendars for what changed.
         app.state::<SyncEngine>().refresh();
         app.state::<CalendarEngine>().refresh();
         app.state::<OutlookEngine>().refresh();
@@ -844,32 +848,43 @@ pub fn after_disconnect(app: &AppHandle) {
     broadcast(app);
 }
 
-/// The tasks come from another source now. A project or filter view belongs
-/// to the source that left, so the widget goes back to Today; the counts in
-/// the tray wait for the page to count the new tasks.
-pub fn after_source_switch(app: &AppHandle, kind: SourceKind) {
+/// Other sources are shown now, or new tasks go to another one. The settings
+/// keep both (`shownSources` per `settings::shown_to_keep`); a project view
+/// whose project no shown source has, or a filter view with no shown source
+/// that runs filters, belongs to a source that left, so the widget goes back
+/// to Today; the counts in the tray wait for the page to count the tasks.
+/// One shown source switching to another is the switch there always was.
+pub fn after_shown_change(app: &AppHandle) {
+    let engine = app.state::<SyncEngine>();
+    let (shown, default) = (engine.shown(), engine.default_kind());
+    let filters = engine.filter_source().is_some();
     update(app, |settings| {
-        settings.source = kind;
-        if matches!(settings.view, View::Project { .. } | View::Filter { .. }) {
+        settings.source = default;
+        settings.shown_sources = settings::shown_to_keep(&settings.shown_sources, &shown);
+        let gone = match &settings.view {
+            View::Project { project_id } => !engine.knows_project(project_id),
+            View::Filter { .. } => !filters,
+            _ => false,
+        };
+        if gone {
             settings.view = View::default();
         }
     });
-    app.state::<SyncEngine>().set_filter_query(app, None);
+    let filter_query = app.state::<AppState>().settings().view.filter_query();
+    engine.set_filter_query(app, filter_query);
     *held(&app.state::<AppState>().counts) = None;
     broadcast(app);
 }
 
 /// Puts Markdown options in use (checked first; the error is a sentence for
 /// the user, and then nothing changed), keeps them in the settings and tells
-/// the pages. With the notes in use, they are read again at once.
+/// the pages. With the notes shown, they are read again at once.
 pub fn set_markdown_options(app: &AppHandle, options: MarkdownOptions) -> Result<(), String> {
     let engine = app.state::<SyncEngine>();
     let source = engine.markdown().ok_or("The Markdown notes cannot be set up in this build.")?;
     let options = source.set_options(options)?;
     update(app, |settings| settings.markdown = options);
-    if engine.active_kind() == SourceKind::Markdown {
-        engine.refresh();
-    }
+    engine.refresh_lane(SourceKind::Markdown);
     broadcast(app);
     Ok(())
 }

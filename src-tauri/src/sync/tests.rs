@@ -14,6 +14,7 @@ use tauri::{App, AppHandle, Listener, Manager, State};
 
 use super::*;
 use crate::credentials::MemoryStore;
+use crate::google::GoogleAuth;
 use crate::source::fake::{self, Call, FakeSource, Op};
 use crate::source::model::DueInput;
 use crate::source::{Change, ChangeKind, NewTask};
@@ -82,6 +83,11 @@ fn rig(name: &str, active: SourceKind, saved: &[SourceKind]) -> Rig {
 }
 
 fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timings) -> Rig {
+    shown_rig(name, &[active], active, saved, timings)
+}
+
+/// An engine showing `shown`, new tasks going to `default`, with secrets saved for `saved`.
+fn shown_rig(name: &str, shown: &[SourceKind], default: SourceKind, saved: &[SourceKind], timings: Timings) -> Rig {
     let dir = std::env::temp_dir().join(format!("tickpane-engine-{}-{name}", std::process::id()));
     let _ = fs::remove_dir_all(&dir);
     fs::create_dir_all(&dir).unwrap();
@@ -97,7 +103,7 @@ fn rig_with(name: &str, active: SourceKind, saved: &[SourceKind], timings: Timin
     let markdown = Arc::new(FakeSource::plain(SourceKind::Markdown, MARKDOWN_SECRET));
     let microsoft = Arc::new(FakeSource::plain(SourceKind::MicrosoftTodo, fake::MICROSOFT_SECRET));
     let sources = Sources::of_five(todoist.clone(), notion.clone(), google.clone(), markdown.clone(), microsoft.clone());
-    let engine = SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, dir.clone(), active, None, timings);
+    let engine = SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, dir.clone(), shown, default, None, timings);
 
     let app = mock_app();
     app.manage(engine);
@@ -161,7 +167,7 @@ impl Rig {
     fn restart(&self, active: SourceKind, timings: Timings) -> App<MockRuntime> {
         let sources = Sources::of_five(self.todoist.clone(), self.notion.clone(), self.google.clone(), self.markdown.clone(), self.microsoft.clone());
         let app = mock_app();
-        app.manage(SyncEngine::with_parts(sources, self.secrets.clone(), self.local.clone(), true, self.dir.clone(), active, None, timings));
+        app.manage(SyncEngine::with_parts(sources, self.secrets.clone(), self.local.clone(), true, self.dir.clone(), &[active], active, None, timings));
         app
     }
 
@@ -181,6 +187,35 @@ impl Rig {
 
     fn forget_events(&self) {
         self.events.lock().unwrap().clear();
+    }
+}
+
+/// What the tests of one source ask of the engine, in the shapes they asked
+/// the engine of 0.18.0: what concerns one source goes to the default lane,
+/// which, with one source shown, is the only one.
+impl SyncEngine {
+    fn bundle(&self) -> DataBundle {
+        self.default_lane().bundle()
+    }
+
+    async fn cycle<R: Runtime>(&self, app: &AppHandle<R>) -> Duration {
+        self.default_lane().cycle(app).await
+    }
+
+    fn lock(&self) -> MutexGuard<'_, Inner> {
+        self.default_lane().lock()
+    }
+
+    fn active_kind(&self) -> SourceKind {
+        self.default_kind()
+    }
+
+    fn default_done(&self) -> DoneToday {
+        self.default_lane().done_today()
+    }
+
+    async fn add<R: Runtime>(&self, app: &AppHandle<R>, text: String, due: Option<DueInput>, project_id: Option<String>) -> Result<Option<Task>, String> {
+        self.add_with(app, None, text, due, project_id, None, Vec::new()).await
     }
 }
 
@@ -276,7 +311,7 @@ fn an_unreachable_source_is_tried_at_least_every_half_minute_while_changes_wait(
             assert_eq!(engine.cycle(app).await, std::time::Duration::from_secs(expected));
         }
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
-        engine.complete(app, "1".into()).unwrap();
+        engine.complete(app, None, "1".into()).unwrap();
         until("the close to join the queue", || engine.bundle().status.pending == 1).await;
         // A change waits: the source is asked again within half a minute.
         rig.todoist.fail(Op::Sync, ApiError::Network("no connection".into()));
@@ -290,7 +325,7 @@ fn a_tick_goes_out_after_the_undo_window_and_after_a_network_error_waits_in_the_
     let (engine, app) = (rig.engine(), rig.handle());
     rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
     run(async {
-        engine.complete(app, "1".into()).unwrap();
+        engine.complete(app, None, "1".into()).unwrap();
         // It leaves the list at once, with Undo on offer, and nothing has been sent.
         assert_eq!(engine.bundle().data.closing, [ClosingTask { id: "1".into(), undoable: true }]);
         assert_eq!(rig.shown(), ["Buy milk"]);
@@ -334,7 +369,7 @@ fn undo_within_the_window_sends_nothing() {
     let rig = connected("undo", SourceKind::Todoist, &[("1", "Call dentist")]);
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
-        engine.complete(app, "1".into()).unwrap();
+        engine.complete(app, None, "1".into()).unwrap();
         assert_eq!(rig.shown(), Vec::<String>::new());
         engine.undo_complete(app);
         assert_eq!(rig.shown(), ["Call dentist"]);
@@ -352,7 +387,7 @@ fn a_close_the_source_refuses_brings_the_task_back_with_a_notice() {
     let (engine, app) = (rig.engine(), rig.handle());
     rig.todoist.refuse("1", "Item not found");
     run(async {
-        engine.complete(app, "1".into()).unwrap();
+        engine.complete(app, None, "1".into()).unwrap();
         until("the notice", || !rig.events(NOTICE_EVENT).is_empty()).await;
         assert_eq!(rig.events(NOTICE_EVENT), [json!({ "tasks": ["Call dentist"], "reason": "Item not found." })]);
         assert_eq!(rig.shown(), ["Buy milk", "Call dentist"]);
@@ -461,11 +496,11 @@ fn done_today_merges_the_source_s_list_with_what_was_completed_here_and_a_comple
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         rig.todoist.complete_elsewhere("a", now_ms() - 60 * 60 * 1000);
-        engine.complete(app, "b".into()).unwrap();
+        engine.complete(app, None, "b".into()).unwrap();
         until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
-        until("both completions to be listed", || engine.done_today().items.len() == 2).await;
+        until("both completions to be listed", || engine.default_done().items.len() == 2).await;
 
-        let done = engine.done_today();
+        let done = engine.default_done();
         let ids: Vec<&str> = done.items.iter().map(|each| each.id.as_str()).collect();
         // Newest first; the one done here is listed once, though both lists have it.
         assert_eq!(ids, ["b", "a"]);
@@ -476,14 +511,14 @@ fn done_today_merges_the_source_s_list_with_what_was_completed_here_and_a_comple
 
         // Taking "b" back: it shows again at once and the source is told.
         let key = done.items[0].key.clone();
-        engine.restore(app, key).await.unwrap();
+        engine.restore(app, None, key).await.unwrap();
         assert_eq!(rig.shown(), ["Done here", "Still open"]);
         assert!(rig.todoist.open_task("b").is_some());
         let last = rig.todoist.sent_changes().pop().unwrap();
         assert!(matches!(&last[0].kind, ChangeKind::Uncomplete { task_id } if task_id == "b"));
-        let left: Vec<String> = engine.done_today().items.iter().map(|each| each.id.clone()).collect();
+        let left: Vec<String> = engine.default_done().items.iter().map(|each| each.id.clone()).collect();
         assert_eq!(left, ["a"]);
-        assert_eq!(engine.restore(app, "b@1".into()).await.unwrap_err(), "That task is no longer among the ones completed lately.");
+        assert_eq!(engine.restore(app, None, "b@1".into()).await.unwrap_err(), "That task is no longer among the ones completed lately.");
     });
 }
 
@@ -512,7 +547,7 @@ fn switching_sends_the_ticks_and_leaves_the_other_source_alone_and_back_again_sh
         assert_eq!(engine.token_entry(), "Tickpane (mock API): Todoist API token");
 
         // Ticked a moment before the switch: it goes to Todoist first, without waiting.
-        engine.complete(app, "t2".into()).unwrap();
+        engine.complete(app, None, "t2".into()).unwrap();
         rig.forget_events();
         engine.set_source(app, SourceKind::Notion).await.unwrap();
         assert_eq!(closes(&rig.todoist.sent_changes().concat()), ["t2"]);
@@ -538,7 +573,7 @@ fn switching_sends_the_ticks_and_leaves_the_other_source_alone_and_back_again_sh
         // Notion in use: read, ticked, synced again.
         engine.cycle(app).await;
         assert_eq!(rig.shown(), ["Notion page"]);
-        engine.complete(app, "n1".into()).unwrap();
+        engine.complete(app, None, "n1".into()).unwrap();
         until("the Notion close to be settled", || engine.bundle().data.closing.is_empty()).await;
         engine.cycle(app).await;
         assert!(rig.cache(SourceKind::Notion).exists());
@@ -687,7 +722,7 @@ fn texts_name_the_source_in_use() {
 
         let (note, _) = engine.disconnect_source(app, SourceKind::Notion).await.unwrap();
         assert_eq!(note.as_deref(), Some("1 change waiting for Notion was dropped."));
-        assert_eq!(engine.complete(app, "n1".into()).unwrap_err(), "Connect your Notion account first.");
+        assert_eq!(engine.complete(app, None, "n1".into()).unwrap_err(), "Connect your Notion account first.");
     });
 }
 
@@ -699,7 +734,7 @@ fn a_description_comes_with_the_task_or_from_the_source_when_asked() {
     todoist.todoist.put(described);
     run(async {
         todoist.engine().cycle(todoist.handle()).await;
-        let text = todoist.engine().description(todoist.handle(), "1").await.unwrap();
+        let text = todoist.engine().description(todoist.handle(), None, "1").await.unwrap();
         assert_eq!(text.as_deref(), Some("Ask about [the bill](https://example.com/bill)"));
         // Todoist is not asked: the description came with the task.
         assert!(!todoist.todoist.calls().iter().any(|call| matches!(call, Call::Description(_))));
@@ -707,11 +742,11 @@ fn a_description_comes_with_the_task_or_from_the_source_when_asked() {
 
     let notion = connected("description-asked", SourceKind::Notion, &[("p1", "Notion page")]);
     run(async {
-        let text = notion.engine().description(notion.handle(), "p1").await.unwrap();
+        let text = notion.engine().description(notion.handle(), None, "p1").await.unwrap();
         assert_eq!(text.as_deref(), Some("About [p1](https://example.com/p1)"));
-        assert_eq!(notion.engine().description(notion.handle(), "nope").await.unwrap_err(), "That task is no longer in Notion.");
+        assert_eq!(notion.engine().description(notion.handle(), None, "nope").await.unwrap_err(), "That task is no longer in Notion.");
         notion.notion.fail(Op::Description, ApiError::Server("it answered 502".into()));
-        let failed = notion.engine().description(notion.handle(), "p1").await.unwrap_err();
+        let failed = notion.engine().description(notion.handle(), None, "p1").await.unwrap_err();
         assert_eq!(failed, "The description could not be read. Notion had a problem. Try again in a moment.");
     });
 }
@@ -766,7 +801,7 @@ fn a_notion_mapping_is_put_in_use_and_the_copy_of_another_database_goes() {
     store::save(&dir.join(SourceKind::Notion.cache_file()), &copy).unwrap();
 
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), SourceKind::Notion, None, quick()));
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), &[SourceKind::Notion], SourceKind::Notion, None, quick()));
     let (engine, handle) = (app.state::<SyncEngine>(), app.handle());
     run(async {
         // The database is not shared any more: the loop waits for something to change in Settings.
@@ -817,8 +852,8 @@ fn a_switch_waits_until_the_ticked_tasks_have_reached_the_source_in_use() {
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         engine.cycle(app).await;
-        engine.complete(app, "t2".into()).unwrap();
-        engine.complete(app, "t3".into()).unwrap();
+        engine.complete(app, None, "t2".into()).unwrap();
+        engine.complete(app, None, "t3".into()).unwrap();
         rig.todoist.fail(Op::Send, ApiError::Network("no connection".into()));
         // An event sent while another is being handled on another thread arrives a moment later.
         pause(100).await;
@@ -861,7 +896,7 @@ fn disconnecting_goes_ahead_and_names_the_ticked_tasks_that_could_not_be_sent() 
     let rig = connected_with("disconnect-unsent", SourceKind::Notion, &[("n1", "Notion page"), ("n2", "Another")], patient());
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
-        engine.complete(app, "n1".into()).unwrap();
+        engine.complete(app, None, "n1".into()).unwrap();
         rig.notion.fail(Op::Send, ApiError::Server("it answered 503".into()));
         let (note, active) = engine.disconnect_source(app, SourceKind::Notion).await.unwrap();
         assert!(active);
@@ -876,8 +911,8 @@ fn disconnecting_goes_ahead_and_names_the_ticked_tasks_that_could_not_be_sent() 
         // Two that could not be sent, and then none at all.
         engine.connect_source(app, SourceKind::Notion, NOTION_SECRET.into()).await.unwrap();
         engine.cycle(app).await;
-        engine.complete(app, "n1".into()).unwrap();
-        engine.complete(app, "n2".into()).unwrap();
+        engine.complete(app, None, "n1".into()).unwrap();
+        engine.complete(app, None, "n2".into()).unwrap();
         rig.notion.fail(Op::Send, ApiError::Network("no connection".into()));
         let (note, _) = engine.disconnect_source(app, SourceKind::Notion).await.unwrap();
         assert_eq!(note.as_deref(), Some("2 ticked tasks could not be sent to Notion before it was disconnected, so they are still open there."));
@@ -941,10 +976,10 @@ fn another_notion_database_waits_until_the_ticked_tasks_have_been_sent() {
     store::save(&cache, &copy).unwrap();
 
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets, Arc::new(MemoryStore::default()), true, dir.clone(), SourceKind::Notion, None, patient()));
+    app.manage(SyncEngine::with_parts(sources, secrets, Arc::new(MemoryStore::default()), true, dir.clone(), &[SourceKind::Notion], SourceKind::Notion, None, patient()));
     let (engine, handle) = (app.state::<SyncEngine>(), app.handle());
     run(async {
-        engine.complete(handle, "p1".into()).unwrap();
+        engine.complete(handle, None, "p1".into()).unwrap();
         let refused = engine.set_notion_mapping(handle, mapping("ds2")).await.unwrap_err();
         assert_eq!(refused, "1 ticked task could not be sent to Notion yet. Try again when Notion can be reached.");
         // Nothing has changed: the same database, its copy, the tick.
@@ -1087,7 +1122,7 @@ fn disconnecting_ends_the_account_with_its_source_before_the_secret_goes() {
         assert_eq!(rig.shown(), ["Google task"]);
 
         // Its note comes after the one about ticked tasks that could not be sent.
-        engine.complete(app, "g1".into()).unwrap();
+        engine.complete(app, None, "g1".into()).unwrap();
         rig.google.fail(Op::Send, ApiError::Network("no connection".into()));
         rig.google.answer_forget(Ok(Some("Signed out on this PC.".into())));
         let (note, active) = engine.disconnect_source(app, SourceKind::GoogleTasks).await.unwrap();
@@ -1146,7 +1181,7 @@ fn google_rig(name: &str, active: SourceKind, script: crate::google::http::scrip
     let google = Arc::new(crate::source::google_tasks::GoogleTasksSource::new(auth.clone()));
     let sources = Sources::of(todoist.clone(), Arc::new(FakeSource::plain(SourceKind::Notion, NOTION_SECRET)), google);
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), active, None, patient()));
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), &[active], active, None, patient()));
     GoogleRig { app, secrets, script, auth, todoist, dir }
 }
 
@@ -1170,7 +1205,7 @@ fn signing_out_of_google_sends_the_ticks_then_revokes_then_removes_the_sign_in_a
     run(async {
         engine.cycle(app).await;
         assert!(rig.dir.join(SourceKind::GoogleTasks.cache_file()).exists());
-        engine.complete(app, "g1".into()).unwrap();
+        engine.complete(app, None, "g1".into()).unwrap();
         let (note, active) = engine.disconnect_source(app, SourceKind::GoogleTasks).await.unwrap();
         assert_eq!((note, active), (None, true));
     });
@@ -1288,7 +1323,7 @@ fn microsoft_rig(name: &str, active: SourceKind, script: crate::microsoft::http:
         microsoft,
     );
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), active, None, patient()));
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), Arc::new(MemoryStore::default()), true, dir.clone(), &[active], active, None, patient()));
     MicrosoftRig { app, secrets, script, auth, dir }
 }
 
@@ -1312,7 +1347,7 @@ fn signing_out_of_microsoft_sends_the_ticks_then_removes_the_sign_in_the_copy_an
         assert!(rig.dir.join(SourceKind::MicrosoftTodo.cache_file()).exists());
         let names: Vec<String> = engine.bundle().data.snapshot.tasks.iter().map(|task| task.id.clone()).collect();
         assert_eq!(names, ["L1|m1"]);
-        engine.complete(app, "L1|m1".into()).unwrap();
+        engine.complete(app, None, "L1|m1".into()).unwrap();
         let (note, active) = engine.disconnect_source(app, SourceKind::MicrosoftTodo).await.unwrap();
         assert_eq!((note.as_deref(), active), (Some(crate::microsoft::MICROSOFT_ACCESS_NOTE), true));
     });
@@ -1383,7 +1418,7 @@ fn changes_made_offline_show_at_once_and_go_out_in_order_after_the_next_sync() {
     rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
     run(async {
         engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
-        engine.complete(app, "1".into()).unwrap();
+        engine.complete(app, None, "1".into()).unwrap();
         until("the tick to join the queue", || engine.bundle().status.pending == 2).await;
         let unchanged = engine.update_many(app, vec![edit(json!({ "id": "3", "due": { "date": "2026-11-12" } }))]).await.unwrap();
         assert!(unchanged.is_empty());
@@ -1472,7 +1507,7 @@ fn an_add_that_cannot_be_sent_shows_a_temporary_task_and_goes_out_later_under_th
 
         // It cannot be ticked or changed before it is added.
         let waiting = "That task is still waiting to be added to Todoist.";
-        assert_eq!(engine.complete(app, temporary.id.clone()).unwrap_err(), waiting);
+        assert_eq!(engine.complete(app, None, temporary.id.clone()).unwrap_err(), waiting);
         assert_eq!(engine.update(app, edit(json!({ "id": temporary.id, "content": "x" }))).await.unwrap_err(), waiting);
         let unchanged = engine.update_many(app, vec![edit(json!({ "id": temporary.id, "due": { "date": "2026-11-12" } }))]).await.unwrap();
         assert_eq!(unchanged, [Unchanged { id: temporary.id.clone(), name: "Call mum".into(), reason: waiting.into() }]);
@@ -1540,12 +1575,12 @@ fn a_waiting_change_can_be_discarded_and_nothing_of_it_is_sent() {
 
         pause(100).await;
         rig.forget_events();
-        engine.discard_pending(app, &items[0].id).unwrap();
+        engine.discard_pending(app, None, &items[0].id).unwrap();
         assert_eq!(rig.shown(), ["Call the dentist"]);
         assert!(!rig.events(DATA_EVENT).is_empty());
         assert_eq!(rig.events(STATUS_EVENT).last().unwrap()["pending"], 1);
-        assert_eq!(engine.discard_pending(app, &items[0].id).unwrap_err(), "That change is no longer waiting to be sent.");
-        engine.discard_pending(app, &items[1].id).unwrap();
+        assert_eq!(engine.discard_pending(app, None, &items[0].id).unwrap_err(), "That change is no longer waiting to be sent.");
+        engine.discard_pending(app, None, &items[1].id).unwrap();
         assert_eq!(rig.shown(), ["Call dentist"]);
         assert!(!rig.queue(SourceKind::Todoist).exists());
 
@@ -1720,8 +1755,8 @@ fn at_exit_the_ticked_tasks_join_the_queue_file_before_anything_is_sent_and_the_
     // A change already waiting, and two tasks ticked a moment ago, still in their Undo window.
     rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
     run(engine.update(app, edit(json!({ "id": "3", "content": "Renew the passport" })))).unwrap();
-    engine.complete(app, "1".into()).unwrap();
-    engine.complete(app, "2".into()).unwrap();
+    engine.complete(app, None, "1".into()).unwrap();
+    engine.complete(app, None, "2".into()).unwrap();
     // What the file holds as the request goes out.
     let seen: Arc<Mutex<Vec<String>>> = Arc::default();
     let (path, record) = (rig.queue(SourceKind::Todoist), seen.clone());
@@ -1764,7 +1799,7 @@ fn at_exit_the_ticked_tasks_join_the_queue_file_before_anything_is_sent_and_the_
     assert!(!rig.queue(SourceKind::Todoist).exists());
 
     // When Todoist answers at exit, what went through leaves the file.
-    engine.complete(app, "3".into()).unwrap();
+    engine.complete(app, None, "3".into()).unwrap();
     engine.finish_closes();
     assert!(rig.todoist.open_task("3").is_none());
     assert!(!rig.queue(SourceKind::Todoist).exists());
@@ -1780,7 +1815,7 @@ fn while_nothing_waits_every_write_goes_out_at_once_as_it_always_has() {
     run(async {
         let before = requests(&rig.todoist).len();
         engine.update(app, edit(json!({ "id": "1", "content": "Call the dentist", "priority": 4 }))).await.unwrap();
-        engine.complete(app, "2".into()).unwrap();
+        engine.complete(app, None, "2".into()).unwrap();
         until("the tick to be settled", || engine.bundle().data.closing.is_empty()).await;
         engine.add(app, "Call mum tomorrow".into(), None, None).await.unwrap();
 
@@ -1808,15 +1843,15 @@ fn a_restore_that_cannot_be_sent_waits_in_the_queue_and_shows_the_task_meanwhile
     let rig = connected("queue-restore", SourceKind::Todoist, &[("a", "Done here"), ("b", "Still open")]);
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
-        engine.complete(app, "a".into()).unwrap();
+        engine.complete(app, None, "a".into()).unwrap();
         until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
-        until("the completion to be listed", || engine.done_today().items.len() == 1).await;
-        let key = engine.done_today().items[0].key.clone();
+        until("the completion to be listed", || engine.default_done().items.len() == 1).await;
+        let key = engine.default_done().items[0].key.clone();
 
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
-        engine.restore(app, key).await.unwrap();
+        engine.restore(app, None, key).await.unwrap();
         assert_eq!(rig.shown(), ["Done here", "Still open"]);
-        assert!(engine.done_today().items.is_empty());
+        assert!(engine.default_done().items.is_empty());
         assert_eq!(engine.pending_items()[0].label, "Restore “Done here”");
         assert_eq!(engine.bundle().data.pending[0].kind, PendingKind::Restore);
         assert!(!engine.lock().snapshot.tasks.contains_key("a"));
@@ -1882,7 +1917,7 @@ fn a_tick_keeps_its_place_in_the_order_from_when_the_task_was_ticked() {
     let rig = connected("queue-tick-order", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk")]);
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
-        engine.complete(app, "1".into()).unwrap();
+        engine.complete(app, None, "1".into()).unwrap();
         // Within the Undo window, a rename that cannot be sent.
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
         engine.update(app, edit(json!({ "id": "2", "content": "Buy oat milk" }))).await.unwrap();
@@ -1950,34 +1985,34 @@ fn a_waiting_restore_that_is_discarded_puts_the_completion_back_in_done_today_to
     let rig = connected("queue-restore-discard", SourceKind::Todoist, &[("a", "Done here"), ("b", "Still open")]);
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
-        engine.complete(app, "a".into()).unwrap();
+        engine.complete(app, None, "a".into()).unwrap();
         until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
-        until("the completion to be listed", || engine.done_today().items.len() == 1).await;
-        let key = engine.done_today().items[0].key.clone();
+        until("the completion to be listed", || engine.default_done().items.len() == 1).await;
+        let key = engine.default_done().items[0].key.clone();
 
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
-        engine.restore(app, key.clone()).await.unwrap();
-        assert!(engine.done_today().items.is_empty());
+        engine.restore(app, None, key.clone()).await.unwrap();
+        assert!(engine.default_done().items.is_empty());
         let item = engine.pending_items().remove(0);
         assert_eq!(item.kind, PendingKind::Restore);
         // While it waits, the completion cannot be restored a second time.
-        assert_eq!(engine.restore(app, key.clone()).await.unwrap_err(), "That task is no longer among the ones completed lately.");
+        assert_eq!(engine.restore(app, None, key.clone()).await.unwrap_err(), "That task is no longer among the ones completed lately.");
 
         rig.forget_events();
-        engine.discard_pending(app, &item.id).unwrap();
+        engine.discard_pending(app, None, &item.id).unwrap();
         // Listed again, restorable, and the page is told.
-        let listed = engine.done_today().items;
+        let listed = engine.default_done().items;
         assert_eq!(listed.iter().map(|each| each.key.as_str()).collect::<Vec<_>>(), [key.as_str()]);
         assert!(listed[0].no_restore.is_none());
         assert_eq!(rig.events(DONE_EVENT).last().unwrap()["items"][0]["key"], key.as_str());
         assert_eq!(rig.shown(), ["Still open"]);
 
         // And restored again, now that Todoist answers.
-        engine.restore(app, key).await.unwrap();
+        engine.restore(app, None, key).await.unwrap();
         assert!(rig.todoist.open_task("a").is_some());
         assert_eq!(engine.bundle().status.pending, 0);
         assert_eq!(rig.shown(), ["Done here", "Still open"]);
-        assert!(engine.done_today().items.is_empty());
+        assert!(engine.default_done().items.is_empty());
     });
 }
 
@@ -2023,12 +2058,12 @@ fn a_reminder_goes_by_the_task_as_it_shows_and_counts_a_waiting_completion_as_ti
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
         engine.update(app, edit(json!({ "id": "2", "due": { "date": "2026-11-12T11:00:00" } }))).await.unwrap();
         // Moved while offline: the new time is the one that holds.
-        assert_eq!(engine.occurrence("2", "2026-11-12T11:00:00"), Occurrence::Open);
-        assert_eq!(engine.occurrence("2", "2026-11-12T10:00:00"), Occurrence::Gone);
+        assert_eq!(engine.occurrence(None, "2", "2026-11-12T11:00:00"), Occurrence::Open);
+        assert_eq!(engine.occurrence(None, "2", "2026-11-12T10:00:00"), Occurrence::Gone);
         // Ticked while offline, behind it in the queue: counted as ticked.
-        engine.complete(app, "1".into()).unwrap();
+        engine.complete(app, None, "1".into()).unwrap();
         until("the tick to join the queue", || engine.bundle().status.pending == 2).await;
-        assert_eq!(engine.occurrence("1", "2026-11-12T09:00:00"), Occurrence::Closing);
+        assert_eq!(engine.occurrence(None, "1", "2026-11-12T09:00:00"), Occurrence::Closing);
     });
 }
 
@@ -2102,7 +2137,7 @@ fn notes_rig(name: &str, notes: &[(&str, &str)]) -> NotesRig {
     let google = Arc::new(FakeSource::plain(SourceKind::GoogleTasks, GOOGLE_SECRET));
     let sources = Sources::with_markdown(todoist, notion, google, markdown);
     let app = mock_app();
-    app.manage(SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, cache, SourceKind::Markdown, None, quick()));
+    app.manage(SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, cache, &[SourceKind::Markdown], SourceKind::Markdown, None, quick()));
     NotesRig { app, dir, secrets, local }
 }
 
@@ -2136,7 +2171,7 @@ fn the_engine_reads_ticks_switches_and_disconnects_a_notes_folder() {
 
         // Ticked: written to the note once the Undo window has passed.
         let plumber = rig.id_of("Call the plumber");
-        engine.complete(app, plumber.clone()).unwrap();
+        engine.complete(app, None, plumber.clone()).unwrap();
         assert_eq!(rig.text("Tasks.md"), "# Today\n- [ ] Call the plumber\n- [ ] Buy bread\n");
         until("the tick to reach the note", || rig.text("Tasks.md").contains("- [x] Call the plumber ✅ ")).await;
         until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
@@ -2156,7 +2191,7 @@ fn the_engine_reads_ticks_switches_and_disconnects_a_notes_folder() {
         assert_eq!(rig.shown(), ["Buy bread", "Fix the tap"]);
         engine.cycle(app).await;
         assert_eq!(rig.shown(), ["Buy bread", "Fix the tap"]);
-        assert_eq!(engine.labels(), Vec::<String>::new());
+        assert_eq!(engine.labels(None), Vec::<String>::new());
 
         // Disconnected: the folder, the cache and the index go; the notes stay as they are.
         let index = rig.cache().join(crate::source::markdown::INDEX_FILE);
@@ -2184,16 +2219,16 @@ fn a_repeating_task_with_only_a_start_date_is_listed_done_today_and_can_be_resto
         // Its date is the start date, as a repeating task's.
         let shown = engine.bundle().data.snapshot.tasks.iter().find(|task| task.id == plants).and_then(|task| task.due.clone()).unwrap();
         assert_eq!((shown.date, shown.is_recurring), (today.to_string(), true));
-        engine.complete(app, plants.clone()).unwrap();
+        engine.complete(app, None, plants.clone()).unwrap();
         until("the tick to reach the note", || rig.text("Home.md").contains('✅')).await;
         until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
         engine.refresh_done(app);
-        until("the completion to be listed", || engine.done_today().items.len() == 1).await;
-        let done = engine.done_today().items[0].clone();
+        until("the completion to be listed", || engine.default_done().items.len() == 1).await;
+        let done = engine.default_done().items[0].clone();
         assert_eq!(done.id, plants);
         assert!(done.repeats && done.no_restore.is_none(), "{done:?}");
         // Restored: the added line goes and the ticked one opens again, as it was.
-        engine.restore(app, done.key).await.unwrap();
+        engine.restore(app, None, done.key).await.unwrap();
         until("the restore to reach the note", || rig.text("Home.md") == original).await;
     });
 }
@@ -2232,7 +2267,7 @@ fn a_tick_in_a_note_in_use_waits_in_the_queue_and_goes_in_once_the_note_is_free(
         let bins = rig.id_of("Take out the bins");
         // Obsidian or OneDrive holds the note while the tick goes out.
         let held = fs::OpenOptions::new().read(true).share_mode(0).open(rig.note("Daily.md")).unwrap();
-        engine.complete(app, bins).unwrap();
+        engine.complete(app, None, bins).unwrap();
         until("the tick to wait in the queue", || engine.bundle().status.pending == 1).await;
         let error = engine.bundle().status.pending_error.unwrap();
         assert!(error.contains("“Daily.md” is in use by another program"), "{error}");
@@ -2270,4 +2305,591 @@ fn any_connected_follows_the_saved_secrets_of_every_source() {
         engine.disconnect_source(app, SourceKind::Markdown).await.unwrap();
         assert!(!engine.any_connected());
     });
+}
+
+// ------------------------------------------------------ several sources at once
+
+const BOTH: [SourceKind; 2] = [SourceKind::Todoist, SourceKind::Notion];
+
+/// An engine showing Todoist and Notion (new tasks going to Todoist), both
+/// connected, each holding `todoist` and `notion` tasks, each synced once.
+fn both_rig(name: &str, todoist: &[(&str, &str)], notion: &[(&str, &str)], timings: Timings) -> Rig {
+    let rig = shown_rig(name, &BOTH, SourceKind::Todoist, &BOTH, timings);
+    for (id, content) in todoist {
+        rig.todoist.put(fake::task(id, content));
+    }
+    for (id, content) in notion {
+        rig.notion.put(fake::task(id, content));
+    }
+    run(async {
+        for kind in BOTH {
+            rig.engine().lane(kind).cycle(rig.handle()).await;
+        }
+    });
+    rig
+}
+
+impl Rig {
+    /// The names of one source's tasks on show.
+    fn shown_in(&self, kind: SourceKind) -> Vec<String> {
+        let data = self.engine().lane(kind).bundle().data;
+        let ticked: HashSet<String> = data.closing.iter().map(|closing| closing.id.clone()).collect();
+        let mut names: Vec<String> = data.snapshot.tasks.iter().filter(|task| !ticked.contains(&task.id)).map(|task| task.content.clone()).collect();
+        names.sort();
+        names
+    }
+
+    /// The sources the events of this name were sent for, in order.
+    fn sources_of(&self, name: &str) -> Vec<String> {
+        self.events(name).iter().filter_map(|payload| payload["source"].as_str().map(str::to_string)).collect()
+    }
+}
+
+#[test]
+fn two_shown_sources_each_sync_on_their_own_and_say_which_they_are() {
+    let rig = shown_rig("both-sync", &BOTH, SourceKind::Todoist, &BOTH, quick());
+    rig.todoist.put(fake::task("t1", "Todoist task"));
+    rig.notion.put(fake::task("n1", "Notion page"));
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // Each lane is read by itself, with its own secret.
+        assert_eq!(engine.lane(SourceKind::Notion).cycle(app).await, POLL_INTERVAL);
+        assert_eq!(rig.sources_of(DATA_EVENT), ["notion"]);
+        assert!(rig.sources_of(STATUS_EVENT).iter().all(|source| source == "notion"));
+        assert!(requests(&rig.todoist).is_empty());
+        assert_eq!(engine.lane(SourceKind::Todoist).cycle(app).await, POLL_INTERVAL);
+        assert_eq!(rig.sources_of(DATA_EVENT), ["notion", "todoist"]);
+        assert!(rig.sources_of(STATUS_EVENT).contains(&"todoist".to_string()));
+        assert_eq!(rig.shown_in(SourceKind::Todoist), ["Todoist task"]);
+        assert_eq!(rig.shown_in(SourceKind::Notion), ["Notion page"]);
+
+        // The page's start: every shown source, Todoist first, each saying which it is.
+        let lanes = engine.lanes();
+        assert_eq!(lanes.iter().map(|lane| lane.source).collect::<Vec<_>>(), BOTH);
+        let first = serde_json::to_value(&lanes[0]).unwrap();
+        assert_eq!((first["source"].clone(), first["data"]["source"].clone(), first["status"]["source"].clone()), (json!("todoist"), json!("todoist"), json!("todoist")));
+        assert_eq!(serde_json::to_value(&lanes[1]).unwrap()["data"]["tasks"][0]["id"], "n1");
+        // The ids are the services' own.
+        assert!(engine.lane(SourceKind::Notion).bundle().data.snapshot.tasks.iter().all(|task| task.id == "n1"));
+
+        // Both shown, Todoist the default; the others neither.
+        let infos = engine.source_infos();
+        let flags: Vec<(bool, bool)> = infos.iter().map(|info| (info.active, info.is_default)).collect();
+        assert_eq!(flags, [(true, true), (true, false), (false, false), (false, false), (false, false)]);
+        assert_eq!(serde_json::to_value(&infos[0]).unwrap()["isDefault"], true);
+        assert_eq!(serde_json::to_value(&infos[1]).unwrap()["isDefault"], false);
+        assert_eq!(engine.token_entry(), entry(SourceKind::Todoist));
+        // Each done list names its source.
+        let done: Vec<SourceKind> = engine.done_today().iter().map(|each| each.source_kind).collect();
+        assert_eq!(done, BOTH);
+        // The lanes not shown wait, asking nothing.
+        assert_eq!(engine.lane(SourceKind::GoogleTasks).cycle(app).await, WAIT_FOR_TOKEN);
+        assert!(rig.google.calls().is_empty());
+        let diagnostics = engine.diagnostics();
+        assert_eq!((diagnostics["shown"].clone(), diagnostics["default"].clone()), (json!(["Todoist", "Notion"]), json!("Todoist")));
+        assert_eq!(diagnostics["lanes"][1]["source"], "Notion");
+    });
+}
+
+#[test]
+fn an_action_naming_a_source_reaches_only_it_and_one_naming_none_goes_by_the_id() {
+    let rig = both_rig("both-route", &[("t1", "Todoist task")], &[("n1", "Notion page"), ("n2", "Another page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        let todoist_before = requests(&rig.todoist).len();
+        engine.update(app, edit(json!({ "id": "n1", "content": "Renamed page", "source": "notion" }))).await.unwrap();
+        assert_eq!(rig.notion.open_task("n1").unwrap().content, "Renamed page");
+        assert_eq!(requests(&rig.todoist).len(), todoist_before);
+
+        // No source named: the lane that holds the id.
+        let notion_before = requests(&rig.notion).len();
+        engine.update(app, edit(json!({ "id": "t1", "content": "Renamed task" }))).await.unwrap();
+        assert_eq!(rig.todoist.open_task("t1").unwrap().content, "Renamed task");
+        assert_eq!(requests(&rig.notion).len(), notion_before);
+        engine.complete(app, None, "n2".into()).unwrap();
+        until("the Notion close", || rig.notion.open_task("n2").is_none()).await;
+        assert!(closes(&rig.todoist.sent_changes().concat()).is_empty());
+        let edits = vec![edit(json!({ "id": "t1", "priority": 4 })), edit(json!({ "id": "n1", "priority": 4, "source": "notion" }))];
+        assert!(engine.update_many(app, edits).await.unwrap().is_empty());
+        assert_eq!((rig.todoist.open_task("t1").unwrap().priority, rig.notion.open_task("n1").unwrap().priority), (4, 4));
+
+        // Adds go to the source named, else to the default one.
+        engine.add_with(app, Some(SourceKind::Notion), "Buy milk".into(), None, None, None, Vec::new()).await.unwrap();
+        engine.add_with(app, None, "Call mum".into(), None, None, None, Vec::new()).await.unwrap();
+        assert!(rig.notion.open_names().contains(&"Buy milk".to_string()));
+        assert!(rig.todoist.open_names().contains(&"Call mum".to_string()));
+        assert!(!rig.todoist.open_names().contains(&"Buy milk".to_string()));
+
+        // A source that is not shown is asked nothing.
+        let hidden = engine.complete(app, Some(SourceKind::GoogleTasks), "g1".into()).unwrap_err();
+        assert_eq!(hidden, "Show Google Tasks' tasks in Settings first.");
+        assert!(engine.add_with(app, Some(SourceKind::Markdown), "x".into(), None, None, None, Vec::new()).await.is_err());
+        assert!(rig.google.calls().is_empty() && rig.markdown.calls().is_empty());
+        // The projects asked for are the source's; a task opens with its own source.
+        assert!(engine.projects(Some(SourceKind::GoogleTasks)).is_empty());
+        assert_eq!(engine.source_of_task(None, "n1").unwrap().kind(), SourceKind::Notion);
+        assert_eq!(engine.source_of_task(Some(SourceKind::Todoist), "n1").err().unwrap(), "That task is no longer in Todoist.");
+        assert!(engine.shows_task(SourceKind::Notion, "n1") && !engine.shows_task(SourceKind::Todoist, "n1"));
+    });
+}
+
+#[test]
+fn one_source_offline_signed_out_or_needing_setup_leaves_the_other_syncing() {
+    let rig = both_rig("both-trouble", &[("t1", "Todoist task")], &[("n1", "Notion page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    let (todoist, notion) = (engine.lane(SourceKind::Todoist), engine.lane(SourceKind::Notion));
+    run(async {
+        rig.notion.fail(Op::Sync, ApiError::Network("no connection".into()));
+        assert_eq!(notion.cycle(app).await, Duration::from_secs(15));
+        rig.todoist.put(fake::task("t2", "Added on the phone"));
+        assert_eq!(todoist.cycle(app).await, POLL_INTERVAL);
+        let (t, n) = (todoist.bundle().status, notion.bundle().status);
+        assert_eq!((t.phase, t.error), (Phase::Idle, None));
+        assert_eq!((n.phase, n.error.as_deref()), (Phase::Offline, Some("Could not reach Notion: no connection.")));
+        assert_eq!(rig.shown_in(SourceKind::Todoist), ["Added on the phone", "Todoist task"]);
+        // Offline, its copy still shows.
+        assert_eq!(rig.shown_in(SourceKind::Notion), ["Notion page"]);
+        let offline = rig.events(STATUS_EVENT).into_iter().find(|status| status["phase"] == "offline").unwrap();
+        assert_eq!(offline["source"], "notion");
+
+        rig.notion.fail(Op::Sync, ApiError::Unauthorized);
+        assert_eq!(notion.cycle(app).await, WAIT_FOR_TOKEN);
+        assert_eq!(notion.bundle().status.auth, Auth::Invalid);
+        engine.update(app, edit(json!({ "id": "t1", "content": "Still works" }))).await.unwrap();
+        assert_eq!(rig.todoist.open_task("t1").unwrap().content, "Still works");
+        assert_eq!(todoist.bundle().status.auth, Auth::Ok);
+
+        // A new token for Notion, and then something to set up there: Notion's alone.
+        engine.connect_source(app, SourceKind::Notion, NOTION_SECRET.into()).await.unwrap();
+        let problem = "Choose a Notion database in Settings.";
+        rig.notion.fail(Op::Sync, ApiError::Setup(problem.into()));
+        assert_eq!(notion.cycle(app).await, WAIT_FOR_SETUP);
+        assert_eq!(todoist.cycle(app).await, POLL_INTERVAL);
+        let infos = engine.source_infos();
+        assert_eq!((infos[0].setup.as_deref(), infos[1].setup.as_deref()), (None, Some(problem)));
+        assert_eq!((todoist.bundle().status.setup, notion.bundle().status.setup.as_deref()), (None, Some(problem)));
+    });
+}
+
+#[test]
+fn a_source_whose_ticks_or_queue_cannot_be_sent_is_not_hidden_and_nothing_changes() {
+    let rig = both_rig("both-refuse", &[("t1", "Todoist task")], &[("n1", "Notion page"), ("n2", "Another page")], patient());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.complete(app, Some(SourceKind::Notion), "n1".into()).unwrap();
+        rig.notion.fail(Op::Send, ApiError::Network("no connection".into()));
+        pause(100).await;
+        rig.forget_events();
+        let refused = engine.set_shown(app, vec![SourceKind::Todoist], SourceKind::Todoist).await.unwrap_err();
+        assert_eq!(refused, "1 ticked task could not be sent to Notion yet. Try again when Notion can be reached.");
+        assert_eq!(engine.shown(), BOTH);
+        let notion = engine.lane(SourceKind::Notion).bundle();
+        assert_eq!(notion.data.closing, [ClosingTask { id: "n1".into(), undoable: true }]);
+        assert!(notion.status.has_snapshot && engine.lane(SourceKind::Notion).is_shown());
+        assert!(rig.events(DATA_EVENT).is_empty() && rig.events(FILTER_EVENT).is_empty());
+
+        // A change that waits and cannot be sent holds it back too.
+        engine.undo_complete(app);
+        rig.notion.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.update(app, edit(json!({ "id": "n2", "content": "Renamed" }))).await.unwrap();
+        assert_eq!(engine.pending_items().iter().map(|item| item.source).collect::<Vec<_>>(), [SourceKind::Notion]);
+        rig.notion.fail(Op::Apply, ApiError::Network("no connection".into()));
+        let refused = engine.set_shown(app, vec![SourceKind::Todoist], SourceKind::Todoist).await.unwrap_err();
+        assert_eq!(refused, "1 change could not be sent to Notion yet. Try again when Notion can be reached, or discard them in the pending list.");
+        assert_eq!(engine.shown(), BOTH);
+        assert_eq!(engine.lane(SourceKind::Notion).bundle().status.pending, 1);
+        assert_eq!(rig.shown_in(SourceKind::Notion), ["Notion page", "Renamed"]);
+    });
+
+    // Of three, one hidden before the one that refuses stays hidden, and nothing new is shown.
+    let three = [SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks];
+    let rig = shown_rig("three-refuse", &three, SourceKind::Todoist, &three, patient());
+    rig.todoist.put(fake::task("t1", "Todoist task"));
+    rig.notion.put(fake::task("n1", "Notion page"));
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        for kind in three {
+            engine.lane(kind).cycle(app).await;
+        }
+        engine.complete(app, Some(SourceKind::Notion), "n1".into()).unwrap();
+        rig.notion.fail(Op::Send, ApiError::Network("no connection".into()));
+        let refused = engine.set_shown(app, vec![SourceKind::Markdown], SourceKind::Markdown).await.unwrap_err();
+        assert!(refused.starts_with("1 ticked task could not be sent to Notion yet."), "{refused}");
+        assert_eq!(engine.shown(), [SourceKind::Notion, SourceKind::GoogleTasks]);
+        // Todoist was the default: it is the first still shown now.
+        assert_eq!(engine.default_kind(), SourceKind::Notion);
+        assert!(!engine.lane(SourceKind::Todoist).is_shown() && !engine.lane(SourceKind::Markdown).is_shown());
+        assert_eq!(engine.lane(SourceKind::Todoist).bundle().status.auth, Auth::Missing);
+        // Its copy was kept, for when it is shown again.
+        assert!(store::load(&rig.cache(SourceKind::Todoist)).is_loaded());
+        assert!(rig.markdown.calls().is_empty());
+    });
+}
+
+#[test]
+fn a_shown_source_whose_secret_is_gone_blocks_no_change_and_can_be_turned_off() {
+    // Shown with Todoist when the app last ran, but its secret is not there at start.
+    let rig = shown_rig("both-secret-gone", &BOTH, SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::GoogleTasks], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        assert_eq!(engine.shown(), BOTH.to_vec());
+        assert!(!engine.lane(SourceKind::Notion).is_connected());
+        let three = vec![SourceKind::Todoist, SourceKind::Notion, SourceKind::GoogleTasks];
+
+        // Another source joins: only it has to be connected.
+        assert!(engine.set_shown(app, three.clone(), SourceKind::Todoist).await.unwrap());
+        assert_eq!(engine.shown(), three);
+        // New tasks can go to another connected source, but not to Notion.
+        assert!(engine.set_shown(app, three.clone(), SourceKind::GoogleTasks).await.unwrap());
+        assert_eq!(engine.set_shown(app, three.clone(), SourceKind::Notion).await.unwrap_err(), "Connect Notion first.");
+        assert_eq!((engine.shown(), engine.default_kind()), (three, SourceKind::GoogleTasks));
+
+        // Notion can be turned off.
+        assert!(engine.set_shown(app, vec![SourceKind::Todoist, SourceKind::GoogleTasks], SourceKind::GoogleTasks).await.unwrap());
+        assert_eq!(engine.shown(), [SourceKind::Todoist, SourceKind::GoogleTasks]);
+        assert!(!engine.lane(SourceKind::Notion).is_shown());
+        // And not back on without its secret.
+        assert_eq!(engine.set_shown(app, vec![SourceKind::Todoist, SourceKind::Notion], SourceKind::Todoist).await.unwrap_err(), "Connect Notion first.");
+        assert!(rig.notion.calls().is_empty());
+    });
+}
+
+#[test]
+fn two_sources_are_shown_only_when_both_are_connected_and_the_default_alone_changes_no_lane() {
+    let rig = connected("both-unconnected", SourceKind::Todoist, &[("t1", "Todoist task")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        let refused = engine.set_shown(app, BOTH.to_vec(), SourceKind::Todoist).await.unwrap_err();
+        assert_eq!(refused, "Connect Notion first.");
+        assert_eq!(engine.shown(), [SourceKind::Todoist]);
+        assert!(rig.notion.calls().is_empty());
+
+        rig.notion.put(fake::task("n1", "Notion page"));
+        engine.connect_source(app, SourceKind::Notion, NOTION_SECRET.into()).await.unwrap();
+        // Given out of order, twice, and with a default not among them: kept in order, each once.
+        assert!(engine.set_shown(app, vec![SourceKind::Notion, SourceKind::Todoist, SourceKind::Notion], SourceKind::Markdown).await.unwrap());
+        assert_eq!((engine.shown(), engine.default_kind()), (BOTH.to_vec(), SourceKind::Todoist));
+        // Notion's tasks come with its first read, which its own loop makes.
+        assert_eq!(engine.lane(SourceKind::Notion).cycle(app).await, POLL_INTERVAL);
+        assert_eq!(rig.shown_in(SourceKind::Notion), ["Notion page"]);
+        // Todoist stayed as it was.
+        assert_eq!(rig.shown_in(SourceKind::Todoist), ["Todoist task"]);
+
+        let asked = (requests(&rig.todoist).len(), requests(&rig.notion).len());
+        rig.forget_events();
+        assert!(engine.set_shown(app, BOTH.to_vec(), SourceKind::Notion).await.unwrap());
+        assert_eq!((engine.default_kind(), engine.token_entry()), (SourceKind::Notion, entry(SourceKind::Notion)));
+        assert_eq!((requests(&rig.todoist).len(), requests(&rig.notion).len()), asked);
+        assert!(rig.events(DATA_EVENT).is_empty());
+        assert!(!engine.set_shown(app, BOTH.to_vec(), SourceKind::Notion).await.unwrap());
+    });
+}
+
+#[test]
+fn disconnecting_one_of_two_shown_sources_stops_showing_it_and_moves_the_default() {
+    let rig = both_rig("both-disconnect", &[("t1", "Todoist task")], &[("n1", "Notion page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.set_shown(app, BOTH.to_vec(), SourceKind::Notion).await.unwrap();
+        assert_eq!(engine.disconnect_source(app, SourceKind::Notion).await.unwrap(), (None, true));
+        assert_eq!((engine.shown(), engine.default_kind()), (vec![SourceKind::Todoist], SourceKind::Todoist));
+        assert!(!engine.lane(SourceKind::Notion).is_shown());
+        assert_eq!(rig.secrets.secret(entry(SourceKind::Notion)), None);
+        assert!(!rig.cache(SourceKind::Notion).exists());
+        let infos = engine.source_infos();
+        assert_eq!((infos[1].connected, infos[1].active, infos[0].is_default), (false, false, true));
+        assert_eq!(rig.shown_in(SourceKind::Todoist), ["Todoist task"]);
+        assert_eq!(engine.lane(SourceKind::Notion).cycle(app).await, WAIT_FOR_TOKEN);
+
+        // The only one shown stays, and shows its connect screen.
+        assert_eq!(engine.disconnect_source(app, SourceKind::Todoist).await.unwrap(), (None, true));
+        assert_eq!(engine.shown(), [SourceKind::Todoist]);
+        assert_eq!(engine.lane(SourceKind::Todoist).bundle().status.auth, Auth::Missing);
+    });
+}
+
+#[test]
+fn from_two_shown_sources_to_one_the_other_leaves_as_a_switch_did_and_the_one_staying_is_left_alone() {
+    let rig = both_rig("both-to-one", &[("t1", "Todoist task"), ("t2", "Ticked just now")], &[("n1", "Notion page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.complete(app, Some(SourceKind::Todoist), "t2".into()).unwrap();
+        let notion_asked = requests(&rig.notion).len();
+        // An event sent while another is being handled on another thread arrives a moment later.
+        pause(100).await;
+        rig.forget_events();
+        assert!(engine.set_source(app, SourceKind::Notion).await.unwrap());
+        assert_eq!((engine.shown(), engine.default_kind()), (vec![SourceKind::Notion], SourceKind::Notion));
+        // The tick went to Todoist first, and its copy was saved for next time, to be read in full then.
+        assert_eq!(closes(&rig.todoist.sent_changes().concat()), ["t2"]);
+        let kept = store::load(&rig.cache(SourceKind::Todoist));
+        assert_eq!(kept.tasks.keys().collect::<Vec<_>>(), ["t1"]);
+        assert_eq!(kept.next_sync_token(), FULL_SYNC_TOKEN);
+        assert!(engine.lane(SourceKind::Todoist).bundle().data.snapshot.tasks.is_empty());
+        // Notion was shown already: nothing of it was asked again or sent anew.
+        assert_eq!(requests(&rig.notion).len(), notion_asked);
+        assert!(rig.events(DATA_EVENT).is_empty());
+        assert_eq!(rig.shown(), ["Notion page"]);
+    });
+}
+
+#[test]
+fn a_task_is_not_moved_to_a_project_of_another_source_and_nothing_is_sent() {
+    let rig = both_rig("both-move", &[("t1", "Todoist task")], &[("n1", "Notion page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    let project = |id: &str| -> Project { serde_json::from_value(json!({ "id": id, "name": id })).unwrap() };
+    engine.lane(SourceKind::Todoist).lock().snapshot.projects.insert("work".into(), project("work"));
+    engine.lane(SourceKind::Notion).lock().snapshot.projects.insert("errands".into(), project("errands"));
+    run(async {
+        let asked = (requests(&rig.todoist).len(), requests(&rig.notion).len());
+        let refused = engine.update(app, edit(json!({ "id": "t1", "projectId": "errands", "content": "Renamed" }))).await.unwrap_err();
+        assert_eq!(refused, "Not changed. Tickpane cannot move a task from Todoist to Notion.");
+        let unchanged = engine.update_many(app, vec![edit(json!({ "id": "n1", "projectId": "work", "source": "notion" }))]).await.unwrap();
+        assert_eq!(unchanged, [Unchanged { id: "n1".into(), name: "Notion page".into(), reason: "Tickpane cannot move a task from Notion to Todoist.".into() }]);
+        assert_eq!((requests(&rig.todoist).len(), requests(&rig.notion).len()), asked);
+        assert_eq!(rig.shown_in(SourceKind::Todoist), ["Todoist task"]);
+        // Within its own source the move goes as it always has.
+        engine.update(app, edit(json!({ "id": "t1", "projectId": "work" }))).await.unwrap();
+        assert_eq!(rig.todoist.open_task("t1").unwrap().project_id.as_deref(), Some("work"));
+    });
+}
+
+#[test]
+fn at_exit_the_shown_sources_send_their_ticks_at_once_within_one_exit_timeout() {
+    let timings = Timings { undo_window: Duration::from_secs(60), exit_timeout: Duration::from_secs(1), ..quick() };
+    let rig = both_rig("both-exit", &[("t1", "Todoist task")], &[("n1", "Notion page")], timings);
+    let engine = rig.engine();
+    engine.complete(rig.handle(), Some(SourceKind::Todoist), "t1".into()).unwrap();
+    engine.complete(rig.handle(), Some(SourceKind::Notion), "n1".into()).unwrap();
+    // Each source takes longer than the exit timeout to answer.
+    let slow = Duration::from_millis(1200);
+    rig.todoist.on_send(move || std::thread::sleep(slow));
+    rig.notion.on_send(move || std::thread::sleep(slow));
+
+    let began = std::time::Instant::now();
+    engine.finish_closes();
+    let took = began.elapsed();
+    // One after the other would take twice as long.
+    assert!(took >= slow && took < 2 * timings.exit_timeout, "{took:?}");
+    let sent = |fake: &FakeSource| -> Vec<String> {
+        fake.calls()
+            .into_iter()
+            .filter_map(|call| match call {
+                Call::Send { changes } => Some(closes(&changes).concat()),
+                _ => None,
+            })
+            .collect()
+    };
+    assert_eq!((sent(&rig.todoist), sent(&rig.notion)), (vec!["t1".to_string()], vec!["n1".to_string()]));
+    // Both went through, and their queue files with them.
+    assert!(!rig.queue(SourceKind::Todoist).exists() && !rig.queue(SourceKind::Notion).exists());
+    engine.flush();
+    assert!(store::load(&rig.cache(SourceKind::Todoist)).is_loaded() && store::load(&rig.cache(SourceKind::Notion)).is_loaded());
+}
+
+#[test]
+fn a_change_of_several_tasks_is_not_held_up_by_another_source_that_does_not_answer() {
+    let rig = both_rig("both-bulk", &[("t1", "Todoist task")], &[("n1", "Notion page")], quick());
+    let app = rig.handle().clone();
+    run(async {
+        // Notion receives its edit and does not answer for now.
+        let go_on = rig.notion.hold(Op::Apply);
+        let handle = app.clone();
+        let changing = tauri::async_runtime::spawn(async move {
+            // Notion's edit first: one source after the other, Todoist's would wait for it.
+            let edits = vec![
+                edit(json!({ "id": "n1", "content": "Notion renamed", "source": "notion" })),
+                edit(json!({ "id": "t1", "content": "Todoist renamed", "source": "todoist" })),
+            ];
+            handle.state::<SyncEngine>().update_many(&handle, edits).await
+        });
+        until("Notion holding the edit", || rig.notion.holding() == 1).await;
+        until("Todoist's edit made", || rig.todoist.open_task("t1").is_some_and(|task| task.content == "Todoist renamed")).await;
+        assert_eq!(rig.notion.holding(), 1);
+
+        go_on.notify_one();
+        assert_eq!(changing.await.unwrap(), Ok(Vec::new()));
+        assert_eq!(rig.notion.open_task("n1").unwrap().content, "Notion renamed");
+    });
+}
+
+#[test]
+fn a_change_of_several_tasks_keeps_the_rule_for_what_could_not_be_tried() {
+    // Notion is shown with Todoist, but its secret is gone: it can try nothing.
+    let rig = shown_rig("both-bulk-refused", &BOTH, SourceKind::Todoist, &[SourceKind::Todoist], quick());
+    rig.todoist.put(fake::task("t1", "Todoist task"));
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.lane(SourceKind::Todoist).cycle(app).await;
+        // Nothing could be tried anywhere: the reason alone, as with one source.
+        let reason = engine.update_many(app, vec![edit(json!({ "id": "n1", "content": "Renamed", "source": "notion" }))]).await.unwrap_err();
+        // With Todoist's edit beside it, Todoist's is made and Notion's comes back with that reason.
+        let edits = vec![
+            edit(json!({ "id": "n1", "content": "Renamed", "source": "notion" })),
+            edit(json!({ "id": "t1", "content": "Todoist renamed", "source": "todoist" })),
+        ];
+        let unchanged = engine.update_many(app, edits).await.unwrap();
+        assert_eq!(unchanged.iter().map(|each| (each.id.as_str(), each.reason.as_str())).collect::<Vec<_>>(), [("n1", reason.as_str())]);
+        assert_eq!(rig.todoist.open_task("t1").unwrap().content, "Todoist renamed");
+    });
+}
+
+#[test]
+fn a_filter_view_runs_with_the_source_that_has_filters_and_with_none_shown_goes_nowhere() {
+    let rig = both_rig("both-filter", &[("t1", "Todoist task")], &[("n1", "Notion page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        assert_eq!(engine.filter_source(), Some(SourceKind::Todoist));
+        engine.set_filter_query(app, Some("today".into()));
+        until("the filter result", || engine.lane(SourceKind::Todoist).bundle().filter.is_some()).await;
+        assert_eq!(engine.lane(SourceKind::Todoist).bundle().filter.unwrap().source, SourceKind::Todoist);
+        assert!(engine.lane(SourceKind::Notion).bundle().filter.is_none());
+        assert!(!rig.notion.calls().iter().any(|call| matches!(call, Call::Filter(_))));
+        let result = rig.events(FILTER_EVENT).into_iter().find(|event| !event.is_null()).unwrap();
+        assert_eq!(result["source"], "todoist");
+        // A source that is not shown is not asked to sync, nor are its reminders' tasks open.
+        engine.refresh_lane(SourceKind::GoogleTasks);
+        assert!(rig.google.calls().is_empty());
+        assert_eq!(engine.occurrence(Some(SourceKind::GoogleTasks), "n1", "x"), Occurrence::Gone);
+        assert!(!engine.knows_project("nothing"));
+    });
+    // Without Todoist shown there is no filter to run, and the query goes nowhere.
+    let notion = connected("notion-filter", SourceKind::Notion, &[("n1", "Notion page")]);
+    assert_eq!(notion.engine().filter_source(), None);
+    notion.engine().set_filter_query(notion.handle(), Some("today".into()));
+    assert!(notion.engine().lane(SourceKind::Notion).lock().filter_query.is_none());
+}
+
+#[test]
+fn another_sources_new_secret_leaves_the_filter_answer_of_the_source_that_runs_the_filter() {
+    let rig = both_rig("both-filter-kept", &[("t1", "Todoist task")], &[("n1", "Notion page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.set_filter_query(app, Some("today".into()));
+        until("the filter result", || engine.lane(SourceKind::Todoist).bundle().filter.is_some()).await;
+        rig.forget_events();
+        // Notion's token checked again in Settings, then a sign-in saved again:
+        // Notion starts over, but it runs no filter, so the page hears nothing
+        // about one, and Todoist's answer stays where it is.
+        engine.connect_source(app, SourceKind::Notion, NOTION_SECRET.into()).await.unwrap();
+        assert_eq!(engine.take_secret(app, SourceKind::Notion, NOTION_SECRET.into()).await, None);
+        assert!(!rig.events(DATA_EVENT).is_empty());
+        assert!(rig.events(FILTER_EVENT).is_empty(), "{:?}", rig.events(FILTER_EVENT));
+        assert!(engine.lane(SourceKind::Todoist).bundle().filter.is_some());
+
+        // Todoist's own new token clears its answer, as it always did, and its
+        // filter runs again with the same query.
+        engine.connect_source(app, SourceKind::Todoist, TODOIST_SECRET.into()).await.unwrap();
+        assert_eq!(rig.events(FILTER_EVENT), [Value::Null]);
+        assert!(engine.lane(SourceKind::Todoist).bundle().filter.is_none());
+        engine.lane(SourceKind::Todoist).cycle(app).await;
+        until("the filter run again", || engine.lane(SourceKind::Todoist).bundle().filter.is_some()).await;
+        assert_eq!(engine.lane(SourceKind::Todoist).bundle().filter.unwrap().query, "today");
+    });
+}
+
+#[test]
+fn another_notion_database_leaves_the_filter_answer_of_the_source_that_runs_the_filter() {
+    use crate::notion::client::script::{self, Script};
+    use crate::notion::client::Method;
+    use crate::source::notion::{DoneMapping, NotionMapping, NotionSource, PropertyRef};
+
+    let schema = |data_source: &str| {
+        json!({
+            "object": "data_source", "id": data_source, "title": [{ "plain_text": "Tasks" }],
+            "parent": { "type": "database_id", "database_id": format!("db-{data_source}") },
+            "properties": {
+                "Name": { "id": "title", "name": "Name", "type": "title", "title": {} },
+                "Due": { "id": "d", "name": "Due", "type": "date", "date": {} },
+                "Done": { "id": "x", "name": "Done", "type": "checkbox", "checkbox": {} }
+            }
+        })
+    };
+    let notion_api = Arc::new(Script::new().on(Method::Get, "data_sources/ds2", vec![script::ok(schema("ds2"))]));
+    let property = |id: &str, name: &str| PropertyRef { id: id.into(), name: name.into() };
+    let mapping = |data_source: &str| NotionMapping {
+        data_source_id: data_source.into(),
+        database_id: format!("db-{data_source}"),
+        database_name: "Tasks".into(),
+        title: property("title", "Name"),
+        date: property("d", "Due"),
+        done: DoneMapping::Checkbox { property: property("x", "Done") },
+        priority: None,
+        project: None,
+        tags: None,
+    };
+    let dir = std::env::temp_dir().join(format!("tickpane-engine-{}-both-notion-database", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let secrets = Arc::new(MemoryStore::default());
+    secrets.put(entry(SourceKind::Todoist), TODOIST_SECRET);
+    secrets.put(entry(SourceKind::Notion), NOTION_SECRET);
+    let todoist = Arc::new(FakeSource::new(SourceKind::Todoist, TODOIST_SECRET));
+    todoist.put(fake::task("t1", "Todoist task"));
+    let notion = Arc::new(NotionSource::with_transport(Some(mapping("ds1")), notion_api, script::QUICK));
+    let sources = Sources::with_notion(todoist, notion.clone());
+
+    let app = mock_app();
+    app.manage(SyncEngine::with_parts(sources, secrets, Arc::new(MemoryStore::default()), true, dir.clone(), &BOTH, SourceKind::Todoist, None, quick()));
+    let filters: Arc<Mutex<Vec<Value>>> = Arc::default();
+    {
+        let filters = filters.clone();
+        app.listen_any(FILTER_EVENT, move |event| filters.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap_or(Value::Null)));
+    }
+    let (engine, handle) = (app.state::<SyncEngine>(), app.handle());
+    run(async {
+        engine.lane(SourceKind::Todoist).cycle(handle).await;
+        engine.set_filter_query(handle, Some("today".into()));
+        until("the filter result", || engine.lane(SourceKind::Todoist).bundle().filter.is_some()).await;
+        filters.lock().unwrap().clear();
+
+        engine.set_notion_mapping(handle, mapping("ds2")).await.unwrap();
+        assert_eq!(notion.mapping(), Some(mapping("ds2")));
+        // Notion starts over with the other database; the page hears nothing
+        // about a filter, and Todoist's answer stays.
+        assert!(filters.lock().unwrap().is_empty(), "{:?}", filters.lock().unwrap());
+        assert!(engine.lane(SourceKind::Todoist).bundle().filter.is_some());
+    });
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn a_request_naming_no_source_finds_its_lane_by_any_id_it_holds() {
+    let rig = both_rig("both-ids", &[("t1", "Todoist task")], &[("n1", "Notion page")], patient());
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        // A completion listed in Notion's done list, by its key.
+        rig.notion.complete_elsewhere("n1", now_ms() - 60_000);
+        engine.lane(SourceKind::Notion).cycle(app).await;
+        until("Notion's done list", || engine.lane(SourceKind::Notion).done_today().items.len() == 1).await;
+        let key = engine.lane(SourceKind::Notion).done_today().items[0].key.clone();
+        assert_eq!(engine.route(None, Some(&key)).unwrap().kind(), SourceKind::Notion);
+        // A task still to be added, by its temporary id, and its waiting change by its id.
+        rig.notion.fail(Op::Add, ApiError::Network("no connection".into()));
+        let temporary = engine.add_with(app, Some(SourceKind::Notion), "Buy milk".into(), None, None, None, Vec::new()).await.unwrap().unwrap();
+        assert!(queue::is_temp(&temporary.id));
+        assert_eq!(engine.route(None, Some(&temporary.id)).unwrap().kind(), SourceKind::Notion);
+        let waiting = engine.pending_items();
+        assert_eq!((waiting.len(), waiting[0].source), (1, SourceKind::Notion));
+        assert_eq!(serde_json::to_value(&waiting[0]).unwrap()["source"], "notion");
+        assert_eq!(engine.route(None, Some(&waiting[0].id)).unwrap().kind(), SourceKind::Notion);
+        engine.discard_pending(app, None, &waiting[0].id).unwrap();
+        assert!(engine.pending_items().is_empty());
+        // An id no shown source holds goes to the default one, which says so in its own words.
+        assert_eq!(engine.route(None, Some("nowhere")).unwrap().kind(), SourceKind::Todoist);
+        assert_eq!(engine.update(app, edit(json!({ "id": "nowhere", "content": "x" }))).await.unwrap_err(), "That task is no longer in Todoist.");
+    });
+}
+
+#[test]
+fn a_shown_set_is_kept_in_order_once_each_and_never_empty() {
+    use super::hub::normalised;
+    assert_eq!(normalised(&[], SourceKind::Notion), (vec![SourceKind::Notion], SourceKind::Notion));
+    assert_eq!(
+        normalised(&[SourceKind::MicrosoftTodo, SourceKind::Todoist, SourceKind::Todoist], SourceKind::MicrosoftTodo),
+        (vec![SourceKind::Todoist, SourceKind::MicrosoftTodo], SourceKind::MicrosoftTodo)
+    );
+    assert_eq!(normalised(&[SourceKind::Markdown, SourceKind::Notion], SourceKind::Todoist), (vec![SourceKind::Notion, SourceKind::Markdown], SourceKind::Notion));
+    // An engine started with a default not shown sends new tasks to the first shown.
+    let rig = shown_rig("start-default", &[SourceKind::Notion, SourceKind::GoogleTasks], SourceKind::Todoist, &[], quick());
+    assert_eq!((rig.engine().shown(), rig.engine().default_kind()), (vec![SourceKind::Notion, SourceKind::GoogleTasks], SourceKind::Notion));
 }

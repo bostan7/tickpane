@@ -19,14 +19,15 @@ export const FOCUS_PRESETS: FocusLength[] = [
 ];
 
 /**
- * The task the focus card shows: the focus task if it belongs to the active
- * source and is in the snapshot and not being completed; otherwise null.
+ * The task the focus card shows: the focus task if its source is shown
+ * (`shown`: the source in use, or the shown sources) and it is in the tasks,
+ * the same id in the same source, and not being completed; otherwise null.
  */
-export function focusTaskOf(focus: FocusState | null, data: TaskData, source: SourceKind): Task | null {
+export function focusTaskOf(focus: FocusState | null, data: TaskData, shown: SourceKind | readonly SourceKind[]): Task | null {
   const pinned = focus?.task;
-  if (!pinned || pinned.source !== source) return null;
+  if (!pinned || !(typeof shown === "string" ? pinned.source === shown : shown.includes(pinned.source))) return null;
   if (hiddenIds(data).has(pinned.id)) return null;
-  return data.tasks.find((task) => task.id === pinned.id) ?? null;
+  return data.tasks.find((task) => task.id === pinned.id && (task.source === undefined || task.source === pinned.source)) ?? null;
 }
 
 /** Milliseconds left in the timer's phase: counting down while running, held while paused. */
@@ -82,7 +83,7 @@ export function presetsFor(state: FocusState): FocusLength[] {
   return offered;
 }
 
-/** What to send the backend to pin `task`. */
-export function focusFromTask(task: Task, source: SourceKind): FocusTask {
-  return { source, id: task.id, title: plainText(task.content) };
+/** What to send the backend to pin `task`: of its own source, else of `source` (the source in use) for a task that does not say. */
+export function focusFromTask(task: Task, source?: SourceKind): FocusTask {
+  return { source: task.source ?? source ?? "todoist", id: task.id, title: plainText(task.content) };
 }

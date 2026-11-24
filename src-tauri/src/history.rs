@@ -10,7 +10,7 @@
 //! The rules of the fold (`fold`):
 //! - A list that is not `ready` (the source not asked yet) changes nothing.
 //! - Its completions belong to the source it was read for (its `sourceKind`;
-//!   a list without one, from an older build, to `SyncEngine::active_kind`).
+//!   a list without one, from an older build, to `SyncEngine::default_kind`).
 //! - A completion not kept yet is added; one kept already takes the list's
 //!   name for the task, which may have been renamed since.
 //! - A task that does not repeat has one completion: a newer one replaces
@@ -19,8 +19,8 @@
 //!   completion there is: one of that source kept for today's local date that
 //!   it no longer holds was taken back (restored here or elsewhere) and goes.
 //!   A list of only what was completed here (`"widget"`) removes nothing, and
-//!   nor does a list of a source no longer in use (one switched away from
-//!   while it was on its way): only the active source's list reconciles.
+//!   nor does a list of a source no longer shown (one hidden while it was on
+//!   its way): only a shown source's list reconciles.
 //! - Completions more than 14 local days before today become a count for
 //!   their day; counts more than 730 days old go; at most 5,000 completions
 //!   are kept, the oldest becoming counts.
@@ -432,15 +432,16 @@ fn take_list(app: &AppHandle, payload: &str) {
     let (Some(history), Some(engine)) = (app.try_state::<History>(), app.try_state::<SyncEngine>()) else {
         return;
     };
-    let (source, active) = filed_under(list.source_kind, engine.active_kind());
+    let (source, active) = filed_under(list.source_kind, engine.default_kind(), &engine.shown());
     history.take(app, &list, source, active, now_ms());
 }
 
-/// The source a list is filed under, and whether that is the one in use: the
-/// list's own, or, for a list that does not say (an older build's), the one in use.
-fn filed_under(listed_for: Option<SourceKind>, in_use: SourceKind) -> (SourceKind, bool) {
-    let source = listed_for.unwrap_or(in_use);
-    (source, source == in_use)
+/// The source a list is filed under, and whether that one is shown: the
+/// list's own, or, for a list that does not say (an older build's), the
+/// default source.
+fn filed_under(listed_for: Option<SourceKind>, default: SourceKind, shown: &[SourceKind]) -> (SourceKind, bool) {
+    let source = listed_for.unwrap_or(default);
+    (source, shown.contains(&source))
 }
 
 fn tell(app: &AppHandle, history: DoneHistory) {
@@ -589,7 +590,7 @@ mod tests {
             "items": [item("b", late, false), item("c", late + HOUR, false)], "source": "source", "problem": null, "staleSince": null, "ready": true, "sourceKind": "notion"
         }))
         .unwrap();
-        let (source, active) = filed_under(late_list.source_kind, SourceKind::Todoist);
+        let (source, active) = filed_under(late_list.source_kind, SourceKind::Todoist, &[SourceKind::Todoist]);
         assert_eq!((source, active), (SourceKind::Notion, false));
         assert!(fold(&mut file, &late_list, source, active, today(), &utc_day));
         let mut kept = keys(&file);
@@ -602,8 +603,8 @@ mod tests {
         assert!(fold(&mut file, &late_list, SourceKind::Notion, true, today(), &utc_day));
         assert!(!keys(&file).contains(&format!("a@{early}").as_str()));
         // A list without a source kind (an older build's) is the source in use's, and reconciles.
-        assert_eq!(filed_under(None, SourceKind::GoogleTasks), (SourceKind::GoogleTasks, true));
-        assert_eq!(filed_under(Some(SourceKind::Markdown), SourceKind::Markdown), (SourceKind::Markdown, true));
+        assert_eq!(filed_under(None, SourceKind::GoogleTasks, &[SourceKind::GoogleTasks]), (SourceKind::GoogleTasks, true));
+        assert_eq!(filed_under(Some(SourceKind::Markdown), SourceKind::Markdown, &[SourceKind::Markdown]), (SourceKind::Markdown, true));
         let older: DoneList = serde_json::from_value(json!({ "items": [], "source": "source", "ready": true })).unwrap();
         assert_eq!(older.source_kind, None);
         let named: DoneList = serde_json::from_value(json!({ "items": [], "source": "widget", "ready": true, "sourceKind": "googletasks" })).unwrap();
@@ -624,7 +625,7 @@ mod tests {
         }))
         .unwrap();
         assert!(task_id.chars().count() > 300);
-        let (source, active) = filed_under(done.source_kind, SourceKind::MicrosoftTodo);
+        let (source, active) = filed_under(done.source_kind, SourceKind::MicrosoftTodo, &[SourceKind::MicrosoftTodo]);
         assert_eq!((source, active), (SourceKind::MicrosoftTodo, true));
         let mut file = HistoryFile::empty();
         assert!(fold(&mut file, &done, source, active, today(), &utc_day));
@@ -634,7 +635,7 @@ mod tests {
         let todoist = list(vec![json!({ "key": format!("{task_id}@{at}"), "id": task_id, "content": "Other", "completedAt": at })], "source", true);
         assert!(fold(&mut file, &todoist, SourceKind::Todoist, false, today(), &utc_day));
         assert_eq!(file.entries.iter().filter(|entry| entry.id == task_id).count(), 2);
-        assert_eq!(filed_under(done.source_kind, SourceKind::Todoist), (SourceKind::MicrosoftTodo, false));
+        assert_eq!(filed_under(done.source_kind, SourceKind::Todoist, &[SourceKind::Todoist]), (SourceKind::MicrosoftTodo, false));
         // Written as "microsofttodo" and read back as it was.
         let folder = std::env::temp_dir().join(format!("tickpane-history-microsoft-test-{}", std::process::id()));
         let _ = fs::remove_dir_all(&folder);

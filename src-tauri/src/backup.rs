@@ -3,7 +3,11 @@
 //! A backup never holds a token, an OAuth client or a secret: those live only
 //! in Credential Manager, and the settings file has no field for them (a test
 //! fails if one is ever added to what an export writes). Restoring never
-//! touches a sign-in or the source the tasks come from.
+//! touches a sign-in. It does not connect a source either: a backup that says
+//! which sources are shown (`shownSources`, with `source` as the one new tasks
+//! go to) shows those of them that are connected on this PC (`SourcesIn`), and
+//! one from before there were several (no `shownSources`) leaves the sources
+//! alone, as it always did.
 //!
 //! A backup file is untrusted data, exactly like a skin someone sends: it is
 //! size-limited, its format and version are checked, the settings are read
@@ -141,12 +145,37 @@ pub struct Checked {
     pub skins: Vec<CheckedSkin>,
     notion: NotionIn,
     file_source: Option<SourceKind>,
+    file_shown: ShownIn,
+}
+
+/// What the file says about the shown sources.
+#[derive(Clone, Debug, PartialEq)]
+enum ShownIn {
+    /// The file has no `shownSources` (0.18.0 or older): the sources stay.
+    Missing,
+    /// It has one that cannot be used (not a list, or no source this version knows).
+    Invalid,
+    /// The sources it lists, each once, in `SourceKind::ALL` order.
+    Listed(Vec<SourceKind>),
+}
+
+/// What a restore does about the shown sources, given the sources connected
+/// on this PC.
+#[derive(Clone, Debug, PartialEq)]
+pub enum SourcesIn {
+    /// Nothing: the file does not say, or what it says cannot be used.
+    Unchanged,
+    /// The file lists sources but none of them is connected here.
+    NoneConnected,
+    /// Show these (connected ones only, in `SourceKind::ALL` order), new tasks going to `default`.
+    Show { kinds: Vec<SourceKind>, default: SourceKind },
 }
 
 /// The settings a backup restores, with the key each has in the file and the
-/// label the preview calls it. `source`, `visible` and `collapsedGroups` are
-/// not here: the source is never changed, whether the widget is shown is the
-/// tray's business, and folded groups are ids of the service's projects. The
+/// label the preview calls it. `source`, `shownSources`, `visible` and
+/// `collapsedGroups` are not here: the sources are restored by their own rule
+/// (`Checked::sources_in`), whether the widget is shown is the tray's
+/// business, and folded groups are ids of the service's projects. The
 /// Markdown notes' folder is not in the settings at all (it is the source's
 /// secret); their options are.
 const FIELDS: [(&str, &str); 19] = [
@@ -173,8 +202,11 @@ const FIELDS: [(&str, &str); 19] = [
 /// Keys the file may hold that are read but never restored, without a word.
 /// `sourceChosen` (whether a first start has chosen where the tasks are kept)
 /// belongs to this install alone: an export leaves it out (`NOT_EXPORTED`),
-/// and one in a file is passed over.
-const QUIET_KEYS: [&str; 4] = ["source", "visible", "collapsedGroups", "sourceChosen"];
+/// and one in a file is passed over. `source` and `shownSources` are written
+/// by every export and read by their own rule, never by the field loop.
+const QUIET_KEYS: [&str; 5] = ["source", "shownSources", "visible", "collapsedGroups", "sourceChosen"];
+/// What the preview calls the shown sources.
+const SHOWN_LABEL: &str = "Sources shown";
 /// Settings fields an export never writes.
 const NOT_EXPORTED: [&str; 1] = ["sourceChosen"];
 
@@ -207,6 +239,7 @@ pub fn read_untrusted(bytes: &[u8]) -> Result<Checked, String> {
     let mut ignored = Vec::new();
     let skins = check_skins(root.get("skins"), &mut ignored)?;
     let (present, patch, notion, file_source) = read_settings(settings, &mut ignored);
+    let file_shown = read_shown(settings.get("shownSources"), &mut ignored);
     Ok(Checked {
         app: short(root.get("app")),
         exported_at: short(root.get("exportedAt")),
@@ -216,6 +249,7 @@ pub fn read_untrusted(bytes: &[u8]) -> Result<Checked, String> {
         skins,
         notion,
         file_source,
+        file_shown,
     })
 }
 
@@ -334,6 +368,29 @@ fn read_settings(
     (present, patch, notion, file_source)
 }
 
+/// The shown sources the file lists. A list with kinds this version does not
+/// know keeps the ones it does; one with none, or something that is not a
+/// list, is listed as unusable and the sources stay as they are.
+fn read_shown(value: Option<&Value>, ignored: &mut Vec<String>) -> ShownIn {
+    let list = match value {
+        None | Some(Value::Null) => return ShownIn::Missing,
+        Some(Value::Array(list)) => list,
+        Some(_) => {
+            ignored.push(SHOWN_LABEL.into());
+            return ShownIn::Invalid;
+        }
+    };
+    let known: Vec<SourceKind> = SourceKind::ALL
+        .into_iter()
+        .filter(|kind| list.iter().any(|item| serde_json::from_value::<SourceKind>(item.clone()).is_ok_and(|each| each == *kind)))
+        .collect();
+    if known.is_empty() {
+        ignored.push(SHOWN_LABEL.into());
+        return ShownIn::Invalid;
+    }
+    ShownIn::Listed(known)
+}
+
 /// A number from the file, as the settings reader rounds it, when it is one.
 /// Out of range it is not used: unlike the settings file, which brings an odd
 /// number into range, a backup says what it would change, and a number no
@@ -434,8 +491,26 @@ fn tidy_hotkey(text: &str) -> String {
 }
 
 impl Checked {
+    /// What restoring does about the shown sources, given the sources that are
+    /// connected on this PC: the file's list kept to those, in
+    /// `SourceKind::ALL` order, new tasks going where the file says if that
+    /// source remains, else to the first. A file without the list changes
+    /// nothing, as a backup from 0.18.0 or older never did.
+    pub fn sources_in(&self, connected: &[SourceKind]) -> SourcesIn {
+        let ShownIn::Listed(listed) = &self.file_shown else {
+            return SourcesIn::Unchanged;
+        };
+        let kinds: Vec<SourceKind> = SourceKind::ALL.into_iter().filter(|kind| listed.contains(kind) && connected.contains(kind)).collect();
+        let Some(first) = kinds.first().copied() else {
+            return SourcesIn::NoneConnected;
+        };
+        let default = self.file_source.filter(|kind| kinds.contains(kind)).unwrap_or(first);
+        SourcesIn::Show { kinds, default }
+    }
+
     /// The settings after applying: the current ones with every usable field
-    /// of the file laid over. The source never changes.
+    /// of the file laid over. The source never changes here (`sources_in` is
+    /// the rule for the sources).
     pub fn merged(&self, current: &Settings) -> Settings {
         let mut next = current.clone();
         let patch = &self.patch;
@@ -520,9 +595,11 @@ impl Checked {
 // The preview
 
 /// What applying `checked` would change. `skins_dir` tells which skins would
-/// replace one that is installed.
-pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &str) -> BackupPreview {
+/// replace one that is installed, and `connected` which sources the shown
+/// ones may be kept to.
+pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &str, connected: &[SourceKind]) -> BackupPreview {
     let next = checked.merged(current);
+    let mut ignored = checked.ignored.clone();
     let mut changes = Vec::new();
     let mut push = |setting: &str, from: String, to: String| {
         if from != to {
@@ -551,6 +628,16 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
     push("Locked", on_off(current.locked), on_off(next.locked));
     push("Reading the add text", on_off(current.parse_add_text), on_off(next.parse_add_text));
     push("Markdown notes options", markdown_text(&current.markdown), markdown_text(&next.markdown));
+    match checked.sources_in(connected) {
+        SourcesIn::Unchanged => {}
+        SourcesIn::NoneConnected => ignored.push(format!("{SHOWN_LABEL} (none is connected here)")),
+        SourcesIn::Show { kinds, default } => {
+            let shown_now = current.shown();
+            let default_now = if shown_now.contains(&current.source) { current.source } else { shown_now[0] };
+            push(SHOWN_LABEL, names_text(&shown_now), names_text(&kinds));
+            push("New tasks go to", default_now.name().into(), default.name().into());
+        }
+    }
 
     let skins = checked
         .skins
@@ -582,12 +669,14 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
             .filter(|(key, _)| checked.present.contains(key))
             .map(|(_, ids)| ids.len() as u32)
             .sum(),
-        ignored: checked.ignored.clone(),
-        source_note: Some(format!(
-            "The tasks stay with {}: a backup never changes the source or a sign-in.",
-            current.source.name()
-        )),
+        ignored,
+        source_note: Some("Only sources connected on this PC are shown; a backup never connects or signs in.".into()),
     }
+}
+
+/// The sources' names for the preview: "Todoist, Notion".
+fn names_text(kinds: &[SourceKind]) -> String {
+    kinds.iter().map(|kind| kind.name()).collect::<Vec<_>>().join(", ")
 }
 
 /// The Markdown options in a few words: the inbox, its heading, how many
@@ -685,11 +774,19 @@ fn calendars_pair(from: &[String], to: &[String]) -> (String, String) {
 /// skin that passes the checker.
 pub fn export_document(settings: &Settings, skins: Vec<(String, Value)>, now: SystemTime) -> Value {
     let skins: Vec<Value> = skins.into_iter().map(|(file, content)| json!({ "file": file, "content": content })).collect();
-    let mut settings = serde_json::to_value(settings).unwrap_or_else(|_| json!({}));
+    let current = settings;
+    let mut settings = serde_json::to_value(current).unwrap_or_else(|_| json!({}));
     if let Some(fields) = settings.as_object_mut() {
         for key in NOT_EXPORTED {
             fields.remove(key);
         }
+        // Always written, whatever the file holds: the sources shown as they
+        // are now (a settings file from before there were several has no
+        // list), and the one new tasks go to, which is among them.
+        let shown = current.shown();
+        let default = if shown.contains(&current.source) { current.source } else { shown[0] };
+        fields.insert("source".into(), serde_json::to_value(default).unwrap_or(Value::Null));
+        fields.insert("shownSources".into(), serde_json::to_value(&shown).unwrap_or_else(|_| json!([])));
     }
     json!({
         "format": FORMAT,
@@ -840,7 +937,8 @@ pub async fn preview_backup(app: AppHandle, path: String) -> Result<BackupPrevie
     state.set_backup_hash(None);
     let bytes = read_file(&path)?;
     let checked = read_untrusted(&bytes).inspect_err(|_| diagnostics::warn("backup", "a file was refused"))?;
-    let preview = preview(&state.settings(), &checked, state.skins_dir(), &file_name(&path));
+    let connected = connected_sources(&app);
+    let preview = preview(&state.settings(), &checked, state.skins_dir(), &file_name(&path), &connected);
     state.set_backup_hash(Some(hash(&bytes)));
     diagnostics::info(
         "backup",
@@ -852,6 +950,28 @@ pub async fn preview_backup(app: AppHandle, path: String) -> Result<BackupPrevie
         ),
     );
     Ok(preview)
+}
+
+/// The sources that have a sign-in or folder on this PC.
+fn connected_sources(app: &AppHandle) -> Vec<SourceKind> {
+    app.state::<SyncEngine>().source_infos().into_iter().filter(|info| info.connected).map(|info| info.kind).collect()
+}
+
+/// Puts the restored shown sources in use through the hub, as the settings
+/// screen does (`set_shown_sources` in main.rs): when the shown set or the
+/// default changed, even if a refusal came after some source was hidden, the
+/// settings and the pages are told on the main thread. A refusal (ticked
+/// tasks that could not be sent, say) is the note returned; the rest of the
+/// backup is applied already.
+async fn apply_shown(app: &AppHandle, kinds: Vec<SourceKind>, default: SourceKind) -> Option<String> {
+    let engine = app.state::<SyncEngine>();
+    let before = (engine.shown(), engine.default_kind());
+    let result = engine.set_shown(app, kinds, default).await;
+    if (engine.shown(), engine.default_kind()) != before {
+        let handle = app.clone();
+        let _ = app.run_on_main_thread(move || app::after_shown_change(&handle));
+    }
+    result.err().map(|error| format!("Changing the sources shown stopped: {error}"))
 }
 
 /// Applies the backup that was previewed, if the file is still the same.
@@ -883,6 +1003,11 @@ pub async fn apply_backup(app: AppHandle, path: String) -> Result<Option<String>
     })
     .map_err(|_| "The backup could not be applied.".to_string())?;
     let mut notes = receiver.await.map_err(|_| "The backup could not be applied.".to_string())?;
+
+    // The shown sources, only when the file lists them, and only the connected ones.
+    if let SourcesIn::Show { kinds, default } = checked.sources_in(&connected_sources(&app)) {
+        notes.extend(apply_shown(&app, kinds, default).await);
+    }
 
     if let (true, Some(mapping)) = (notion_connected, new_mapping) {
         // Notion has to find the database as the mapping says before it is put in use.

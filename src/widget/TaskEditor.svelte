@@ -4,7 +4,7 @@
   import type { Day } from "../lib/dates";
   import { draftOf, draftProblem, editFor, MAX_DESCRIPTION, noteLength, type Draft } from "../lib/edits";
   import { colorOf, type Project, type Task } from "../lib/todoist";
-  import { projectTree } from "../lib/views";
+  import { projectsOfSource, projectTree } from "../lib/views";
   import DuePicker from "./DuePicker.svelte";
 
   let {
@@ -21,7 +21,7 @@
     /** The day the calendar's weeks start on, 0 (Sunday) to 6. */
     weekStart: number;
     projects: Project[];
-    /** What the source can do: fields it cannot use are left out. */
+    /** What the task's own source can do: fields it cannot use are left out. */
     caps: Capabilities;
     /** Rejects with a message for the user if the change does not go through. */
     onsave: (edit: TaskEdit) => Promise<void>;
@@ -44,8 +44,10 @@
     if (projectsOpen) projectList?.scrollIntoView({ block: "nearest" });
   });
 
-  const tree = $derived(projectTree(projects));
-  const project = $derived(projects.find((each) => each.id === draft.projectId) ?? null);
+  /** The projects of the task's own source only: a task never moves to another source. */
+  const own = $derived(projectsOfSource(projects, task.source));
+  const tree = $derived(projectTree(own));
+  const project = $derived(own.find((each) => each.id === draft.projectId) ?? null);
 
   onMount(() => {
     nameField?.focus();

@@ -14,7 +14,7 @@ use tauri::{AppHandle, Manager, Runtime};
 
 use super::actions::{why, Outcome};
 use super::queue::{self, Queued};
-use super::{emit, now_ms, sentence, task_data, Auth, Inner, SyncEngine, Touched, DATA_EVENT};
+use super::{emit, now_ms, sentence, task_data, Auth, Inner, Lane, SyncEngine, Touched, DATA_EVENT};
 use crate::source::model::{ApiError, CompletedTask, DueInput, Refusals, Task};
 use crate::source::{Change, SourceKind};
 use crate::store::ClosedHere;
@@ -32,7 +32,7 @@ const SAME_COMPLETION_MS: u64 = 10 * 60 * 1000;
 /// It is asked again at least this often, for completions the syncs gave no sign of.
 pub(super) const MAX_AGE: Duration = Duration::from_secs(10 * 60);
 
-/// What is known about today's completions, kept by the sync engine.
+/// What is known about today's completions, kept by each lane.
 #[derive(Default)]
 pub(super) struct Done {
     /// The source whose completions these are, which the texts name.
@@ -91,8 +91,8 @@ pub struct DoneToday {
     pub stale_since: Option<u64>,
     /// False until the source has been asked once: there is no count to show yet.
     pub ready: bool,
-    /// The source the list was read for, as the engine held it when the list
-    /// was made: the done history files it under that one.
+    /// The source the list was read for (its lane's): the done history files
+    /// it under that one, and the page tells the lists of several sources apart by it.
     pub source_kind: SourceKind,
 }
 
@@ -263,7 +263,7 @@ fn refusal(source: SourceKind, status: u16, message: &str) -> String {
     }
 }
 
-impl SyncEngine {
+impl Lane {
     /// What was completed lately, for the page, which keeps today's.
     pub fn done_today(&self) -> DoneToday {
         view_of(&self.lock(), now_ms())
@@ -293,12 +293,12 @@ impl SyncEngine {
             done.queued = true;
             done.fetched.map_or(Duration::ZERO, |at| gap.saturating_sub(at.elapsed()))
         };
-        let app = app.clone();
+        let (app, kind) = (app.clone(), self.kind);
         tauri::async_runtime::spawn(async move {
             if !wait.is_zero() {
                 tokio::time::sleep(wait).await;
             }
-            app.state::<SyncEngine>().fetch_done(&app).await;
+            app.state::<SyncEngine>().lane(kind).fetch_done(&app).await;
         });
     }
 
@@ -402,7 +402,7 @@ impl SyncEngine {
             if waiting {
                 // Out of the list while it waits: the queue says which completion it takes back.
                 let item = Queued::change(change, base, show, now).ordered(seq).restoring(completed_at);
-                SyncEngine::enqueue(&mut inner, vec![item], None);
+                Lane::enqueue(&mut inner, vec![item], None);
                 let (data, view) = (task_data(&inner), view_of(&inner, now));
                 drop(inner);
                 emit(app, DONE_EVENT, view);
@@ -441,7 +441,7 @@ impl SyncEngine {
                 item.failed(sentence(&error.describe(session.kind)), now_ms());
                 inner.queue_blocked = true;
             }
-            SyncEngine::enqueue(inner, vec![item], error);
+            Lane::enqueue(inner, vec![item], error);
         };
         let outcome = self.run_direct(app, &session, std::slice::from_ref(&change), settle, wait).await;
         let result = match outcome {

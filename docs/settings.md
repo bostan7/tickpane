@@ -100,7 +100,38 @@ settings" in the taskbar.
   makes it the source in use in one click. **Choose another folder…** picks any
   other folder instead, such as an Obsidian vault. Once connected, the card
   also has **Open folder** and **Change folder…**. See
-  [On this PC](markdown.md#keeping-your-tasks-on-this-pc).
+  [On this PC](markdown.md#keeping-your-tasks-on-this-pc). To show several
+  sources together, see [below](#source-showing-several).
+
+### Source: showing several
+
+Once two or more sources are connected, each connected card has a switch,
+**Show its tasks**, and the line under **Source** reads "The widget shows the
+tasks of N sources. Switch each one on or off on its card." once several are
+shown. With one source connected, or one shown, **Show tasks from** is still the
+way to choose.
+
+- **Show its tasks** shows or hides that source's tasks in the widget. It does
+  not connect or disconnect anything. The switch of the last shown source
+  cannot be turned off; it says "At least one source has to be shown."
+- **New tasks go here** is a choice, on the cards of the shown sources, of
+  where a new task is added when you do not pick another source in the add box.
+  It is there while two or more sources are shown. If you hide the one that was
+  the default, the first shown source becomes it.
+- **When a source cannot be hidden yet.** Hiding sends the source's ticked
+  tasks and its waiting changes first. If they cannot be sent, the source stays
+  shown, and its card says, for example, "2 changes could not be sent to Notion
+  yet. Try again when Notion can be reached, or discard them in the pending
+  list." Nothing is lost. Try again later, or discard the changes in the
+  widget's list of waiting changes (see
+  [When you are offline](using.md#when-you-are-offline)).
+- **A source that is not connected** has no switch: connect it first. (If it is
+  asked for anyway, Tickpane says "Connect Notion first.", with that source's
+  name.)
+- **Disconnecting one of several shown sources** removes its token and its copy
+  of the tasks, as always, and its tasks leave the widget. The other sources
+  stay as they are. Disconnecting the only shown one brings back the connect
+  screen, as before.
 
 ### Day at a glance
 
@@ -134,8 +165,8 @@ window opens beside the widget, on the widget's monitor.
 Under "Back up and restore", **Export…** saves one file, `Tickpane
 backup <date>.tickpane-backup.json`, wherever you choose. It holds your
 settings (hotkeys, appearance, reminders, the morning summary and its time, the
-view, the widget's place), the
-Notion mapping, your chosen calendars and the skins you installed. It never
+view, the widget's place), which sources are shown and which one new tasks go
+to, the Notion mapping, your chosen calendars and the skins you installed. It never
 holds a sign-in, a token, the Google client ID and secret, the Microsoft app
 registration or the done history: connect those
 again on the new PC.
@@ -143,9 +174,14 @@ again on the new PC.
 **Import…** opens a file and first shows a preview of what would
 change, which skins would be installed (and which are not valid), and anything
 in the file that could not be read. Nothing changes until you press the button
-that applies it. A backup never changes the source you use, and it does not
-sign you in to anything. The Notion mapping is put to use only when Notion is
-connected.
+that applies it. The preview says "Only sources connected on this PC are
+shown; a backup never connects or signs in." A backup made by this version
+restores which sources are shown ("Sources shown") and where new tasks go
+("New tasks go to"), but only for sources connected on this PC. If none of
+them is connected here, the preview lists "Sources shown (none is connected
+here)" among what was not read, and nothing changes. A backup made by an
+earlier version never changes the sources. It does not sign you in to
+anything. The Notion mapping is put to use only when Notion is connected.
 
 ### Troubleshooting
 

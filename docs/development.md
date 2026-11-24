@@ -20,7 +20,7 @@ To build the installer:
 npm run tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.18.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.19.0_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
@@ -159,7 +159,7 @@ the top.
   stand-ins' addresses built into its program (`TICKPANE_BUILT_IN_API_BASE`,
   `TICKPANE_BUILT_IN_NOTION_API_BASE`, `TICKPANE_BUILT_IN_GOOGLE_API_BASE` and
   `TICKPANE_BUILT_IN_MICROSOFT_API_BASE`, which only debug builds read), so a copy it installs uses the stand-ins
-  however it is started. `-Build` makes two versions (0.18.0 and 0.18.1); without
+  however it is started. `-Build` makes two versions (0.19.0 and 0.19.1); without
   switches it installs into a folder of its own over a copy run from another
   folder, starts the installed copy as Windows would at sign-in, updates it
   without being told the folder, tries the startup entry in each state and

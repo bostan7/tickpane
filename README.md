@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.18.0" src="https://img.shields.io/badge/version-0.18.0-2F7BFF">
+  <img alt="Version 0.19.0" src="https://img.shields.io/badge/version-0.19.0-2F7BFF">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E">
   <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
@@ -122,7 +122,7 @@ internet drops.
 
 ## Install
 
-1. Download `Tickpane_0.18.0_x64-setup.exe` from
+1. Download `Tickpane_0.19.0_x64-setup.exe` from
    [Releases](https://github.com/bostan7/tickpane/releases/latest).
 2. Run it. It installs for your Windows account only, with no administrator
    rights, and can start Tickpane with Windows.
@@ -139,7 +139,7 @@ internet drops.
 
 The setup file is not code-signed yet, so Windows SmartScreen may stop a
 downloaded copy. Click **More info**, check that the app is
-`Tickpane_0.18.0_x64-setup.exe` from "Unknown publisher", and click **Run
+`Tickpane_0.19.0_x64-setup.exe` from "Unknown publisher", and click **Run
 anyway**. If Smart App Control is on, Windows blocks unsigned programs entirely.
 See the [install guide](docs/install.md#windows-protected-your-pc) for details.
 
@@ -161,7 +161,12 @@ in the [install guide](docs/install.md).
 | **Google Calendar** | Today's and the week's events beside your tasks, and the Timeline. You can add and change your own events without guests, if you allow it at sign-in; everything else is read only | Same Google sign-in |
 | **Outlook Calendar** | Your Outlook events beside your tasks and in the Timeline, read only | Same Microsoft sign-in |
 
-One task source at a time; switch in Settings. "On this PC" has dates only (no
+One task source at a time, or several together: connect a second source and
+switch on **Show its tasks** on its card in Settings. The widget then shows all
+their tasks in one list, each marked with its source, and **New tasks go here**
+says where a new task is added. Nothing is moved or copied between sources (see
+[Showing several sources at once](docs/sources.md#showing-several-sources-at-once)).
+"On this PC" has dates only (no
 times of day) and no calendar of its own; see its
 [limits](docs/markdown.md#good-to-know-about-on-this-pc). For Notion, Google Tasks, Microsoft To Do and
 Markdown notes, which do not read the text of a new task, Tickpane reads a day,

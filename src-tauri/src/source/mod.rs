@@ -504,7 +504,10 @@ pub struct SourceInfo {
     pub token_entry: &'static str,
     /// A secret is saved for it.
     pub connected: bool,
+    /// The widget shows its tasks (it is in the shown set).
     pub active: bool,
+    /// New tasks go to it unless the user picks another source.
+    pub is_default: bool,
     /// What must be done in Settings before it can sync, as a sentence.
     pub setup: Option<String>,
 }

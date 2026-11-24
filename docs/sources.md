@@ -38,15 +38,17 @@ shows within a minute.
 
 ## Sources
 
-Tickpane shows the tasks of one source at a time: Todoist, Notion, Google
-Tasks, Microsoft To Do or Markdown notes, which is "On this PC": a text file or a folder of notes
+Tickpane shows the tasks of one source, or of several together (see
+[Showing several sources at once](#showing-several-sources-at-once)). The
+sources are Todoist, Notion, Google
+Tasks, Microsoft To Do and Markdown notes, which is "On this PC": a text file or a folder of notes
 (such as an Obsidian vault) that needs no account (see
-[On this PC: Markdown notes and Obsidian](markdown.md)). Choose it in **Settings → Source**, under **Show tasks from**. Choosing
+[On this PC: Markdown notes and Obsidian](markdown.md)). To show just one, choose it in **Settings → Source**, under **Show tasks from**. Choosing
 another one switches the widget to it at once. Any ticked task of the source
 you leave is sent first.
 
 Google Calendar and Outlook Calendar are not task sources. Their events show in
-Today, the Timeline and Upcoming whichever source is active, beside the tasks.
+Today, the Timeline and Upcoming whichever sources are shown, beside the tasks.
 Outlook's are read only; Google's are read only unless you allow changes (see
 [Using Google](#using-google-tasks-and-calendar) and
 [Using Microsoft](#using-microsoft-to-do-and-outlook)).
@@ -69,6 +71,55 @@ goes straight back to the same database. On the Google Tasks card, Disconnect
 signs you out of Google (see [Signing out of Google](#signing-out-of-google)),
   and on the Microsoft To Do card it signs you out of Microsoft (see
   [Signing out of Microsoft](#signing-out-of-microsoft)).
+
+## Showing several sources at once
+
+You can have the tasks of two or more sources in one list, for example Todoist
+for work and Markdown notes for home.
+
+1. Connect each source as described below, so that every one has a card in
+   **Settings → Source** that says it is connected.
+2. Once two or more sources are connected, each connected card has a switch,
+   **Show its tasks**. Switch it on for the sources you want in the widget.
+   (With only one source connected there is no switch; the section reads as it
+   always did, with **Show tasks from**.)
+3. Under it, **New tasks go here** (a choice between the sources that are shown)
+   says which source a new task goes to unless you pick another one when you add
+   it. The default is the source you had before, until you change it.
+
+At least one source has to be shown: the switch of the last one stays on and
+says "At least one source has to be shown." The first-start chooser still picks
+one source; showing more is something you switch on afterwards.
+
+How it behaves:
+
+- **Each source keeps syncing on its own**, with its own schedule, its own
+  waiting changes and its own sign-in. One source being offline, signed out,
+  refusing a request or needing setup does not stop the others. It shows a line
+  of its own under the header (see
+  [Using Tickpane](using.md#several-sources-at-once)); the other sources' tasks
+  stay as they are.
+- Every task is marked with its source, and everything you do to a task goes to
+  that task's own source: ticking, editing, rescheduling, Undo, focus and the
+  rest.
+- Hiding a source's tasks, or turning it off, sends its ticked tasks first. If
+  they or other waiting changes cannot be sent yet, it stays shown (see
+  [Settings](settings.md#source-showing-several)).
+
+What it does not do:
+
+- **It does not move or copy tasks between sources.** The sources are never
+  linked or synced with each other. A task's project can only be another
+  project of its own source: the editor lists only those, and a change to a
+  project of another source is refused with "Not changed. Tickpane cannot move
+  a task from Todoist to Notion." (with the two sources' names). To have the
+  task in the other source, add it there.
+- **Filters are Todoist's only.** Saved filters and filter queries run in
+  Todoist and list only Todoist's tasks, even when other sources are shown. They
+  are listed under "Todoist filters" in the view menu.
+- A source's own limits stay: a Google Tasks or Microsoft To Do task still has
+  no time of day, a Notion task has no repeat, and so on (see
+  [What each source can do](#what-each-source-can-do)).
 
 ## Using Notion
 

@@ -12,14 +12,17 @@
   import type { DoneRow } from "../lib/done";
   import { barShare, doneHeading, historyRows, nothingDone, streakLabel, weekDayTitle, weekTop, type WeekDay } from "../lib/history";
   import { colorOf, type Project } from "../lib/todoist";
+  import { projectOfTask, whereLabel, type ViewOptions } from "../lib/views";
 
   interface Props {
     rows: DoneRow[];
     projects: Project[];
     /** Where the list comes from, when it is not simply the service's own. */
     note: string | null;
-    /** What the service is called. */
-    sourceName: string;
+    /** What a source is called; without a kind, the default source. Each row names its own. */
+    nameOf: (kind: SourceKind | null) => string;
+    /** What the views know of the shown sources: in multi mode each row shows its source's mark and "Todoist · Work". */
+    options?: ViewOptions;
     /** The seven days ending today, oldest first; empty shows no strip. */
     week?: WeekDay[];
     /** Days in a row with a completion. */
@@ -27,20 +30,22 @@
     /** The done history, for an earlier day's list. */
     history?: DoneHistory | null;
     today: Day;
-    /** The source in use: an earlier completion names its project only when it was made in it. */
-    sourceKind?: SourceKind | null;
+    /** The shown sources: an earlier completion names its project only when it was made in one of them. */
+    shown?: readonly SourceKind[];
     onrestore: (row: DoneRow) => void;
     onclose: () => void;
   }
 
-  let { rows, projects, note, sourceName, week = [], streak = 0, history = null, today, sourceKind = null, onrestore, onclose }: Props = $props();
+  let { rows, projects, note, nameOf, options = {}, week = [], streak = 0, history = null, today, shown: sources = [], onrestore, onclose }: Props = $props();
 
   /** The day whose list shows; null is today, which is where it opens. */
   let selected = $state<Day | null>(null);
   /** Today, or the chosen day while it is still in the week. */
   const shown = $derived(selected !== null && selected !== today && week.some((each) => each.day === selected) ? selected : today);
   const showingToday = $derived(shown === today);
-  const earlier = $derived(showingToday ? [] : historyRows(history, shown, sourceKind));
+  const earlier = $derived(showingToday ? [] : historyRows(history, shown, sources));
+  /** Several sources are shown: each row says which one it was done in. */
+  const multi = $derived(options.multi ?? false);
   const top = $derived(weekTop(week));
   const streakText = $derived(streakLabel(streak));
 
@@ -48,7 +53,8 @@
   let asked = $state<string[]>([]);
   let closeButton = $state<HTMLButtonElement>();
 
-  const projectOf = (id: string | null) => projects.find((project) => project.id === id) ?? null;
+  /** The project a completion was in, among its own source's projects. */
+  const projectOf = (id: string | null, source: SourceKind | null) => projectOfTask(projects, { project_id: id, source: source ?? undefined });
 
   function restore(row: DoneRow) {
     if (asked.includes(row.key)) return;
@@ -67,6 +73,23 @@
     if (document.activeElement?.closest("footer")) closeButton?.focus();
   });
 </script>
+
+<!-- Multi mode: where a completion was made, its source's mark and "Todoist · Work" (or the source's name alone), with the project's own dot. A source not shown now (an earlier day's) is named all the same. -->
+{#snippet place(project: Project | null, source: SourceKind | null)}
+  {#if source}
+    {@const name = nameOf(source)}
+    {@const label = whereLabel(project, source, options) ?? name}
+    <span class="source-mark" style:background="var(--source-{source})" role="img" aria-label={name} title={name}></span>
+    {#if project}
+      <span class="source-name">{name}</span><span class="place-separator" aria-hidden="true">·</span>
+      <span class="dot" style:background={colorOf(project.color)}></span><span class="project" title={label}>{project.name}</span>
+    {:else}
+      <span class="project" title={label}>{label}</span>
+    {/if}
+  {:else if project}
+    <span class="dot" style:background={colorOf(project.color)}></span><span class="project">{project.name}</span>
+  {/if}
+{/snippet}
 
 <section class="done" aria-labelledby="done-title">
   <header class="done-head">
@@ -108,7 +131,7 @@
     {:else}
       <ul class="done-rows">
         {#each earlier as row (row.key)}
-          {@const project = projectOf(row.projectId)}
+          {@const project = projectOf(row.projectId, row.source)}
           <li class="done-row">
             <svg class="mark" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
               <circle cx="8" cy="8" r="6.2" />
@@ -118,7 +141,7 @@
               <span class="name" title={row.name}>{row.name}</span>
               <span class="meta">
                 <span class="time">{row.time}</span>
-                {#if project}<span class="dot" style:background={colorOf(project.color)}></span><span class="project">{project.name}</span>{/if}
+                {#if multi}{@render place(project, row.source)}{:else if project}<span class="dot" style:background={colorOf(project.color)}></span><span class="project">{project.name}</span>{/if}
               </span>
             </span>
           </li>
@@ -130,7 +153,8 @@
   {:else}
     <ul class="done-rows">
       {#each rows as row (row.key)}
-        {@const project = projectOf(row.projectId)}
+        {@const project = projectOf(row.projectId, row.source)}
+        {@const sourceName = nameOf(row.source)}
         <li class="done-row">
           <svg class="mark" width="14" height="14" viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
             <circle cx="8" cy="8" r="6.2" />
@@ -140,7 +164,7 @@
             <span class="name" title={row.name}>{row.name}</span>
             <span class="meta">
               <span class="time">{row.time}</span>
-              {#if project}<span class="dot" style:background={colorOf(project.color)}></span><span class="project">{project.name}</span>{/if}
+              {#if multi}{@render place(project, row.source)}{:else if project}<span class="dot" style:background={colorOf(project.color)}></span><span class="project">{project.name}</span>{/if}
               {#if row.repeats}<span class="repeats">repeats</span>{/if}
             </span>
           </span>
@@ -273,6 +297,19 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
+  }
+
+  /* Several sources shown: the dot that marks a completion's source, its name, and the dot before the project's. */
+  .source-mark {
+    flex: none;
+    width: var(--source-mark-size);
+    height: var(--source-mark-size);
+    border-radius: var(--source-mark-radius);
+  }
+
+  .source-name,
+  .place-separator {
+    flex: none;
   }
 
   .repeats {

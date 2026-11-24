@@ -45,6 +45,8 @@ export interface PendingMark {
   kind: PendingKind;
   /** The queue item it belongs to; what `discardPending` takes. */
   queueId: string;
+  /** The source whose queue holds it; set by the page when it merges the sources' data (src/lib/lanes.ts). */
+  source?: SourceKind;
 }
 
 /** One item of the queue, for the pending list. */
@@ -62,9 +64,14 @@ export interface PendingItem {
   lastError: string | null;
   /** An attempt may have reached the service without its answer coming back. */
   uncertain: boolean;
+  /** The source whose queue holds it: what `discardPending` is sent with. Always set from 0.19.0 on; absent from an older payload. */
+  source?: SourceKind;
 }
 
-/** Where the tasks come from. Mirrors `SourceKind` in src-tauri/src/source/mod.rs. */
+/**
+ * Where the tasks come from. Mirrors `SourceKind` in src-tauri/src/source/mod.rs.
+ * The strings are also the names of the source colours, `var(--source-<kind>)`.
+ */
 export type SourceKind = "todoist" | "notion" | "googletasks" | "markdown" | "microsofttodo";
 /** How a source gives a task's description: with the task, when the task is opened, or not at all. */
 export type Descriptions = "inline" | "onDemand" | "none";
@@ -248,7 +255,10 @@ export interface SourceInfo {
   tokenEntry: string;
   /** A secret is saved for it. */
   connected: boolean;
+  /** Its tasks are shown (one of the shown sources). */
   active: boolean;
+  /** New tasks go to it unless the user picks another source: the default source. Always set from 0.19.0 on; absent from an older payload, where the active source is the default. */
+  isDefault?: boolean;
   /** What must be done in Settings before it can sync, as a sentence; null when nothing. */
   setup: string | null;
 }
@@ -334,12 +344,21 @@ export interface UiState {
   counts: DueCounts | null;
   /** Set when the settings file could not be read at startup, until it is dismissed. */
   settingsProblem: string | null;
-  /** The name of the active source's token entry in Windows Credential Manager. */
+  /** The name of the default source's token entry in Windows Credential Manager. */
   tokenEntry: string;
-  /** The source the tasks come from now. */
+  /**
+   * The default source: where new tasks go unless the user picks another. With
+   * one source shown, the source the tasks come from, as before.
+   */
   source: SourceInfo;
-  /** Every source, Todoist first. */
+  /** Every source, Todoist first (the order of `shown`). */
   sources: SourceInfo[];
+  /**
+   * The sources whose tasks the widget shows, 1 to 5, in the order of `sources`.
+   * Two or more is "multi mode", the only time the pages show source marks,
+   * "Todoist · Work" labels, source headings and a choice of where to add.
+   */
+  shown: SourceKind[];
   /** The Google sign-in, for Google Tasks and Google Calendar. */
   google: GoogleStatus;
   /** The Microsoft sign-in, for Microsoft To Do and Outlook Calendar. */
@@ -386,6 +405,8 @@ export interface SyncStatus {
   pending?: number;
   /** Why the latest of them could not be sent; null when none failed. */
   pendingError?: string | null;
+  /** The source this is the status of; each shown source sends its own. Unset in a status the page combines from several (src/lib/lanes.ts) only when there is no source to name. */
+  source?: SourceKind;
 }
 
 /** What Todoist said about one filter query. */
@@ -394,9 +415,13 @@ export interface FilterResult {
   /** Null when the filter could not be run; see `error`. */
   tasks: Task[] | null;
   error: string | null;
+  /** The source that ran it (Todoist, the only one with filters). */
+  source?: SourceKind;
 }
 
+/** One shown source's state, as `getLanes` gives it. */
 export interface DataBundle {
+  source: SourceKind;
   status: SyncStatus;
   data: TaskData;
   filter: FilterResult | null;
@@ -414,6 +439,8 @@ export interface TaskEdit {
   projectId?: string;
   /** The new description (Google Tasks' notes). Only for a source with `editDescriptions`. */
   description?: string;
+  /** The source the task belongs to, which the change is sent to; the backend finds it by the id when it is left out. */
+  source?: SourceKind;
 }
 
 /** A task that one of several changes did not reach. */
@@ -438,6 +465,8 @@ export interface DoneEntry {
   repeats: boolean;
   /** Why it cannot be restored from the widget, as a sentence; null when it can. */
   noRestore: string | null;
+  /** The source it was completed in; set by the page from its list's `sourceKind` (src/lib/lanes.ts). */
+  source?: SourceKind;
 }
 
 /** What was completed lately. Mirrors `DoneToday` in src-tauri/src/sync/done.rs. */
@@ -452,7 +481,7 @@ export interface DoneToday {
   staleSince: number | null;
   /** False until Todoist has been asked once: there is no count to show yet. */
   ready: boolean;
-  /** The source the list was read for. */
+  /** The source the list was read for; always set from 0.19.0 on. */
   sourceKind?: SourceKind;
 }
 
@@ -503,13 +532,40 @@ export const setLocked = (locked: boolean) => invoke<void>("set_locked", { locke
 /** Tells the backend the first frame is ready, so it can show the window. */
 export const widgetReady = () => invoke<void>("widget_ready");
 
-export const getData = () => invoke<DataBundle>("get_data");
-/** The projects (task lists) alone, in their order: far less than `getData`, for quick add's list chooser. */
-export const getProjects = () => invoke<Project[]>("get_projects");
 /**
- * Makes `kind` the source of the tasks; the one already in use changes
- * nothing. Rejects with a message for the user, and then nothing has changed,
- * as when tasks just ticked could not be sent to the source in use yet.
+ * The arguments of a command, with `source` only when it is given: a call
+ * without one is the call there always was, and the backend then finds the
+ * source by the id, or takes the default source.
+ */
+const routed = (args: Record<string, unknown>, source: SourceKind | null | undefined): Record<string, unknown> =>
+  source ? { ...args, source } : args;
+
+/**
+ * Each shown source's tasks, sync status and filter answer, in the order of
+ * `UiState.shown`. Read at the start and again whenever the shown sources
+ * change; afterwards each source's events (`tasks-data`, `sync-status`,
+ * `filter-result`, `done-today`, each naming its `source`) keep them up to date.
+ */
+export const getLanes = () => invoke<DataBundle[]>("get_lanes");
+/**
+ * Shows the tasks of `kinds` (one to five sources) and makes `defaultSource`,
+ * one of them, where new tasks go. Rejects with a message for the user, as when
+ * a source to show is not connected or one to hide still has ticked tasks to
+ * send; the sources that are shown afterwards come with the next UI state.
+ */
+export const setShownSources = (kinds: SourceKind[], defaultSource: SourceKind) =>
+  invoke<void>("set_shown_sources", { kinds, defaultSource });
+/**
+ * The projects (task lists) alone, in their order: far less than `getLanes`, for
+ * quick add's list chooser. Those of `source`, else of the default source.
+ */
+export const getProjects = (source?: SourceKind | null) =>
+  source ? invoke<Project[]>("get_projects", { source }) : invoke<Project[]>("get_projects");
+/**
+ * Shows the tasks of `kind` alone, and makes it the default; the one already
+ * shown alone changes nothing. Rejects with a message for the user, and then
+ * nothing has changed, as when tasks just ticked could not be sent to the
+ * source in use yet.
  */
 export const setSource = (kind: SourceKind) => invoke<void>("set_source", { kind });
 /** Checks and saves a source's token; works for the source that is not in use too. Rejects with a message for the user. */
@@ -522,18 +578,22 @@ export const connectSource = (kind: SourceKind, token: string) => invoke<void>("
 export const disconnectSource = (kind: SourceKind) => invoke<string | null>("disconnect_source", { kind });
 /** Rejects with a message for the user if Todoist does not accept the token. */
 export const connectTodoist = (token: string) => invoke<void>("connect_todoist", { token });
+/** Has every shown source read again. */
 export const refresh = () => invoke<void>("refresh");
 
-/** Hides the task as done. Todoist is told a few seconds later, unless `undoComplete` comes first. */
-export const completeTask = (id: string) => invoke<void>("complete_task", { id });
-/** Brings back the ticked tasks Todoist has not been told about yet. */
+/**
+ * Hides the task as done. Its source (`source`, else the one that holds the id)
+ * is told a few seconds later, unless `undoComplete` comes first.
+ */
+export const completeTask = (id: string, source?: SourceKind | null) => invoke<void>("complete_task", routed({ id }, source));
+/** Brings back the ticked tasks no source has been told about yet, in every shown source. */
 export const undoComplete = () => invoke<void>("undo_complete");
-/** Rejects with a message for the user if the change does not go through. */
+/** Sent to `edit.source`. Rejects with a message for the user if the change does not go through. */
 export const updateTask = (edit: TaskEdit) => invoke<void>("update_task", { edit });
 /**
- * Changes several tasks in one go. Resolves to the ones that were not
- * changed, each with the reason; rejects with a message for the user when
- * nothing could be tried at all.
+ * Changes several tasks in one go, each in its own `source`. Resolves to the
+ * ones that were not changed, each with the reason; rejects with a message for
+ * the user when nothing could be tried at all.
  */
 export const updateTasks = (edits: TaskEdit[]) => invoke<Unchanged[]>("update_tasks", { edits });
 /** What the quick-add parser found besides the name and the day; each is sent only when it has something. */
@@ -552,36 +612,43 @@ export interface AddExtra {
  * call there always was. Resolves to the task it made, or null if the service
  * did not describe it; when the service could not be reached the add is queued
  * and it is a temporary task whose id starts with "pending:". Rejects with a
- * message for the user.
+ * message for the user. `source` is where it goes; without it, the default source.
  */
-export const addTask = (text: string, due?: DueInput | null, projectId?: string | null, extra?: AddExtra) => {
+export const addTask = (text: string, due?: DueInput | null, projectId?: string | null, extra?: AddExtra, source?: SourceKind | null) => {
   const args: Record<string, unknown> = { text, due: due ?? null, projectId: projectId ?? null };
   if (extra?.priority != null) args.priority = extra.priority;
   if (extra?.labels != null && extra.labels.length > 0) args.labels = extra.labels;
-  return invoke<Task | null>("add_task", args);
+  return invoke<Task | null>("add_task", routed(args, source));
 };
 /**
- * The label names the active source knows (its labels and those on its tasks,
- * sorted), for quick add's parser, which does not read every task. Rejects with a message.
+ * The label names a source knows (its labels and those on its tasks, sorted),
+ * for quick add's parser, which does not read every task: those of `source`,
+ * else of the default source. Rejects with a message.
  */
-export const getLabels = () => invoke<string[]>("get_labels");
+export const getLabels = (source?: SourceKind | null) =>
+  source ? invoke<string[]>("get_labels", { source }) : invoke<string[]>("get_labels");
 /**
  * The description of a task, for a source whose descriptions come on demand
  * (`descriptions: "onDemand"`), in the light Markdown `description.ts` reads.
  * Null when it has none. Rejects with a message for the user.
  */
-export const taskDescription = (id: string) => invoke<string | null>("task_description", { id });
+export const taskDescription = (id: string, source?: SourceKind | null) =>
+  invoke<string | null>("task_description", routed({ id }, source));
 
-/** What was completed lately, from the service's list and from this widget. */
-export const getDoneToday = () => invoke<DoneToday>("get_done_today");
-/** Has the service's list of completed tasks read again; the answer comes as an event. */
+/**
+ * What was completed lately in each shown source, from the service's list and
+ * from this widget: one list per shown source, each with its `sourceKind`.
+ * `mergeDone` (src/lib/lanes.ts) makes them one.
+ */
+export const getDoneLists = () => invoke<DoneToday[]>("get_done_today");
+/** Has every shown source's list of completed tasks read again; the answers come as events. */
 export const refreshDoneToday = () => invoke<void>("refresh_done_today");
-/** The changes waiting to be sent, oldest first. */
+/** The changes waiting to be sent in every shown source, each with its `source`, oldest first in each. */
 export const getPending = () => invoke<PendingItem[]>("get_pending");
 /** Drops one waiting change (the data is sent again without it). Rejects with a message for the user. */
-export const discardPending = (id: string) => invoke<void>("discard_pending", { id });
+export const discardPending = (id: string, source?: SourceKind | null) => invoke<void>("discard_pending", routed({ id }, source));
 /** Takes a completion back in the service. Rejects with a message for the user, and then the task is as it was. */
-export const restoreTask = (key: string) => invoke<void>("restore_task", { key });
+export const restoreTask = (key: string, source?: SourceKind | null) => invoke<void>("restore_task", routed({ key }, source));
 
 // Reminders.
 /**
@@ -675,7 +742,7 @@ export const endPeek = () => invoke<void>("end_peek");
  * Opens a task in the task source's desktop app if it is installed, otherwise
  * in the browser. Rejects with a message for the user.
  */
-export const openTask = (id: string) => invoke<void>("open_task", { id });
+export const openTask = (id: string, source?: SourceKind | null) => invoke<void>("open_task", routed({ id }, source));
 /** Opens a web address (http or https only) in the default browser. Rejects with a message for the user. */
 export const openLink = (url: string) => invoke<void>("open_link", { url });
 
@@ -694,7 +761,7 @@ export const setAutostart = (enabled: boolean) => invoke<Autostart>("set_autosta
 /** Why the glass is a solid colour for now, when Windows is the reason. */
 export const glassNote = () => invoke<string | null>("glass_note");
 /**
- * Forgets the active source's account on this PC and takes the widget back to its
+ * Forgets the default source's account on this PC and takes the widget back to its
  * connect screen. Resolves to a note if something did not go cleanly; rejects
  * with a message for the user, and then nothing has changed.
  */
@@ -896,7 +963,7 @@ export type TimerPhase = "work" | "break";
 
 /** The task pinned as the focus, as the page pinned it. */
 export interface FocusTask {
-  /** The source it belongs to: it shows only while that source is in use. */
+  /** The source it belongs to: it shows only while that source is shown. */
   source: SourceKind;
   id: string;
   /** Its name as plain text when it was pinned, for the notification. */
@@ -959,6 +1026,10 @@ const on =
     listen<T>(event, (message) => handler(message.payload));
 
 export const onUiState = on<UiState>("ui-state");
+// Each shown source sends its own `sync-status`, `tasks-data`, `filter-result`
+// and `done-today`, naming itself (`source`, or `sourceKind` for a done list);
+// src/lib/lanes.ts folds them into one lane per source. A `filter-result` of
+// null names no source: it clears the filter answer.
 export const onSyncStatus = on<SyncStatus>("sync-status");
 export const onTaskData = on<TaskData>("tasks-data");
 export const onFilterResult = on<FilterResult | null>("filter-result");

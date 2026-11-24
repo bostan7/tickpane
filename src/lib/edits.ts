@@ -88,20 +88,29 @@ export function rescheduled(task: Pick<Task, "due">, day: Day): DueInput {
 }
 
 /**
+ * The start of every change to a task: its id, and its source when it says
+ * (merged data says, so each change goes to the task's own source). A task
+ * that does not say gives the change there always was.
+ */
+export function editOf(task: Pick<Task, "id" | "source">): TaskEdit {
+  return task.source ? { id: task.id, source: task.source } : { id: task.id };
+}
+
+/**
  * The change a quick reschedule makes: a new day, or no date for null. Null
  * when the task is already due then, so nothing needs sending.
  */
-export function rescheduleEdit(task: Pick<Task, "id" | "due">, day: Day | null): TaskEdit | null {
-  if (day === null) return task.due === null ? null : { id: task.id, due: null };
-  return parseDue(task.due)?.day === day ? null : { id: task.id, due: rescheduled(task, day) };
+export function rescheduleEdit(task: Pick<Task, "id" | "due" | "source">, day: Day | null): TaskEdit | null {
+  if (day === null) return task.due === null ? null : { ...editOf(task), due: null };
+  return parseDue(task.due)?.day === day ? null : { ...editOf(task), due: rescheduled(task, day) };
 }
 
 /**
  * The changes that move every one of `tasks` to `day`, each keeping its time
  * of day and its repeat rule, as a single quick reschedule does. A task that
- * is due then already needs none.
+ * is due then already needs none. Each change goes to its task's own source.
  */
-export function moveAllTo(tasks: Pick<Task, "id" | "due">[], day: Day): TaskEdit[] {
+export function moveAllTo(tasks: Pick<Task, "id" | "due" | "source">[], day: Day): TaskEdit[] {
   return tasks.flatMap((task) => rescheduleEdit(task, day) ?? []);
 }
 
@@ -163,7 +172,8 @@ export function draftProblem(draft: Draft, editDescriptions = false): string | n
 export function editFor(task: Task, draft: Draft, today: Day, editDescriptions = false): TaskEdit | null {
   if (draftProblem(draft, editDescriptions) !== null) return null;
 
-  const edit: TaskEdit = { id: task.id };
+  const edit: TaskEdit = editOf(task);
+  const fixed = Object.keys(edit).length;
   const content = draft.content.trim();
   if (content !== task.content) edit.content = content;
   if (editDescriptions) {
@@ -183,7 +193,8 @@ export function editFor(task: Task, draft: Draft, today: Day, editDescriptions =
     edit.due = day === null ? null : dueInput(day, time, task.due);
   }
 
-  return Object.keys(edit).length > 1 ? edit : null;
+  // Besides the id (and the source), something has to change.
+  return Object.keys(edit).length > fixed ? edit : null;
 }
 
 /** A month of a year, for the calendar. */

@@ -2,7 +2,7 @@
 // Rust side and are sent later. The words and rules the pages use for them
 // live here, as pure functions, so they can be tested.
 
-import type { PendingItem, PendingMark } from "./backend";
+import type { PendingItem, PendingMark, SourceKind } from "./backend";
 import { formatTime } from "./dates";
 import { plainText } from "./todoist";
 
@@ -35,9 +35,12 @@ export function queuedAddMessage(sourceName: string): string {
   return `Saved. It is added when ${sourceName} can be reached.`;
 }
 
-/** The mark that belongs to a task (or temporary task), if one does; the first wins. */
-export function markFor(marks: PendingMark[] | undefined, id: string): PendingMark | null {
-  return marks?.find((mark) => mark.id === id) ?? null;
+/**
+ * The mark that belongs to a task (or temporary task), if one does; the first
+ * wins. With `source` (the task's, in merged data), only a mark of that source.
+ */
+export function markFor(marks: PendingMark[] | undefined, id: string, source?: SourceKind | null): PendingMark | null {
+  return marks?.find((mark) => mark.id === id && (!source || !mark.source || mark.source === source)) ?? null;
 }
 
 /** What a row of the task list may do. A task still waiting to be added cannot be ticked, edited, moved or rescheduled. */
@@ -75,22 +78,37 @@ export interface PendingRow {
   detail: string | null;
   /** Asked before discarding; null when it goes at once. */
   question: string | null;
+  /** The source whose queue holds it: what `discardPending` is sent with, and in multi mode the row's source mark. Null when the item does not say. */
+  source: SourceKind | null;
+  /** What that source is called, as `when` and `question` name it. */
+  sourceName: string;
 }
 
+/**
+ * The rows of the pending list, oldest first. `sourceName` names the source
+ * the texts speak of: one name for one source, or, with several shown, a
+ * function that names each item's own source (`sourceNameFor(ui, kind)`).
+ */
 export function pendingRows(
   items: PendingItem[],
-  sourceName: string,
+  sourceName: string | ((source: SourceKind | null) => string),
   time: (at: number) => string = formatTime,
 ): PendingRow[] {
   return [...items]
     .sort((a, b) => a.madeAt - b.madeAt)
-    .map((item) => ({
-      id: item.id,
-      // Task names can hold Markdown (Todoist's bold, links); the rows show plain text.
-      label: plainText(item.label),
-      when: pendingWhen(item, sourceName, time),
-      tries: pendingTries(item),
-      detail: item.lastError,
-      question: discardQuestion(item, sourceName),
-    }));
+    .map((item) => {
+      const source = item.source ?? null;
+      const name = typeof sourceName === "string" ? sourceName : sourceName(source);
+      return {
+        id: item.id,
+        // Task names can hold Markdown (Todoist's bold, links); the rows show plain text.
+        label: plainText(item.label),
+        when: pendingWhen(item, name, time),
+        tries: pendingTries(item),
+        detail: item.lastError,
+        question: discardQuestion(item, name),
+        source,
+        sourceName: name,
+      };
+    });
 }

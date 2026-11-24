@@ -44,9 +44,9 @@
     /** The day the calendar's weeks start on, 0 (Sunday) to 6. */
     weekStart: number;
     projects: Project[];
-    /** What the source can do: what the row shows follows from it. */
+    /** What the task's own source can do: what the row shows follows from it. */
     caps: Capabilities;
-    /** What the service is called, for "Open in …". */
+    /** What the task's own source is called, for "Open in …" and, in multi mode, where the row says it is. */
     sourceName: string;
     /** What the row has opened under it, if anything. */
     expanded: "none" | "schedule" | "edit";
@@ -85,7 +85,9 @@
   const subtaskCount = $derived(caps.subtasks ? row.subtasks : 0);
   const repeats = $derived(caps.repeating && (row.due?.recurring ?? false));
   const parent = $derived(found?.parent ?? null);
-  const hasMeta = $derived(pending !== null || row.due !== null || row.project !== null || labels.length > 0 || subtaskCount > 0 || described || parent !== null);
+  /** Multi mode only: the row says which source, and which of its projects, the task is in ("Todoist · Work"). */
+  const where = $derived(row.label != null ? (row.source ?? row.task.source ?? null) : null);
+  const hasMeta = $derived(pending !== null || row.due !== null || row.project !== null || where !== null || labels.length > 0 || subtaskCount > 0 || described || parent !== null);
 
   const calm = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
   // A ticked task folds away rather than blinking out. A search result does not: typing changes the results at once.
@@ -147,7 +149,12 @@
                 {row.due.text}
               </span>
             {/if}
-            {#if row.project}
+            {#if where !== null}
+              <!-- Multi mode: the source's mark and name, then the project with its own dot, as "Todoist · Work". -->
+              <span class="project" title={row.label}>
+                <span class="source-mark" style:background="var(--source-{where})" role="img" aria-label={sourceName} title={sourceName}></span>{sourceName}{#if row.project}<span class="place-separator" aria-hidden="true">·</span><span class="dot" style:background={colorOf(row.project.color)}></span>{#if found}<span class="found"><Highlight text={row.project.name} marks={found.match.project} /></span>{:else}{row.project.name}{/if}{/if}
+              </span>
+            {:else if row.project}
               <span class="project">
                 <!-- A found name is pieces of text and marks: one span keeps them one flex item, without the gap between items. -->
                 <span class="dot" style:background={colorOf(row.project.color)}></span>{#if found}<span class="found"><Highlight text={row.project.name} marks={found.match.project} /></span>{:else}{row.project.name}{/if}
@@ -367,6 +374,18 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
+  }
+
+  /* Several sources shown: the dot that marks the task's source, and the dot between its name and the project's. */
+  .source-mark {
+    flex: none;
+    width: var(--source-mark-size);
+    height: var(--source-mark-size);
+    border-radius: var(--source-mark-radius);
+  }
+
+  .place-separator {
+    color: var(--text-3);
   }
 
   .label {

@@ -33,7 +33,7 @@ use tauri::{AppHandle, Manager, Runtime};
 
 use super::actions::{connected, find_task, why, Notice, BATCH, NOTICE_EVENT};
 use super::done::{restored_here, DONE_EVENT};
-use super::{emit, now_ms, sentence, task_data, FilterResult, Inner, Session, SyncEngine, Touched, DATA_EVENT};
+use super::{emit, now_ms, sentence, task_data, FilterResult, Inner, Lane, Session, SyncEngine, Touched, DATA_EVENT};
 use crate::diagnostics;
 use crate::source::model::{moment_of, ApiError, Due, DueInput, Project, Refusals, Task};
 use crate::source::{Change, ChangeKind, NewTask, SourceKind};
@@ -260,6 +260,8 @@ pub struct PendingMark {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingItem {
+    /// The source the change waits for.
+    pub source: SourceKind,
     pub id: String,
     pub kind: PendingKind,
     /// "Complete “Buy milk”": the task's name is for the page, never for the log.
@@ -1109,14 +1111,15 @@ fn settle_sent(inner: &mut Inner, batch: &[Outgoing], refused: &Refusals, mentio
     touched
 }
 
-impl SyncEngine {
-    /// The changes waiting to be sent to the source in use, oldest first.
+impl Lane {
+    /// The changes waiting to be sent to this source, oldest first.
     pub fn pending_items(&self) -> Vec<PendingItem> {
         let inner = self.lock();
         inner
             .queue
             .iter()
             .map(|item| PendingItem {
+                source: inner.source,
                 id: item.id.clone(),
                 kind: item.kind(),
                 label: label(item, &inner.snapshot.tasks, &inner.snapshot.projects),
@@ -1153,25 +1156,22 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// Writes the active source's queue as it is now. One write at a time, so
+    /// Writes this source's queue as it is now. One write at a time, so
     /// that the last one written is the latest. A file that could be neither
     /// read nor kept aside when it was loaded is kept aside first, and while
     /// it cannot be, it is not written over (the queue still goes out from memory).
     pub(super) fn save_queue(&self) {
         let mut stuck = self.queue_file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        let (kind, items) = {
-            let inner = self.lock();
-            (inner.source, inner.queue.clone())
-        };
+        let (kind, items) = (self.kind, self.lock().queue.clone());
         let path = self.cache_dir.join(kind.queue_file());
-        if stuck.contains(&kind) {
+        if *stuck {
             match keep_aside(&path) {
                 Ok(_) => {
                     diagnostics::warn("queue", &format!("the queue file of {} that could not be read was kept aside now", kind.name()));
-                    stuck.remove(&kind);
+                    *stuck = false;
                 }
                 Err(error) if error.kind() == io::ErrorKind::NotFound => {
-                    stuck.remove(&kind);
+                    *stuck = false;
                 }
                 Err(error) => {
                     diagnostics::error(
@@ -1187,7 +1187,7 @@ impl SyncEngine {
         }
     }
 
-    /// Adds items to the queue of the source in use (under the lock), in the
+    /// Adds items to this source's queue (under the lock), in the
     /// order they were made, and says so in the log. An item without a place
     /// in that order yet goes last.
     pub(super) fn enqueue(inner: &mut Inner, mut items: Vec<Queued>, because: Option<&ApiError>) {
@@ -1212,9 +1212,9 @@ impl SyncEngine {
             self.wake.notify_one();
             return;
         }
-        let app = app.clone();
+        let (app, kind) = (app.clone(), self.kind);
         tauri::async_runtime::spawn(async move {
-            app.state::<SyncEngine>().flush_queue(&app, false).await;
+            app.state::<SyncEngine>().lane(kind).flush_queue(&app, false).await;
         });
     }
 
@@ -1439,7 +1439,7 @@ impl SyncEngine {
         false
     }
 
-    /// For a switch or another Notion database: the queue is sent first,
+    /// For hiding the source or another Notion database: the queue is sent first,
     /// waiting no longer than quitting does. The error says how many changes
     /// are still waiting, and then nothing has changed.
     pub(super) async fn empty_queue<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind) -> Result<(), String> {
@@ -2007,6 +2007,7 @@ mod tests {
     #[test]
     fn a_pending_item_has_the_shape_the_page_reads() {
         let item = PendingItem {
+            source: SourceKind::Todoist,
             id: "q1".into(),
             kind: PendingKind::Close,
             label: "Complete “Buy milk”".into(),
@@ -2018,7 +2019,7 @@ mod tests {
         };
         assert_eq!(
             serde_json::to_value(&item).unwrap(),
-            json!({ "id": "q1", "kind": "close", "label": "Complete “Buy milk”", "taskId": "t1", "madeAt": 5, "attempts": 2, "lastError": "Could not reach Todoist: no connection.", "uncertain": false })
+            json!({ "source": "todoist", "id": "q1", "kind": "close", "label": "Complete “Buy milk”", "taskId": "t1", "madeAt": 5, "attempts": 2, "lastError": "Could not reach Todoist: no connection.", "uncertain": false })
         );
     }
 }

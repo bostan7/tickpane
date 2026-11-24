@@ -1,7 +1,9 @@
 // Todoist objects as the backend forwards them. Field names follow the Todoist
-// API (snake_case), unlike the rest of the app.
+// API (snake_case), unlike the rest of the app. Every source's tasks come in
+// these shapes; `source` says whose they are, set by the page as it merges the
+// shown sources (src/lib/lanes.ts), and never part of an id.
 
-import type { PendingMark } from "./backend";
+import type { PendingMark, SourceKind } from "./backend";
 
 export interface Due {
   /** `YYYY-MM-DD`, or a date-time when the task has a time of day. */
@@ -47,6 +49,8 @@ export interface Task {
   priority: number;
   due: Due | null;
   labels: string[];
+  /** The source it belongs to, which every action on it is sent to. */
+  source?: SourceKind;
 }
 
 export interface Project {
@@ -57,6 +61,7 @@ export interface Project {
   parent_id: string | null;
   child_order: number;
   inbox_project: boolean;
+  source?: SourceKind;
 }
 
 export interface Section {
@@ -64,12 +69,14 @@ export interface Section {
   project_id: string | null;
   name: string;
   section_order: number;
+  source?: SourceKind;
 }
 
 export interface Label {
   id: string;
   name: string;
   color: string;
+  source?: SourceKind;
 }
 
 export interface SavedFilter {
@@ -77,6 +84,7 @@ export interface SavedFilter {
   name: string;
   query: string;
   item_order: number;
+  source?: SourceKind;
 }
 
 /** A task the user ticked off that Todoist has not confirmed as done yet. */
@@ -84,6 +92,7 @@ export interface ClosingTask {
   id: string;
   /** Todoist has not been told yet, so Undo still works. */
   undoable: boolean;
+  source?: SourceKind;
 }
 
 /** The open tasks and everything needed to show them. */
@@ -99,6 +108,8 @@ export interface TaskData {
   pending?: PendingMark[];
   /** Counts up with each reading the engine makes; absent from an older payload. */
   seq?: number;
+  /** The source these are of; absent from data merged from several sources. */
+  source?: SourceKind;
 }
 
 export const EMPTY_DATA: TaskData = { tasks: [], projects: [], sections: [], labels: [], filters: [], closing: [] };

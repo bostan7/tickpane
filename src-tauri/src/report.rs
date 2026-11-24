@@ -36,6 +36,7 @@ pub fn diagnostics_report(app: AppHandle) -> String {
         generated: diagnostics::timestamp(now),
         identity: identity::current().map(|identity| identity.name().to_string()),
         windows: windows_version(),
+        // The shown sources, the default one and each shown source's own part.
         engine: app.state::<SyncEngine>().diagnostics(),
         calendar: CalendarFacts {
             state: word_of(&calendar.state),
@@ -107,8 +108,7 @@ fn render(facts: &Facts) -> String {
     line(&mut out, "Windows", facts.windows.as_deref().unwrap_or("unknown"));
     line(&mut out, "Test identity", facts.identity.as_deref().unwrap_or("none"));
 
-    heading(&mut out, "Source");
-    out.push_str(&engine_text(&facts.engine));
+    out.push_str(&sources_text(&facts.engine));
 
     heading(&mut out, "Markdown notes");
     out.push_str(&markdown_text(&facts.markdown));
@@ -165,11 +165,38 @@ fn ago(minutes: Option<u64>) -> String {
     }
 }
 
-/// The engine's JSON (`SyncEngine::diagnostics`) as lines.
-fn engine_text(engine: &Value) -> String {
+/// The hub's JSON (`SyncEngine::diagnostics`): which sources are shown and
+/// which is the default, then each shown source's lines. With one source shown
+/// they follow the two lines under the one heading, as that source's lines
+/// always stood alone; with several, each has a heading of its own, naming it
+/// by its kind (never an account).
+fn sources_text(hub: &Value) -> String {
+    let mut out = String::new();
+    heading(&mut out, "Source");
+    let shown: Vec<&str> = hub["shown"].as_array().map(|names| names.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
+    line(&mut out, "Shown sources", &if shown.is_empty() { "unknown".to_string() } else { shown.join(", ") });
+    line(&mut out, "Default source", hub["default"].as_str().unwrap_or("unknown"));
+    let lanes = hub["lanes"].as_array().map_or(&[][..], Vec::as_slice);
+    if let [only] = lanes {
+        out.push_str(&engine_text(only, true));
+        return out;
+    }
+    for lane in lanes {
+        heading(&mut out, &format!("Source: {}", lane["source"].as_str().unwrap_or("unknown")));
+        out.push_str(&engine_text(lane, false));
+    }
+    out
+}
+
+/// One source's JSON (a lane of `SyncEngine::diagnostics`) as lines. With
+/// `name_it`, the first line names the source, as the one source's lines always
+/// did; under a heading of its own (several shown) the heading names it.
+fn engine_text(engine: &Value, name_it: bool) -> String {
     let mut out = String::new();
     let text = |value: &Value| value.as_str().unwrap_or("unknown").to_string();
-    line(&mut out, "Active source", &text(&engine["source"]));
+    if name_it {
+        line(&mut out, "Active source", &text(&engine["source"]));
+    }
     line(&mut out, "Capabilities", &capabilities_text(&engine["capabilities"]));
 
     let sync = &engine["sync"];
@@ -410,13 +437,18 @@ mod tests {
         })
     }
 
+    /// What the hub says with one source shown: that source's lane alone.
+    fn made_up_hub() -> Value {
+        json!({ "shown": ["Notion"], "default": "Notion", "lanes": [made_up_engine()] })
+    }
+
     fn made_up_facts() -> Facts {
         Facts {
             version: "0.12.0".into(),
             generated: "2026-11-12T18:40:01.123Z".into(),
             identity: Some("main".into()),
             windows: windows_text(Some("Windows 11 Home".into()), Some("25H2".into()), Some("26200".into()), Some(1234)),
-            engine: made_up_engine(),
+            engine: made_up_hub(),
             calendar: CalendarFacts { state: "ok".into(), events: 12, read_minutes_ago: Some(3), chosen: 2 },
             reminders: json!({ "enabled": true, "leadMinutes": 5, "scheduled": 4, "snoozed": 1, "note": null }),
             monitors: vec![
@@ -477,6 +509,41 @@ mod tests {
     }
 
     #[test]
+    fn one_shown_source_reads_as_before_with_the_shown_and_default_lines_added() {
+        let with_one = render(&made_up_facts());
+        assert!(with_one.contains("== Source ==\nShown sources: Notion\nDefault source: Notion\nActive source: Notion\n"), "{with_one}");
+        // No heading of its own for the one source.
+        assert!(!with_one.contains("== Source: "), "{with_one}");
+        // Taking the two new lines out leaves what the 0.18.0 report said.
+        let old = with_one.replace("Shown sources: Notion\nDefault source: Notion\n", "");
+        assert!(old.contains("== Source ==\nActive source: Notion\nCapabilities: "), "{old}");
+    }
+
+    #[test]
+    fn several_shown_sources_each_have_their_lines_under_their_name() {
+        let mut facts = made_up_facts();
+        let mut todoist = made_up_engine();
+        todoist["source"] = json!("Todoist");
+        todoist["sync"]["phase"] = json!("idle");
+        todoist["queue"]["count"] = json!(0);
+        facts.engine = json!({ "shown": ["Todoist", "Notion"], "default": "Todoist", "lanes": [todoist, made_up_engine()] });
+        let text = render(&facts);
+        assert!(text.contains("Shown sources: Todoist, Notion\nDefault source: Todoist\n"), "{text}");
+        let todoist_at = text.find("== Source: Todoist ==").expect("Todoist heading");
+        let notion_at = text.find("== Source: Notion ==").expect("Notion heading");
+        assert!(todoist_at < notion_at);
+        let todoist_part = &text[todoist_at..notion_at];
+        assert!(todoist_part.contains("Phase: idle") && todoist_part.contains("Waiting to send: 0"), "{todoist_part}");
+        // The heading names each source, so its lines do not say it again.
+        assert!(!text.contains("Active source:"), "{text}");
+        let notion_part = &text[notion_at..text.find("== Markdown notes ==").unwrap()];
+        assert!(notion_part.contains("Phase: offline") && notion_part.contains("Waiting to send: 3") && notion_part.contains("Waiting by kind: add 1, close 2"), "{notion_part}");
+        for private in ["Secret", "secret", "AAMk"] {
+            assert!(!text.contains(private), "{private:?} in:\n{text}");
+        }
+    }
+
+    #[test]
     fn nothing_personal_or_secret_gets_into_the_report() {
         let mut facts = made_up_facts();
         // Shaped like a Todoist token (40 hex digits), made here so that no such string is in the source.
@@ -504,9 +571,10 @@ mod tests {
     fn a_quiet_state_reads_plainly() {
         let mut facts = made_up_facts();
         facts.recent.clear();
-        facts.engine["queue"] = json!({ "count": 0, "byKind": {}, "oldestMinutes": null, "highestAttempts": 0, "uncertain": 0, "errorKinds": [], "waitingForSync": false });
-        facts.engine["sync"]["syncedMinutesAgo"] = Value::Null;
-        facts.engine["sync"]["errorKind"] = Value::Null;
+        let lane = &mut facts.engine["lanes"][0];
+        lane["queue"] = json!({ "count": 0, "byKind": {}, "oldestMinutes": null, "highestAttempts": 0, "uncertain": 0, "errorKinds": [], "waitingForSync": false });
+        lane["sync"]["syncedMinutesAgo"] = Value::Null;
+        lane["sync"]["errorKind"] = Value::Null;
         facts.settings = Settings::default();
         facts.windows = None;
         facts.identity = None;

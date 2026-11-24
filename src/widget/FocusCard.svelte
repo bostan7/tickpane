@@ -3,7 +3,7 @@
   // click shows it in the list), its project, and the timer. It is not one of
   // the rows the arrow keys move between; Tab reaches its buttons. Without a
   // task it shows only a running or paused timer, as "Focus time".
-  import type { Capabilities, FocusTimer, TimerAction } from "../lib/backend";
+  import type { Capabilities, FocusTimer, SourceKind, TimerAction } from "../lib/backend";
   import { progress, timerLabel, type FocusLength } from "../lib/focus";
   import { shownLevel } from "../lib/source";
   import { colorOf, isCompletable, plainText, priorityLevel, type Project, type Task } from "../lib/todoist";
@@ -14,6 +14,9 @@
     task,
     project,
     caps,
+    source,
+    sourceName = "",
+    where = null,
     timer,
     now,
     presets,
@@ -25,9 +28,16 @@
   }: {
     /** Null while only a timer is left. */
     task: Task | null;
-    /** The task's project, where the source has projects. */
+    /** The task's project, where its source has projects. */
     project: Project | null;
+    /** What the task's own source can do. */
     caps: Capabilities;
+    /** Multi mode only: the task's source, whose mark shows before `where`. */
+    source?: SourceKind;
+    /** What the task's source is called, for its mark. */
+    sourceName?: string;
+    /** Multi mode only: where the task is, "Todoist · Work" or the source's name alone, in place of the project's name. */
+    where?: string | null;
     timer: FocusTimer | null;
     /** The time the clock is read at, in Unix milliseconds; the widget moves it on once a second while the timer runs. */
     now: number;
@@ -80,7 +90,12 @@
   </div>
 
   <div class="meta">
-    {#if project}
+    {#if source && where !== null}
+      <!-- Multi mode: the source's mark and name, then the project with its own dot. -->
+      <span class="project" title={where}
+        ><span class="source-mark" style:background="var(--source-{source})" role="img" aria-label={sourceName} title={sourceName}></span>{#if project}{sourceName}<span class="place-separator" aria-hidden="true">·</span><span class="dot" style:background={colorOf(project.color)}></span>{project.name}{:else}{where}{/if}</span
+      >
+    {:else if project}
       <span class="project" title={project.name}><span class="dot" style:background={colorOf(project.color)}></span>{project.name}</span>
     {/if}
 
@@ -209,6 +224,18 @@
     width: 7px;
     height: 7px;
     border-radius: 50%;
+  }
+
+  /* Several sources shown: the dot that marks the task's source, and the dot between its name and the project's. */
+  .source-mark {
+    flex: none;
+    width: var(--source-mark-size);
+    height: var(--source-mark-size);
+    border-radius: var(--source-mark-radius);
+  }
+
+  .place-separator {
+    color: var(--text-3);
   }
 
   .timer {

@@ -56,8 +56,13 @@ fn read(settings: Value, skins: Value) -> Checked {
     read_untrusted(&file(settings, skins)).unwrap()
 }
 
+/// Every source connected, so that the sources in a file are never held back.
 fn preview_of(current: &Settings, checked: &Checked) -> BackupPreview {
-    preview(current, checked, Path::new("Z:\\no\\such\\folder"), "b.tickpane-backup.json")
+    preview_with(current, checked, &SourceKind::ALL)
+}
+
+fn preview_with(current: &Settings, checked: &Checked, connected: &[SourceKind]) -> BackupPreview {
+    preview(current, checked, Path::new("Z:\\no\\such\\folder"), "b.tickpane-backup.json", connected)
 }
 
 fn change<'a>(preview: &'a BackupPreview, setting: &str) -> Option<&'a Change> {
@@ -76,7 +81,7 @@ fn an_export_read_back_and_previewed_against_the_same_settings_changes_nothing()
     assert_eq!(document["skins"][0]["file"], "aurora.tickpane-skin.json");
 
     let checked = read_untrusted(&serde_json::to_vec_pretty(&document).unwrap()).unwrap();
-    let shown = preview(&settings, &checked, &dir, "Tickpane backup 2023-11-14.tickpane-backup.json");
+    let shown = preview(&settings, &checked, &dir, "Tickpane backup 2023-11-14.tickpane-backup.json", &[SourceKind::Notion]);
     assert!(shown.changes.is_empty(), "{:?}", shown.changes);
     assert!(shown.ignored.is_empty(), "{:?}", shown.ignored);
     assert_eq!(shown.notion_mapping, NotionMappingChange::Same);
@@ -85,7 +90,7 @@ fn an_export_read_back_and_previewed_against_the_same_settings_changes_nothing()
     assert_eq!(shown.skins, [SkinPreview { name: "Aurora".into(), file: "aurora.tickpane-skin.json".into(), ok: true, problem: None, replaces: true }]);
     // The same against a folder without it: the skin would be installed, not replace one.
     let empty = scratch("roundtrip-empty");
-    assert!(!preview(&settings, &checked, &empty, "b").skins[0].replaces);
+    assert!(!preview(&settings, &checked, &empty, "b", &SourceKind::ALL).skins[0].replaces);
     let _ = fs::remove_dir_all(&dir);
     let _ = fs::remove_dir_all(&empty);
 }
@@ -289,7 +294,7 @@ fn the_active_source_is_never_changed_and_the_preview_says_so() {
     let shown = preview_of(&current, &checked);
     assert_eq!(
         shown.source_note.as_deref(),
-        Some("The tasks stay with Todoist: a backup never changes the source or a sign-in.")
+        Some("Only sources connected on this PC are shown; a backup never connects or signs in.")
     );
     // Those keys are not "unknown", and not listed as changes.
     assert!(shown.ignored.is_empty(), "{:?}", shown.ignored);
@@ -398,8 +403,8 @@ fn an_export_holds_no_token_client_or_secret() {
     // whether it can hold a secret.
     let allowed = [
         "locked", "visible", "geometry", "placements", "view", "collapsedGroups", "hotkey", "peekHotkey", "opacity", "textSize",
-        "compact", "reminders", "reminderLead", "morningSummary", "morningSummaryMinutes", "skin", "source", "notion", "google",
-        "microsoft", "markdown", "parseAddText",
+        "compact", "reminders", "reminderLead", "morningSummary", "morningSummaryMinutes", "skin", "source", "shownSources", "notion",
+        "google", "microsoft", "markdown", "parseAddText",
     ];
     let document = export_document(&custom(), Vec::new(), SystemTime::now());
     let fields: BTreeSet<&str> = document["settings"].as_object().unwrap().keys().map(String::as_str).collect();
@@ -588,4 +593,146 @@ fn an_export_holds_no_done_history() {
     }
     assert_eq!(document["skins"].as_array().map(Vec::len), Some(1));
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ---------------------------------------------------------------------------
+// The shown sources
+
+use SourceKind::{GoogleTasks, Markdown, MicrosoftTodo, Notion, Todoist};
+
+fn settings_showing(shown: &[SourceKind], default: SourceKind) -> Settings {
+    Settings { source: default, shown_sources: shown.to_vec(), ..Settings::default() }
+}
+
+fn exported(settings: &Settings) -> Value {
+    export_document(settings, Vec::new(), SystemTime::now())["settings"].clone()
+}
+
+#[test]
+fn an_export_always_names_the_shown_sources_and_the_default() {
+    // One shown source, in a settings file that never had the list (an old install).
+    let old = Settings { source: Notion, ..Settings::default() };
+    assert!(old.shown_sources.is_empty());
+    let one = exported(&old);
+    assert_eq!(one["source"], "notion");
+    assert_eq!(one["shownSources"], json!(["notion"]));
+    // A fresh install too.
+    assert_eq!(exported(&Settings::default())["shownSources"], json!(["todoist"]));
+    // Several, in the order the sources have, with the default among them.
+    let several = exported(&settings_showing(&[Markdown, Todoist, Notion], Notion));
+    assert_eq!(several["source"], "notion");
+    assert_eq!(several["shownSources"], json!(["todoist", "notion", "markdown"]));
+    // A default that is not shown (a hand-edited file) is the first shown one.
+    assert_eq!(exported(&settings_showing(&[GoogleTasks, MicrosoftTodo], Todoist))["source"], "googletasks");
+}
+
+#[test]
+fn the_shown_sources_are_not_a_field_the_loop_applies() {
+    assert!(!FIELDS.iter().any(|(key, _)| *key == "source" || *key == "shownSources"));
+    assert!(QUIET_KEYS.contains(&"source") && QUIET_KEYS.contains(&"shownSources"));
+    // merged() never moves them, whatever the file says.
+    let current = settings_showing(&[Todoist], Todoist);
+    let checked = read(json!({ "source": "notion", "shownSources": ["notion", "markdown"], "opacity": 50 }), json!([]));
+    let next = checked.merged(&current);
+    assert_eq!(next.source, Todoist);
+    assert_eq!(next.shown_sources, current.shown_sources);
+}
+
+#[test]
+fn a_backup_from_before_several_sources_changes_nothing_about_them() {
+    let current = settings_showing(&[Todoist, Notion], Notion);
+    let checked = read(json!({ "source": "markdown", "opacity": 50 }), json!([]));
+    assert_eq!(checked.sources_in(&SourceKind::ALL), SourcesIn::Unchanged);
+    let shown = preview_of(&current, &checked);
+    assert!(change(&shown, "Sources shown").is_none() && change(&shown, "New tasks go to").is_none(), "{:?}", shown.changes);
+    // Its `source` is read silently: nothing unknown, nothing ignored.
+    assert!(shown.ignored.is_empty(), "{:?}", shown.ignored);
+    assert_eq!(checked.merged(&current).source, Notion);
+}
+
+#[test]
+fn a_new_backup_shows_what_is_connected_here_in_order() {
+    let file = json!({ "source": "notion", "shownSources": ["markdown", "notion", "todoist"] });
+    let checked = read(file, json!([]));
+    // All connected: all shown, the default as the file says.
+    assert_eq!(checked.sources_in(&SourceKind::ALL), SourcesIn::Show { kinds: vec![Todoist, Notion, Markdown], default: Notion });
+    // Some connected: the others are left out, the default stays when it remains.
+    assert_eq!(checked.sources_in(&[Markdown, Notion, GoogleTasks]), SourcesIn::Show { kinds: vec![Notion, Markdown], default: Notion });
+    // The default is not connected: the first that remains.
+    assert_eq!(checked.sources_in(&[Markdown, Todoist]), SourcesIn::Show { kinds: vec![Todoist, Markdown], default: Todoist });
+    // None connected: not applied.
+    assert_eq!(checked.sources_in(&[GoogleTasks, MicrosoftTodo]), SourcesIn::NoneConnected);
+    assert_eq!(checked.sources_in(&[]), SourcesIn::NoneConnected);
+    // A file without a default names the first.
+    let no_default = read(json!({ "shownSources": ["markdown", "googletasks"] }), json!([]));
+    assert_eq!(no_default.sources_in(&SourceKind::ALL), SourcesIn::Show { kinds: vec![GoogleTasks, Markdown], default: GoogleTasks });
+}
+
+#[test]
+fn the_preview_lists_the_sources_and_the_default_only_when_they_differ() {
+    let current = settings_showing(&[Todoist], Todoist);
+    let checked = read(json!({ "source": "notion", "shownSources": ["todoist", "notion"] }), json!([]));
+    let shown = preview_of(&current, &checked);
+    let sources = change(&shown, "Sources shown").unwrap();
+    assert_eq!((sources.from.as_str(), sources.to.as_str()), ("Todoist", "Todoist, Notion"));
+    let default = change(&shown, "New tasks go to").unwrap();
+    assert_eq!((default.from.as_str(), default.to.as_str()), ("Todoist", "Notion"));
+    assert!(shown.ignored.is_empty(), "{:?}", shown.ignored);
+    assert_eq!(shown.source_note.as_deref(), Some("Only sources connected on this PC are shown; a backup never connects or signs in."));
+
+    // The same as now: neither line.
+    let same = settings_showing(&[Todoist, Notion], Notion);
+    let none = preview_of(&same, &checked);
+    assert!(change(&none, "Sources shown").is_none() && change(&none, "New tasks go to").is_none(), "{:?}", none.changes);
+    // Only the default differs.
+    let moved = settings_showing(&[Todoist, Notion], Todoist);
+    let only = preview_of(&moved, &checked);
+    assert!(change(&only, "Sources shown").is_none());
+    assert_eq!(change(&only, "New tasks go to").map(|change| change.to.as_str()), Some("Notion"));
+    // Held back by what is connected here: the preview shows the result (Todoist alone, as now).
+    let held = preview_with(&current, &checked, &[Todoist]);
+    assert!(held.changes.iter().all(|change| change.setting != "Sources shown" && change.setting != "New tasks go to"), "{:?}", held.changes);
+}
+
+#[test]
+fn a_file_whose_sources_are_none_of_the_connected_ones_lists_it_and_changes_nothing() {
+    let current = settings_showing(&[Todoist], Todoist);
+    let checked = read(json!({ "source": "markdown", "shownSources": ["markdown", "notion"], "opacity": 50 }), json!([]));
+    let shown = preview_with(&current, &checked, &[Todoist, GoogleTasks]);
+    assert_eq!(shown.ignored, ["Sources shown (none is connected here)"]);
+    assert!(change(&shown, "Sources shown").is_none() && change(&shown, "New tasks go to").is_none());
+    // The rest of the backup still previews.
+    assert!(change(&shown, "Glass opacity").is_some());
+}
+
+#[test]
+fn a_shown_list_that_cannot_be_read_is_tolerated_like_any_other_field() {
+    let current = settings_showing(&[Todoist], Todoist);
+    for odd in [json!("notion"), json!(7), json!({ "a": 1 }), json!([]), json!(["nowhere", 3, null])] {
+        let checked = read(json!({ "source": "notion", "shownSources": odd, "opacity": 50 }), json!([]));
+        assert_eq!(checked.sources_in(&SourceKind::ALL), SourcesIn::Unchanged, "{odd}");
+        let shown = preview_of(&current, &checked);
+        assert_eq!(shown.ignored, ["Sources shown"], "{odd}");
+        assert!(change(&shown, "Sources shown").is_none(), "{odd}");
+        // The rest of the file is still read.
+        assert_eq!(checked.merged(&current).opacity, 50, "{odd}");
+    }
+    // null is as good as missing.
+    let null = read(json!({ "shownSources": null }), json!([]));
+    assert_eq!(null.sources_in(&SourceKind::ALL), SourcesIn::Unchanged);
+    assert!(preview_of(&current, &null).ignored.is_empty());
+    // Unknown kinds in a list are dropped; the known ones stay, once each.
+    let some = read(json!({ "shownSources": ["notion", "somewhere-new", 5, "notion", "markdown"] }), json!([]));
+    assert_eq!(some.sources_in(&SourceKind::ALL), SourcesIn::Show { kinds: vec![Notion, Markdown], default: Notion });
+    assert!(preview_of(&current, &some).ignored.is_empty());
+}
+
+#[test]
+fn what_one_export_shows_comes_back_the_same_from_its_own_preview() {
+    let settings = settings_showing(&[Todoist, Markdown, MicrosoftTodo], Markdown);
+    let document = export_document(&settings, Vec::new(), SystemTime::now());
+    let checked = read_untrusted(&serde_json::to_vec(&document).unwrap()).unwrap();
+    assert_eq!(checked.sources_in(&SourceKind::ALL), SourcesIn::Show { kinds: vec![Todoist, Markdown, MicrosoftTodo], default: Markdown });
+    let shown = preview_of(&settings, &checked);
+    assert!(shown.changes.is_empty() && shown.ignored.is_empty(), "{:?} {:?}", shown.changes, shown.ignored);
 }

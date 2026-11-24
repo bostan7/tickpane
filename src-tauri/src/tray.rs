@@ -278,6 +278,7 @@ mod tests {
             version: "0.0.0",
             source: todoist(),
             sources: vec![todoist()],
+            shown: vec![SourceKind::Todoist],
             google: crate::google::GoogleStatus {
                 client_saved: false,
                 client_id_hint: None,
@@ -326,6 +327,7 @@ mod tests {
             token_entry: "Tickpane: Todoist API token",
             connected: true,
             active: true,
+            is_default: true,
             setup: None,
         }
     }
@@ -434,6 +436,15 @@ mod tests {
 
         let only_peek = UiState { hotkey: ui(HotkeyState::Active, "Ctrl+Alt+T", None).hotkey, ..both };
         assert_eq!(tooltip(&only_peek), "Tickpane (hotkey not working)");
+    }
+
+    #[test]
+    fn the_state_says_which_sources_are_shown_and_which_one_is_the_default() {
+        let state = serde_json::to_value(ui(HotkeyState::Active, "Ctrl+Alt+T", None)).unwrap();
+        assert_eq!(state["shown"], serde_json::json!(["todoist"]));
+        assert_eq!((state["source"]["isDefault"].clone(), state["sources"][0]["isDefault"].clone()), (serde_json::json!(true), serde_json::json!(true)));
+        assert_eq!(state["sources"][0]["active"], true);
+        assert_eq!(state["tokenEntry"], "Tickpane: Todoist API token");
     }
 
     #[test]

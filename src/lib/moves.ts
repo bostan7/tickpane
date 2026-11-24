@@ -5,7 +5,7 @@
 
 import type { TaskEdit } from "./backend";
 import { addDays, formatDay, parseDue, type Day } from "./dates";
-import { clockOf, dueInput } from "./edits";
+import { clockOf, dueInput, editOf } from "./edits";
 import { plainText, type Task } from "./todoist";
 
 /** How far, in pixels, the pointer must move before a press on a row becomes a drag. */
@@ -84,12 +84,12 @@ export function nudgeDay(current: Day | null, today: Day, by: 1 | -1): Day | nul
 /**
  * The edit that puts a task's date back as it was before a move: no date for
  * a task that had none, otherwise its day, time of day, fixed time zone and
- * repeat rule, sent the way the editor sends them.
+ * repeat rule, sent the way the editor sends them, to the task's own source.
  */
-export function undoMoveEdit(before: Pick<Task, "id" | "due">): TaskEdit {
-  if (!before.due) return { id: before.id, due: null };
+export function undoMoveEdit(before: Pick<Task, "id" | "due" | "source">): TaskEdit {
+  if (!before.due) return { ...editOf(before), due: null };
   const day = parseDue(before.due)?.day ?? before.due.date.slice(0, 10);
-  return { id: before.id, due: dueInput(day, clockOf(before.due), before.due) };
+  return { ...editOf(before), due: dueInput(day, clockOf(before.due), before.due) };
 }
 
 /** What the Undo bar says after a move: "Moved “X” to Tomorrow", or "Removed the date of “X”". */

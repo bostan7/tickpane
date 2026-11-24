@@ -5,7 +5,7 @@
   // Event switch at its top.
   import { onMount, tick, untrack } from "svelte";
   import { addExtra, idleLines, planAdd } from "../lib/add-preview";
-  import { getLabels, type AddExtra, type CalendarInfo, type Capabilities, type NewEvent, type SourceKind } from "../lib/backend";
+  import { getLabels, type AddExtra, type CalendarInfo, type Capabilities, type NewEvent, type SourceInfo, type SourceKind } from "../lib/backend";
   import { dayOf, type Day } from "../lib/dates";
   import { blankDraft, checkDraft, localZone, newEventOf, type AddMode, type EventDraft } from "../lib/event-edits";
   import { colorOf, type DueInput, type Project } from "../lib/todoist";
@@ -28,6 +28,10 @@
     title = "Todoist reads dates, #project, @label and p1 to p4 from the text.",
     placeholder = "Add a task, e.g. Dentist tomorrow 9am p1",
     reading = null,
+    listHeading = null,
+    targets = [],
+    target = null,
+    ontarget,
     eventCalendars = [],
     onaddevent,
     eventDraft = null,
@@ -65,6 +69,18 @@
      * Null leaves the text as it is typed. Needs `plainDate`.
      */
     reading?: { caps: Capabilities; kind: SourceKind; name: string } | null;
+    /** Several sources shown: the source the lists of the list chooser are of, as a heading over them; null for none. */
+    listHeading?: string | null;
+    /**
+     * Several sources shown: the sources a task can go to (`addTargets`). With
+     * two or more, a small choice of them shows over the field, `target` picked,
+     * and `ontarget` is told of another pick. Everything else the box is given
+     * (its text, its parser, its lists) is for `target`; the box does not change
+     * it itself.
+     */
+    targets?: Pick<SourceInfo, "kind" | "name">[];
+    target?: SourceKind | null;
+    ontarget?: (kind: SourceKind) => void;
     /**
      * The calendars an event can be added to, primary first (`getEventCalendars`).
      * With some, and `onaddevent`, a Task | Event switch shows; without, the box adds tasks only.
@@ -80,6 +96,18 @@
 
   // Adding an event.
   const eventMode = $derived(mode === "event" && eventCalendars.length > 0 && onaddevent !== undefined);
+
+  /** The choice of where a task goes shows: two or more sources can take it, and the box adds a task. */
+  const choosingTarget = $derived(targets.length > 1 && !eventMode);
+
+  /** Another source picked for the task: the box follows it, and the cursor goes back to the field. */
+  function pickTarget(kind: SourceKind) {
+    if (kind !== target) {
+      dropNote();
+      ontarget?.(kind);
+    }
+    field?.focus();
+  }
   /** The calendar chosen in the event form, kept for the next event. */
   let calendarId = $state<string | null>(null);
   /** What the event form starts with; a new one, with `formSerial` moved on, starts the form again. */
@@ -138,7 +166,12 @@
 
   /** The label names the source knows, for the parser; Notion takes only these. */
   let labels = $state<string[]>([]);
+  /** The source `labels` are of: another source's are never offered. */
+  let labelsFor = $state<SourceKind | null>(null);
   const wantsLabels = $derived(reading !== null && reading.caps.labels);
+  /** The source whose label names the parser needs; null when it needs none. A change of source reads them anew. */
+  const labelsOf = $derived(wantsLabels && reading ? reading.kind : null);
+  let labelsRequest = 0;
   const plan = $derived(
     reading
       ? planAdd({
@@ -150,7 +183,7 @@
           sourceKind: reading.kind,
           sourceName: reading.name,
           projects: reading.caps.projects ? projects : [],
-          labels,
+          labels: labelsFor === reading.kind ? labels : [],
           pickedDay: day,
           pickedTime: timesOfDay ? time : "",
           listId,
@@ -159,14 +192,21 @@
   );
 
   $effect(() => {
-    if (wantsLabels) loadLabels();
+    if (labelsOf !== null) untrack(loadLabels);
   });
 
-  /** Reads the label names again, for the popup that opens many times in one run. */
+  /** Reads the label names again, for the popup that opens many times in one run: the names of the source the text is read for. */
   export function loadLabels() {
-    if (!wantsLabels) return;
-    getLabels().then(
-      (names) => (labels = names),
+    const kind = labelsOf;
+    if (kind === null) return;
+    // The answer for a source the box has since left behind is not taken.
+    const request = ++labelsRequest;
+    getLabels(kind).then(
+      (names) => {
+        if (request !== labelsRequest) return;
+        labels = names;
+        labelsFor = kind;
+      },
       (reason) => console.error("could not read the labels", reason),
     );
   }
@@ -263,13 +303,27 @@
   }
 </script>
 
+<!-- Several sources shown, adding a task: where it goes, one chip per source with its mark. -->
+{#snippet targetChoice()}
+  <div class="targets" role="radiogroup" aria-label="Add the task to" data-keys="own">
+    {#each targets as each (each.kind)}
+      <button class="mode target" type="button" role="radio" aria-checked={each.kind === target} title="Add the task to {each.name}" onclick={() => pickTarget(each.kind)}>
+        <span class="source-mark" style:background="var(--source-{each.kind})" aria-hidden="true"></span>{each.name}
+      </button>
+    {/each}
+  </div>
+{/snippet}
+
 <!-- svelte-ignore a11y_no_static_element_interactions -->
 <div class="add" onkeydown={closeOnEscape}>
   {#if eventCalendars.length > 0 && onaddevent}
     <div class="modes" role="group" aria-label="What to add" data-keys="own">
       <button class="mode" type="button" aria-pressed={!eventMode} onclick={() => setMode("task")}>Task</button>
       <button class="mode" type="button" aria-pressed={eventMode} title="An event in Google Calendar" onclick={() => setMode("event")}>Event</button>
+      {#if choosingTarget}{@render targetChoice()}{/if}
     </div>
+  {:else if choosingTarget}
+    <div class="modes">{@render targetChoice()}</div>
   {/if}
   {#if eventMode}
     {#key formSerial}
@@ -305,9 +359,18 @@
           <DuePicker {day} {today} {weekStart} onpick={(next) => (day = next)} />
           {#if chooseProject && projects.length > 0}
             <select class="list" aria-label="List" title="The list the task goes to" value={listId} onchange={(event) => (picked = event.currentTarget.value)} disabled={busy}>
-              {#each projects as project (project.id)}
-                <option value={project.id}>{project.name}</option>
-              {/each}
+              {#if listHeading}
+                <!-- Several sources shown: the lists are the chosen source's, under its name. -->
+                <optgroup label={listHeading}>
+                  {#each projects as project (project.id)}
+                    <option value={project.id}>{project.name}</option>
+                  {/each}
+                </optgroup>
+              {:else}
+                {#each projects as project (project.id)}
+                  <option value={project.id}>{project.name}</option>
+                {/each}
+              {/if}
             </select>
           {/if}
           {#if timesOfDay}
@@ -390,6 +453,37 @@
   .mode:focus-visible {
     outline: 2px solid var(--accent);
     outline-offset: 1px;
+  }
+
+  /* Several sources shown: where the task goes, after Task | Event when that shows. */
+  .targets {
+    display: flex;
+    flex-wrap: wrap;
+    gap: var(--add-mode-gap);
+    min-width: 0;
+  }
+
+  .mode + .targets {
+    margin-left: auto;
+  }
+
+  .target {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+  }
+
+  .mode[aria-checked="true"] {
+    border-color: var(--add-mode-selected-edge);
+    background: var(--add-mode-selected);
+    color: var(--accent);
+  }
+
+  .source-mark {
+    flex: none;
+    width: var(--source-mark-size);
+    height: var(--source-mark-size);
+    border-radius: var(--source-mark-radius);
   }
 
   input {

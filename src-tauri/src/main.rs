@@ -89,29 +89,58 @@ fn widget_ready(app: AppHandle) {
     app::reveal(&app);
 }
 
+/// Every shown source's tasks, status and filter result, in `SourceKind::ALL` order.
 #[tauri::command]
-fn get_data(app: AppHandle) -> sync::DataBundle {
-    app.state::<SyncEngine>().bundle()
+fn get_lanes(app: AppHandle) -> Vec<sync::DataBundle> {
+    app.state::<SyncEngine>().lanes()
 }
 
-/// The projects (task lists) alone, for quick add's list chooser: a small
-/// answer, where `get_data` carries every task.
+/// A source's projects (task lists) alone, for quick add's list chooser: a
+/// small answer, where `get_lanes` carries every task. The default source's
+/// when none is named.
 #[tauri::command]
-fn get_projects(app: AppHandle) -> Vec<Project> {
-    app.state::<SyncEngine>().projects()
+fn get_projects(app: AppHandle, source: Option<SourceKind>) -> Vec<Project> {
+    app.state::<SyncEngine>().projects(source)
 }
 
-/// Makes `kind` the source of the tasks. Tasks ticked in the last few seconds
-/// go to the old source first, and a project or filter view goes back to Today.
-/// Choosing the source already in use changes nothing.
+/// Makes `kind` the only source shown, and the one new tasks go to. Tasks
+/// ticked in the last few seconds go to the sources that leave first, and a
+/// project or filter view of theirs goes back to Today. Choosing the source
+/// already shown alone changes nothing.
 #[tauri::command]
 async fn set_source(app: AppHandle, kind: SourceKind) -> Result<(), String> {
-    if !app.state::<SyncEngine>().set_source(&app, kind).await? {
+    let before = shown_now(&app);
+    let result = app.state::<SyncEngine>().set_source(&app, kind).await;
+    settle_shown(&app, before)?;
+    result.map(|_| ())
+}
+
+/// Shows `kinds`' tasks together, new tasks going to `default_source`. With
+/// two or more, each must be connected. The error is a sentence for the user;
+/// whatever was changed before it (a source hidden) is kept all the same.
+#[tauri::command]
+async fn set_shown_sources(app: AppHandle, kinds: Vec<SourceKind>, default_source: SourceKind) -> Result<(), String> {
+    let before = shown_now(&app);
+    let result = app.state::<SyncEngine>().set_shown(&app, kinds, default_source).await;
+    settle_shown(&app, before)?;
+    result.map(|_| ())
+}
+
+/// The shown sources and the default one, to tell afterwards whether they changed.
+fn shown_now(app: &AppHandle) -> (Vec<SourceKind>, SourceKind) {
+    let engine = app.state::<SyncEngine>();
+    (engine.shown(), engine.default_kind())
+}
+
+/// After the shown sources may have changed: when they did, the settings
+/// keep what is shown now, and the pages and the tray are told
+/// (`app::after_shown_change`), on the main thread, which they belong to.
+fn settle_shown(app: &AppHandle, before: (Vec<SourceKind>, SourceKind)) -> Result<(), String> {
+    if shown_now(app) == before {
         return Ok(());
     }
-    // The settings and the tray belong to the main thread.
     let handle = app.clone();
-    app.run_on_main_thread(move || app::after_source_switch(&handle, kind)).map_err(|error| error.to_string())
+    app.run_on_main_thread(move || app::after_shown_change(&handle)).map_err(|error| error.to_string())
 }
 
 /// Checks a source's token with the service and saves it in Credential
@@ -167,15 +196,16 @@ async fn use_this_pc(app: AppHandle, folder: Option<String>) -> Result<local_sta
     let engine = app.state::<SyncEngine>();
     // Checks the folder (inside the test folder in a test run) and saves it.
     engine.connect_source(&app, SourceKind::Markdown, this_pc.folder.clone()).await?;
+    let before = shown_now(&app);
     let switched = engine.set_source(&app, SourceKind::Markdown).await;
     // The pages are told either way: the folder is connected. Only once it is
     // also in use has a first start chosen; until then the chooser stays,
     // with the sentence below, and a second click finishes the switch.
-    let (switched_now, in_use) = (matches!(switched, Ok(true)), switched.is_ok());
+    let (changed, in_use) = (shown_now(&app) != before, switched.is_ok());
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        if switched_now {
-            app::after_source_switch(&handle, SourceKind::Markdown);
+        if changed {
+            app::after_shown_change(&handle);
         }
         if in_use {
             app::source_connected(&handle);
@@ -204,19 +234,20 @@ async fn open_markdown_folder(app: AppHandle) -> Result<(), String> {
 }
 
 /// Forgets a source's account: its token leaves Credential Manager and its
-/// tasks the cache; for the source in use they leave memory too, and the
-/// widget goes back to its connect screen. The other sources are not touched.
-/// The error is a message for the user, and then nothing has changed. `Ok` may
-/// carry a note about something that did not go cleanly.
+/// tasks the cache; for a shown source they leave memory too. One shown
+/// beside others stops being shown; the only one shown takes the widget back
+/// to its connect screen. The other sources are not touched. The error is a
+/// message for the user, and then nothing has changed. `Ok` may carry a note
+/// about something that did not go cleanly.
 #[tauri::command]
 async fn disconnect_source(app: AppHandle, kind: SourceKind) -> Result<Option<String>, String> {
     forget_account(app, kind).await
 }
 
-/// Forgets the account of the source in use, as `disconnect_source` does.
+/// Forgets the account of the default source, as `disconnect_source` does.
 #[tauri::command]
 async fn disconnect(app: AppHandle) -> Result<Option<String>, String> {
-    let kind = app.state::<SyncEngine>().active_kind();
+    let kind = app.state::<SyncEngine>().default_kind();
     forget_account(app, kind).await
 }
 
@@ -226,20 +257,27 @@ async fn forget_account(app: AppHandle, kind: SourceKind) -> Result<Option<Strin
     // Tasks cache are removed (`GoogleTasksSource::forget_account`). For
     // Microsoft To Do it is signing out of Microsoft, the same without a
     // revoke, which Microsoft has none of (`MicrosoftTodoSource::forget_account`).
-    let (note, was_active) = app.state::<SyncEngine>().disconnect_source(&app, kind).await?;
-    if was_active {
+    let engine = app.state::<SyncEngine>();
+    let (note, was_shown) = engine.disconnect_source(&app, kind).await?;
+    // One shown beside others has left the shown set; the only one shown
+    // stays, and the widget shows its connect screen.
+    let left = was_shown && !engine.is_shown(kind);
+    let alone = was_shown && !left;
+    if alone {
         app.state::<Reminders>().forget();
     }
     // The settings and the widget window belong to the main thread.
     let handle = app.clone();
     app.run_on_main_thread(move || {
-        if was_active {
+        if alone {
             app::after_disconnect(&handle);
+        } else if left {
+            app::after_shown_change(&handle);
         }
         match kind {
             SourceKind::GoogleTasks => app::after_google_sign_out(&handle),
             SourceKind::MicrosoftTodo => app::after_microsoft_sign_out(&handle),
-            _ if !was_active => app::broadcast(&handle),
+            _ if !was_shown => app::broadcast(&handle),
             _ => {}
         }
     })
@@ -481,7 +519,7 @@ async fn delete_event(app: AppHandle, key: String) -> Result<(), String> {
     app.state::<CalendarEngine>().delete_event(&app, &key).await
 }
 
-/// The widget's Refresh: the tasks, and the calendars (at most every 30 seconds).
+/// The widget's Refresh: every shown source's tasks, and the calendars (at most every 30 seconds).
 #[tauri::command]
 fn refresh(app: AppHandle) {
     app.state::<SyncEngine>().refresh();
@@ -489,19 +527,22 @@ fn refresh(app: AppHandle) {
     app.state::<OutlookEngine>().refresh();
 }
 
-/// Hides the task as done; Todoist is told a few seconds later unless `undo_complete` comes first.
+/// Hides the task as done; its source is told a few seconds later unless
+/// `undo_complete` comes first. Without `source`, the shown source that holds
+/// the task.
 #[tauri::command]
-fn complete_task(app: AppHandle, id: String) -> Result<(), String> {
-    app.state::<SyncEngine>().complete(&app, id)
+fn complete_task(app: AppHandle, id: String, source: Option<SourceKind>) -> Result<(), String> {
+    app.state::<SyncEngine>().complete(&app, source, id)
 }
 
-/// Brings back the ticked tasks Todoist has not been told about yet.
+/// Brings back the ticked tasks their sources have not been told about yet.
 #[tauri::command]
 fn undo_complete(app: AppHandle) {
     app.state::<SyncEngine>().undo_complete(&app);
 }
 
-/// Renames, reschedules, reprioritises or moves a task. The error is a message for the user.
+/// Renames, reschedules, reprioritises or moves a task, in its source
+/// (`TaskEdit::source`). The error is a message for the user.
 #[tauri::command]
 async fn update_task(app: AppHandle, edit: sync::TaskEdit) -> Result<(), String> {
     let engine = app.state::<SyncEngine>();
@@ -516,10 +557,10 @@ async fn update_tasks(app: AppHandle, edits: Vec<sync::TaskEdit>) -> Result<Vec<
     engine.update_many(&app, edits).await
 }
 
-/// Adds a task. Todoist's Quick Add reads the text for the date, project,
-/// priority and labels, and `due` and `project_id` are left aside; a source
-/// that does not read the text takes them as given. Returns the task it made,
-/// when it says.
+/// Adds a task to `source`, or to the default source without one. Todoist's
+/// Quick Add reads the text for the date, project, priority and labels, and
+/// `due` and `project_id` are left aside; a source that does not read the
+/// text takes them as given. Returns the task it made, when it says.
 #[tauri::command]
 async fn add_task(
     app: AppHandle,
@@ -528,20 +569,21 @@ async fn add_task(
     project_id: Option<String>,
     priority: Option<u8>,
     labels: Option<Vec<String>>,
+    source: Option<SourceKind>,
 ) -> Result<Option<Task>, String> {
     let engine = app.state::<SyncEngine>();
     // From the quick-add parser: a priority within 1 to 4, and up to 20 names that are not empty.
     let priority = priority.map(|priority| priority.clamp(1, 4));
     let labels: Vec<String> = labels.unwrap_or_default().into_iter().map(|label| label.trim().to_string()).filter(|label| !label.is_empty()).take(20).collect();
-    engine.add_with(&app, text, due, project_id, priority, labels).await
+    engine.add_with(&app, source, text, due, project_id, priority, labels).await
 }
 
 /// A task's description, for a source that gives descriptions when a task is
 /// opened. The error is a message for the user.
 #[tauri::command]
-async fn task_description(app: AppHandle, id: String) -> Result<Option<String>, String> {
+async fn task_description(app: AppHandle, id: String, source: Option<SourceKind>) -> Result<Option<String>, String> {
     let engine = app.state::<SyncEngine>();
-    engine.description(&app, &id).await
+    engine.description(&app, source, &id).await
 }
 
 /// The databases shared with the Notion integration. Notion must be connected.
@@ -604,10 +646,11 @@ fn set_parse_add_text(app: AppHandle, on: bool) {
     app::set_parse_add_text(&app, on);
 }
 
-/// The label names the source in use knows, for quick add's parser.
+/// The label names a source knows, for quick add's parser; the default
+/// source's when none is named.
 #[tauri::command]
-fn get_labels(app: AppHandle) -> Vec<String> {
-    app.state::<SyncEngine>().labels()
+fn get_labels(app: AppHandle, source: Option<SourceKind>) -> Vec<String> {
+    app.state::<SyncEngine>().labels(source)
 }
 
 /// Esc in the quick-add popup, or the end of its "Added" line: hides it and
@@ -653,12 +696,8 @@ fn end_peek() {
 /// Opens a task in its source's desktop app if it is installed, otherwise in
 /// the browser. Only a task the widget holds: its id goes into an address.
 #[tauri::command]
-async fn open_task(app: AppHandle, id: String) -> Result<(), String> {
-    let engine = app.state::<SyncEngine>();
-    let source = engine.active_source();
-    if !engine.has_task(&id) {
-        return Err(format!("That task is no longer in {}.", source.kind().name()));
-    }
+async fn open_task(app: AppHandle, id: String, source: Option<SourceKind>) -> Result<(), String> {
+    let source = app.state::<SyncEngine>().source_of_task(source, &id)?;
     match source.app_scheme() {
         Some(scheme) => links::open_preferring_app(scheme, move |app_installed| source.task_link(&id, app_installed)).await,
         None => links::open(links::checked(&source.task_link(&id, false)?, None)?).await,
@@ -749,27 +788,28 @@ fn check_reminders(app: AppHandle) {
     app.state::<Reminders>().check();
 }
 
-/// What was completed lately, from Todoist's list and from this widget; the
-/// page keeps what falls on its today.
+/// What was completed lately in each shown source, from its own list and
+/// from this widget; the page keeps what falls on its today.
 #[tauri::command]
-fn get_done_today(app: AppHandle) -> sync::DoneToday {
+fn get_done_today(app: AppHandle) -> Vec<sync::DoneToday> {
     app.state::<SyncEngine>().done_today()
 }
 
-/// Has Todoist's list of completed tasks read again, as the list is opened.
+/// Has every shown source's list of completed tasks read again, as the list is opened.
 #[tauri::command]
 fn refresh_done_today(app: AppHandle) {
     app.state::<SyncEngine>().refresh_done(&app);
 }
 
-/// Takes a completion back in Todoist. The error is a message for the user.
+/// Takes a completion back in its source. The error is a message for the user.
 #[tauri::command]
-async fn restore_task(app: AppHandle, key: String) -> Result<(), String> {
+async fn restore_task(app: AppHandle, key: String, source: Option<SourceKind>) -> Result<(), String> {
     let engine = app.state::<SyncEngine>();
-    engine.restore(&app, key).await
+    engine.restore(&app, source, key).await
 }
 
-/// The changes waiting to be sent to the source in use, oldest first.
+/// The changes waiting to be sent, each with its source: the shown sources
+/// in order, each one's oldest first.
 #[tauri::command]
 fn get_pending(app: AppHandle) -> Vec<sync::PendingItem> {
     app.state::<SyncEngine>().pending_items()
@@ -778,8 +818,8 @@ fn get_pending(app: AppHandle) -> Vec<sync::PendingItem> {
 /// Drops one waiting change; the tasks are sent to the page again without
 /// it. The error is a message for the user.
 #[tauri::command]
-fn discard_pending(app: AppHandle, id: String) -> Result<(), String> {
-    app.state::<SyncEngine>().discard_pending(&app, &id)
+fn discard_pending(app: AppHandle, id: String, source: Option<SourceKind>) -> Result<(), String> {
+    app.state::<SyncEngine>().discard_pending(&app, source, &id)
 }
 
 /// Whether Windows starts Tickpane when the user signs in, read from the registry.
@@ -909,9 +949,10 @@ fn main() {
             get_ui_state,
             set_locked,
             widget_ready,
-            get_data,
+            get_lanes,
             get_projects,
             set_source,
+            set_shown_sources,
             connect_source,
             connect_todoist,
             disconnect_source,
@@ -1041,7 +1082,8 @@ fn main() {
                 diagnostics::info("app", "exit");
                 if let Some(engine) = app.try_state::<SyncEngine>() {
                     // Tasks ticked in the last few seconds are still waiting out their
-                    // Undo window: they join the queue file first, then go out.
+                    // Undo window: they join the queue files first, then go out, every
+                    // shown source at once.
                     engine.finish_closes();
                     engine.flush();
                 }
@@ -1175,6 +1217,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let engine = SyncEngine::new(
         cache_dir.clone(),
         &config_dir,
+        loaded.settings.shown(),
         loaded.settings.source,
         loaded.settings.view.filter_query(),
         loaded.settings.notion.mapping.clone(),
@@ -1185,14 +1228,12 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // A first start offers the chooser until a source is connected; a saved
     // secret of any source, or a file from before the choice, means chosen.
     loaded.settings.source_chosen = settings::chosen_at_start(first_run, loaded.settings.source_chosen, engine.any_connected());
-    // A change in the notes folder reads it again, while the notes are the source in use.
+    // A change in the notes folder reads it again, while the notes are shown.
     if let Some(markdown) = engine.markdown() {
         let listener_app = app.clone();
         markdown.set_waker(Arc::new(move || {
             if let Some(engine) = listener_app.try_state::<SyncEngine>() {
-                if engine.active_kind() == SourceKind::Markdown {
-                    engine.refresh();
-                }
+                engine.refresh_lane(SourceKind::Markdown);
             }
         }));
     }

@@ -6,15 +6,16 @@
   import type { PendingRow } from "../lib/pending";
 
   interface Props {
+    /** Each row names its own source (`sourceName`), which its texts speak of. */
     rows: PendingRow[];
-    /** What the service is called. */
-    sourceName: string;
+    /** Several sources are shown: each row shows its source's mark and name. */
+    multi?: boolean;
     /** Rejects when the discard failed (the widget has said why). */
     ondiscard: (row: PendingRow) => Promise<void>;
     onclose: () => void;
   }
 
-  let { rows, sourceName, ondiscard, onclose }: Props = $props();
+  let { rows, multi = false, ondiscard, onclose }: Props = $props();
 
   /** The row that is being asked about. */
   let asking = $state<string | null>(null);
@@ -72,6 +73,10 @@
           <span class="text">
             <span class="name" title={row.label}>{row.label}</span>
             <span class="meta" title={row.detail ?? undefined}>
+              {#if multi && row.source}
+                <span class="source-mark" style:background="var(--source-{row.source})" role="img" aria-label={row.sourceName} title={row.sourceName}></span>
+                <span class="source-name">{row.sourceName} ·</span>
+              {/if}
               <span class="when">{row.when}</span>
               {#if row.tries}<span class="tries">{row.tries}</span>{/if}
             </span>
@@ -85,7 +90,7 @@
               <button class="keep" type="button" onclick={() => (asking = null)}>Keep</button>
             </span>
           {:else}
-            <button class="discard" type="button" disabled={sent.includes(row.id)} title="Forget this change; {sourceName} is not told" onclick={() => discard(row)}>Discard</button>
+            <button class="discard" type="button" disabled={sent.includes(row.id)} title="Forget this change; {row.sourceName} is not told" onclick={() => discard(row)}>Discard</button>
           {/if}
         </li>
       {/each}
@@ -200,6 +205,18 @@
   }
 
   .tries {
+    flex: none;
+  }
+
+  /* Several sources shown: the dot that marks the change's source, and its name. */
+  .source-mark {
+    flex: none;
+    width: var(--source-mark-size);
+    height: var(--source-mark-size);
+    border-radius: var(--source-mark-radius);
+  }
+
+  .source-name {
     flex: none;
   }
 

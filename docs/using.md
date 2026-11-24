@@ -66,6 +66,52 @@ When the source cannot be reached the widget keeps showing the last tasks it
 received, with "offline · last updated HH:MM" at the bottom. You can keep
 working; see [When you are offline](#when-you-are-offline).
 
+## Several sources at once
+
+When you show the tasks of two or more sources (see [Showing several sources
+at once](sources.md#showing-several-sources-at-once)), the widget has a few
+more things. With one source shown, none of them appears and the widget is as
+described everywhere else on this page.
+
+- **The source mark.** Each task has a small coloured square, one colour for
+  each source (a project keeps its round dot). Point at it to see the source's
+  name. The place under the task's name reads "Todoist · Work": the source,
+  then the project. A task with no project shows the source's name alone, such
+  as "Notion". The same marks and names are
+  in search results, in Done today, in the list of waiting changes and on the
+  focus card. The colours are part of the skins (see [docs/skins.md](skins.md)).
+- **All projects** is grouped by source: each source's name, with its mark, as a
+  heading, then its projects, then its tasks that have no project. A source with
+  no open tasks has no heading.
+- **The view menu** lists the projects under each source's name too, and the
+  title of a project's view reads "Todoist · Work". Saved filters are
+  under "Todoist filters".
+- **Adding a task.** In the add box and in quick add, a row of buttons under
+  "Add the task to" has one for each source a task can go to. It starts on the
+  default source ("New tasks go here" in Settings), or on the source of the
+  project you are viewing. Pick another to add the task there. The source you
+  pick decides how the text is read: Todoist reads it itself, as its Quick Add
+  does; the others use Tickpane's own reading (see [Typing a
+  task](#typing-a-task-dates-priority-project-and-labels)), with that source's
+  own dates, projects and labels, and its date field and **List** chooser where
+  it has them. The list chooser lists the projects of the source picked.
+- **A source in trouble.** If a source is offline, signed out, refusing
+  requests or needs setting up, the widget says so in one line under the header
+  that names the source, for example "Notion is offline · last updated 10:42",
+  "Notion could not be reached yet" or "Notion needs setting up in Settings.".
+  For a source that was signed out or needs setting up, the line has a
+  **Settings** button. The tasks of the other sources are unaffected. See
+  [Troubleshooting](troubleshooting.md#one-source-shows-a-notice-line).
+- **Done today and the waiting list** name each task's source, as the list of
+  tasks does. **Restore** and **Discard** go to that task's own source.
+- **Undo, D, Alt+↓ and Alt+↑, dragging and the focus task** work on each task by
+  its own source's rules. **Undo** brings back what you last ticked or moved,
+  whichever source it was in.
+- **Search, the Timeline, Upcoming, Today, the counts, the reminders and the
+  morning summary** cover the tasks of all the shown sources together.
+- **When there is nothing to show.** If no shown source is connected, the widget
+  shows the connect screen of the default source.
+
 ## The Timeline
 
 Open the title at the top of the widget and choose **Timeline** ("Today laid out
@@ -232,8 +278,9 @@ the answer never came back, asks first. Esc or the count again closes the list.
   leaves that part out and a message says which task and why.
 - Changes the service refuses, such as a task that no longer exists, are not
   kept: the message says why, as before.
-- You cannot switch source (or change the Notion database) while changes are
-  waiting. Wait until they are sent, or discard them. **Disconnect** goes
+- You cannot switch source, hide a source's tasks (or change the Notion
+  database) while changes are waiting. Wait until they are sent, or discard
+  them. **Disconnect** goes
   ahead and drops them, and says how many.
 
 ## Finding a task
@@ -330,7 +377,7 @@ replaces the focus.
 The focus shows as a card between the header and the list: its circle, its
 name (a click shows the task in the list), its project, and the timer. It is
 kept while you use Todoist, Notion, Google Tasks, Microsoft To Do or Markdown notes, but it shows only while its
-own source is the one in use. In the folded widget, the bar shows the focus
+own source is shown. In the folded widget, the bar shows the focus
 task and the timer in place of the view's title.
 
 **Start timer** on the card offers 25 / 5 minutes, 50 / 10 minutes, the lengths

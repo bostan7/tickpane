@@ -26,6 +26,7 @@ use tauri::{AppHandle, Manager};
 
 use crate::app;
 use crate::diagnostics;
+use crate::source::SourceKind;
 use crate::sync::{Occurrence, SyncEngine};
 use crate::toasts::{self, Look, Status, Toast, ToastEvent, Toaster};
 use crate::todoist;
@@ -83,6 +84,10 @@ pub struct Entry {
     pub time: String,
     #[serde(default)]
     pub project: Option<String>,
+    /// The task's source. An entry from an older page, or kept from before,
+    /// names none: it goes by the shown source that holds the task.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source: Option<SourceKind>,
 }
 
 impl Entry {
@@ -560,8 +565,8 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
                     }
                     match (argument.as_str(), entry) {
                         ("done", Some(entry)) => {
-                            if engine.occurrence(&entry.id, &entry.due) == Occurrence::Open {
-                                match engine.complete(&app, entry.id.clone()) {
+                            if engine.occurrence(entry.source, &entry.id, &entry.due) == Occurrence::Open {
+                                match engine.complete(&app, entry.source, entry.id.clone()) {
                                     Ok(_) => diagnostics::info("reminders", &format!("task {} done from the notification", entry.id)),
                                     Err(error) => {
                                         eprintln!("reminders: could not complete {}: {error}", entry.id);
@@ -615,7 +620,7 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
         if let Some(toaster) = &mut toaster {
             for (entry, snoozed) in &plan.show {
                 seen.push((entry.key(), entry.at));
-                if engine.occurrence(&entry.id, &entry.due) != Occurrence::Open {
+                if engine.occurrence(entry.source, &entry.id, &entry.due) != Occurrence::Open {
                     continue;
                 }
                 let note = snoozed.then_some("Snoozed");
@@ -630,7 +635,7 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
                     }
                 }
             }
-            let missed: Vec<Entry> = plan.missed.iter().filter(|entry| engine.occurrence(&entry.id, &entry.due) == Occurrence::Open).cloned().collect();
+            let missed: Vec<Entry> = plan.missed.iter().filter(|entry| engine.occurrence(entry.source, &entry.id, &entry.due) == Occurrence::Open).cloned().collect();
             seen.extend(plan.missed.iter().map(|entry| (entry.key(), entry.at)));
             if let (Some(away), false) = (downtime, missed.is_empty()) {
                 let shown_now = if let [only] = missed.as_slice() {
@@ -656,7 +661,7 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
             // A reminder on screen for a task completed or moved since goes.
             let gone: Vec<String> = shown
                 .iter()
-                .filter(|(_, item)| item.entry.as_ref().is_some_and(|entry| engine.occurrence(&entry.id, &entry.due) == Occurrence::Gone))
+                .filter(|(_, item)| item.entry.as_ref().is_some_and(|entry| engine.occurrence(entry.source, &entry.id, &entry.due) == Occurrence::Gone))
                 .map(|(tag, _)| tag.clone())
                 .collect();
             for tag in gone {
@@ -775,7 +780,7 @@ mod tests {
     }
 
     fn entry(id: &str, minutes: i64) -> Entry {
-        Entry { id: id.into(), due: format!("due {minutes}"), at: at(minutes), title: format!("Task {id}"), time: format!("{minutes}"), project: Some("Home".into()) }
+        Entry { id: id.into(), due: format!("due {minutes}"), at: at(minutes), title: format!("Task {id}"), time: format!("{minutes}"), project: Some("Home".into()), source: None }
     }
 
     fn ids(entries: &[Entry]) -> Vec<&str> {

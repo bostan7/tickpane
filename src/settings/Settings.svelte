@@ -3,7 +3,7 @@
   // button and nothing needs a restart. The backend applies and keeps each
   // change, and this page shows the state that comes back, so what it shows is
   // what is in force. The window itself is run by src-tauri/src/settings_window.rs.
-  import { onMount } from "svelte";
+  import { onMount, untrack } from "svelte";
   import { getCurrentWindow } from "@tauri-apps/api/window";
   import { nearestTextSize, OPACITY, TEXT_SIZES, WIDTH } from "../lib/appearance";
   import {
@@ -11,7 +11,7 @@
     closeSettings,
     dismissSettingsProblem,
     getAutostart,
-    getData,
+    getLanes,
     getUiState,
     glassNote,
     onSyncStatus,
@@ -26,9 +26,10 @@
     settingsReady,
     testReminder,
     type Autostart,
-    type SyncStatus,
     type UiState,
   } from "../lib/backend";
+  import { foldLane, withBundles, type Lane } from "../lib/lanes";
+  import { shownKinds } from "../lib/source";
   import BackupSection from "./BackupSection.svelte";
   import DaySection from "./DaySection.svelte";
   import GoogleSection from "./GoogleSection.svelte";
@@ -40,7 +41,10 @@
   import Troubleshooting from "./Troubleshooting.svelte";
 
   let ui = $state<UiState | null>(null);
-  let status = $state<SyncStatus | null>(null);
+  /** Each shown source's own sync state (and tasks, unused here), so that each card tells its own. Raw: lanes are tagged in place. */
+  let lanes = $state.raw<readonly Lane[]>([]);
+  /** The sources shown, as a key that changes when they do. */
+  const shownKey = $derived(shownKinds(ui).join(","));
   /** What Windows has registered. Read from the registry, never remembered. */
   let autostart = $state<Autostart | null>(null);
   let autostartError = $state<string | null>(null);
@@ -87,6 +91,22 @@
     }
   });
 
+  // A source shown after the first reading has no lane yet: read them again when the shown sources change.
+  let readKey = "";
+  $effect(() => {
+    const key = shownKey;
+    if (key === "" || key === readKey) return;
+    const first = readKey === "";
+    readKey = key;
+    // The first reading is made at the start.
+    if (first) return;
+    const kinds = untrack(() => shownKinds(ui));
+    getLanes().then(
+      (bundles) => (lanes = withBundles(lanes, bundles, kinds)),
+      (error) => console.error("could not read the sources", error),
+    );
+  });
+
   const messageOf = (reason: unknown) => (typeof reason === "string" ? reason : "Something went wrong. Try again.");
 
   onMount(() => {
@@ -96,13 +116,13 @@
       subscription.then((stop) => (disposed ? stop() : stops.push(stop)));
 
     keep(onUiState((next) => (ui = next)));
-    keep(onSyncStatus((next) => (status = next)));
+    keep(onSyncStatus((payload) => (lanes = foldLane(lanes, { event: "sync-status", payload }, untrack(() => shownKinds(ui))))));
 
-    Promise.all([getUiState(), getData()])
-      .then(([initialUi, bundle]) => {
+    Promise.all([getUiState(), getLanes()])
+      .then(([initialUi, bundles]) => {
         ui = initialUi;
-        // Unless an update has already come in, which is newer.
-        status ??= bundle.status;
+        // What an event has already brought is newer and stays.
+        lanes = withBundles(lanes, bundles, shownKinds(initialUi));
       })
       .catch((error) => console.error("could not read the settings", error))
       .finally(() => settingsReady());
@@ -308,7 +328,7 @@
         </div>
       </section>
 
-      <SourceSection {ui} {status} />
+      <SourceSection {ui} {lanes} />
 
       <GoogleSection {ui} />
 

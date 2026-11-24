@@ -1,7 +1,7 @@
-//! The engine's part of the diagnostics report: the source in use, how the
-//! last syncs went and what waits in the queue, as numbers and words only.
-//! Never a task's name, a project's name, an error's text or a secret: errors
-//! are told apart by kind, from the sentence the queue kept.
+//! The engine's part of the diagnostics report: the sources shown, and for
+//! each how the last syncs went and what waits in its queue, as numbers and
+//! words only. Never a task's name, a project's name, an error's text or a
+//! secret: errors are told apart by kind, from the sentence the queue kept.
 
 use serde_json::{json, Value};
 
@@ -9,16 +9,26 @@ use super::queue::{PendingKind, Queued};
 use super::{now_ms, Inner, SyncEngine};
 
 impl SyncEngine {
-    /// Facts about the engine for `report::diagnostics_report`, as JSON.
+    /// Facts about the engine for `report::diagnostics_report`, as JSON:
+    /// `shown` and `default` (source names), and `lanes`, one object per
+    /// shown source with what the report said of the one source before.
     pub fn diagnostics(&self) -> Value {
         let infos = self.source_infos();
-        let inner = self.lock();
-        let (capabilities, setup_info) = infos
-            .iter()
-            .find(|info| info.active)
-            .map(|info| (serde_json::to_value(&info.capabilities).unwrap_or(Value::Null), info.setup.is_some()))
-            .unwrap_or((Value::Null, false));
-        build(&inner, capabilities, setup_info, now_ms())
+        let now = now_ms();
+        let lanes: Vec<Value> = self
+            .shown()
+            .into_iter()
+            .map(|kind| {
+                let (capabilities, setup_info) = infos
+                    .iter()
+                    .find(|info| info.kind == kind)
+                    .map(|info| (serde_json::to_value(&info.capabilities).unwrap_or(Value::Null), info.setup.is_some()))
+                    .unwrap_or((Value::Null, false));
+                build(&self.lane(kind).lock(), capabilities, setup_info, now)
+            })
+            .collect();
+        let shown: Vec<&str> = self.shown().into_iter().map(|kind| kind.name()).collect();
+        json!({ "shown": shown, "default": self.default_kind().name(), "lanes": lanes })
     }
 }
 

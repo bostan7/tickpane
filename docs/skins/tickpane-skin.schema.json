@@ -264,6 +264,26 @@
           "$ref": "#/$defs/color",
           "description": "Sets --timer-track."
         },
+        "sourceTodoist": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --source-todoist."
+        },
+        "sourceNotion": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --source-notion."
+        },
+        "sourceGoogleTasks": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --source-googletasks."
+        },
+        "sourceMarkdown": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --source-markdown."
+        },
+        "sourceMicrosoftTodo": {
+          "$ref": "#/$defs/color",
+          "description": "Sets --source-microsofttodo."
+        },
         "track": {
           "$ref": "#/$defs/color",
           "description": "Sets --track."

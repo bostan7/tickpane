@@ -14,11 +14,11 @@
     endPeek,
     focusTimer,
     getCalendarEvents,
-    getData,
     getDoneHistory,
-    getDoneToday,
+    getDoneLists,
     getEventCalendars,
     getFocus,
+    getLanes,
     getUiState,
     onCalendarEvents,
     onDoneHistory,
@@ -62,6 +62,7 @@
     type PendingItem,
     type FocusState,
     type FocusTask,
+    type SourceKind,
     type SyncStatus,
     type TimerAction,
     type UiState,
@@ -69,7 +70,26 @@
   import { calendarNote as calendarNoteOf, mergeCalendars } from "../lib/calendar-merge";
   import { dayOf, parseDue, type Day } from "../lib/dates";
   import type { EventRow as EventRowModel } from "../lib/events";
-  import { doneLabel, doneNote, doneRows, type DoneRow } from "../lib/done";
+  import { doneLabel, doneRows, type DoneRow } from "../lib/done";
+  import {
+    addTarget,
+    addTargets,
+    combinedStatus,
+    doneNoteOf,
+    foldLane,
+    laneNotices,
+    laneSet,
+    leadSource,
+    mergeData,
+    mergeDone,
+    mergeFilter,
+    scheduleSyncedAt,
+    withBundles,
+    withDoneLists,
+    type Lane,
+    type LaneEvent,
+    type LaneNotice,
+  } from "../lib/lanes";
   import { isPendingId, markFor, pendingLabel, pendingRows, queuedAddMessage, rowActions, type PendingRow } from "../lib/pending";
   import { reminderSchedule } from "../lib/reminders";
   import { daySummary } from "../lib/summary";
@@ -94,8 +114,22 @@
   import { hotkeyWarning } from "../lib/hotkeys";
   import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
   import { dropDayOf, MOVE_UNDO_MS, moveSummary, nudgeDay, stripDays, undoMoveEdit } from "../lib/moves";
-  import { addProjectId, addPlaceholder, addTitle, capabilitiesOf, readsAddText, effectiveView, shownLevel, sourceNameOf, switchOptions, viewedProjectId, viewOptions } from "../lib/source";
-  import { EMPTY_DATA, isCompletable, isNewerData, plainText, priorityLevel, type DueInput, type Task, type TaskData } from "../lib/todoist";
+  import {
+    addProjectId,
+    addTargetFor,
+    capabilitiesFor,
+    defaultKind,
+    effectiveView,
+    filtersHeading,
+    searchFieldsFor,
+    shownKinds,
+    shownLevel,
+    sourceNameFor,
+    switchOptions,
+    unionCapabilities,
+    viewOptionsFor,
+  } from "../lib/source";
+  import { isCompletable, plainText, priorityLevel, type DueInput, type Task, type TaskData } from "../lib/todoist";
   import {
     addedSummary,
     buildView,
@@ -106,11 +140,14 @@
     OVERDUE_GROUP,
     overdueCount,
     placeTask,
+    projectOfTask,
+    projectsOfSource,
     searchTasks,
     showsToday,
     subtaskRows,
     undoSummary,
     viewTitle,
+    whereLabel,
     type Row,
     type SearchRow,
     type View,
@@ -133,12 +170,73 @@
   import { attachDrag } from "./drag";
 
   let ui = $state<UiState | null>(null);
-  let status = $state<SyncStatus | null>(null);
-  // Replaced wholesale on every update, so there is no need to track them deeply.
-  let data = $state.raw<TaskData>(EMPTY_DATA);
-  let filter = $state.raw<FilterResult | null>(null);
+  /**
+   * Each shown source's part of what the widget shows: its tasks, how it
+   * syncs, its filter answer and what was completed in it, as its events and
+   * the readings bring them (src/lib/lanes.ts). Raw, never deep state: the
+   * lanes' objects are tagged with their source in place, and every lane is
+   * replaced wholesale.
+   */
+  let lanes = $state.raw<readonly Lane[]>([]);
+  /** The sources whose tasks show, in order; none until the backend has said. */
+  const shown = $derived(shownKinds(ui));
+  /** One value that changes only when the shown sources do. */
+  const shownKey = $derived(shown.join(","));
+  /** Two or more sources are shown: the only time rows have source marks, All projects has source headings, and so on. */
+  const multi = $derived(shown.length >= 2);
+  const shownLanes = $derived(laneSet(lanes, shown));
+  /** The default source, where new tasks go unless another is picked. */
+  const fallback = $derived(defaultKind(ui));
+  /** The first reading of the lanes is over, whether or not it worked. */
+  let lanesStarted = $state(false);
+  /** The shown sources the lanes were last read for, as `shownKey`, once that reading is over. */
+  let lanesReadFor = $state("");
+  /**
+   * The shown sources have changed and the lanes are being read for them. A
+   * source newly shown sends its events before the window state that shows it,
+   * so they are not taken; until the reading brings what they said, its lane
+   * knows nothing.
+   */
+  const rereading = $derived(lanesStarted && shownKey !== "" && shownKey !== lanesReadFor);
+  type FromLanes = {
+    data: TaskData;
+    status: SyncStatus | null;
+    filter: FilterResult | null;
+    done: DoneList | null;
+    doneText: string | null;
+    syncedAt: number | null;
+    lead: SourceKind;
+  };
+  /** What the lanes made last: shown on while the lanes are read for other sources. */
+  let lastFromLanes: FromLanes | null = null;
+  // What the widget shows, merged from the lanes. With one source shown these
+  // are that source's own objects, as before; with several, each object is
+  // tagged with its source and the body reads one combined status.
+  const fromLanes = $derived.by((): FromLanes => {
+    const next: FromLanes = {
+      data: mergeData(shownLanes),
+      status: combinedStatus(shownLanes, fallback),
+      filter: mergeFilter(shownLanes),
+      done: mergeDone(shownLanes, ui?.sources ?? []),
+      doneText: doneNoteOf(shownLanes, ui?.sources ?? []),
+      // When the tasks the reminders and the morning summary are read from were synced.
+      syncedAt: scheduleSyncedAt(shownLanes),
+      lead: leadSource(shownLanes, fallback) ?? fallback,
+    };
+    // Switched to other sources, the widget goes on showing what it showed
+    // until the reading for them is over (one answer away, never longer),
+    // rather than an empty widget in between, as one source's switch did.
+    if (next.status === null && rereading && lastFromLanes) return lastFromLanes;
+    lastFromLanes = next;
+    return next;
+  });
+  const data = $derived(fromLanes.data);
+  const status = $derived(fromLanes.status);
+  const filter = $derived(fromLanes.filter);
   /** What was completed lately, as the backend lists it; the page keeps today's. */
-  let done = $state.raw<DoneList | null>(null);
+  const done = $derived(fromLanes.done);
+  /** The source the widget as a whole speaks for: the connect, setup and "can't load" screens are about it. */
+  const lead = $derived(fromLanes.lead);
   /** What was completed on earlier days, kept on this PC by the backend; null until it has said. */
   let history = $state.raw<DoneHistory | null>(null);
   /** The list of what was completed today shows in place of the tasks. */
@@ -177,6 +275,12 @@
   let addMode = $state<AddMode>("task");
   /** The event "Add to calendar" made for a task, which the add box shows in Event mode; null otherwise. */
   let eventDraft = $state.raw<EventDraft | null>(null);
+  /**
+   * Multi mode: the source picked in the add box for new tasks; null until one
+   * is picked, and the box starts on the viewed project's source, else the
+   * default. A pick lasts while the box is open and the source can take tasks.
+   */
+  let pickedTarget = $state<SourceKind | null>(null);
   /** The add box held typed text when the search took its place: it comes back with it when the search closes. */
   let addBeforeSearch = false;
   /** The search box is showing, and the list shows what it finds in place of the view. */
@@ -253,12 +357,16 @@
    * match; a peek opens it out for as long as it lasts, since it is for the list.
    */
   const compact = $derived((ui?.compact ?? false) && !peeking);
-  /** What the source can do, and what it is called. Todoist's until the backend has said. */
-  const caps = $derived(capabilitiesOf(ui?.source));
-  const sourceName = $derived(sourceNameOf(ui?.source));
-  const options = $derived(viewOptions(ui?.source));
-  /** The page reads the typed text of a new task itself (the quick-add parser). */
-  const parses = $derived(readsAddText(caps, ui?.parseAddText ?? true));
+  /**
+   * What the shown sources can do between them, for the choices about the
+   * whole widget (which views there are, Done today, the Timeline); with one
+   * source shown, its own. Todoist's until the backend has said. Anything done
+   * to a task goes by its own source's (`capabilitiesFor(ui, task.source)`).
+   */
+  const caps = $derived(unionCapabilities(ui));
+  /** What the source the widget speaks for is called. */
+  const sourceName = $derived(sourceNameFor(ui, lead));
+  const options = $derived(viewOptionsFor(ui));
   const view = $derived<View>(effectiveView(ui?.view ?? { kind: "today" }, caps));
   const connected = $derived(status?.auth === "ok");
   const collapsed = $derived(new Set(ui?.collapsedGroups ?? []));
@@ -282,6 +390,14 @@
         : null,
   );
 
+  /** Multi mode: the sources a new task can go to, offered in the add box when there are two or more. */
+  const targets = $derived(multi ? addTargets(ui, shownLanes) : []);
+  /**
+   * Everything the add box shows and sends, for the source the task goes to:
+   * with one source shown, that source, exactly as before.
+   */
+  const addTo = $derived(addTargetFor(ui, addTarget(ui, shownLanes, view, pickedTarget), view, data.projects));
+
   /** The filter answer on hand belongs to the filter being shown. */
   const filterAnswer = $derived(view.kind === "filter" && filter !== null && filter.query === view.query ? filter : null);
   /**
@@ -299,20 +415,21 @@
   const calendarNote = $derived(calendarNoteOf(calendar, outlook));
   /** The tasks can be searched: the source is connected and set up, and has sent its tasks. */
   const canSearch = $derived(connected && (status?.hasSnapshot ?? false) && !status?.setup);
-  /** What a search looks in besides the names, as the source has it. */
-  const searchFields = $derived({ descriptions: caps.descriptions === "inline", projects: caps.projects, labels: caps.labels });
+  /** What a search looks in besides the names, as the shown sources have it. */
+  const searchFields = $derived(searchFieldsFor(ui));
   /** The list shows what the search finds, in place of the view. */
   const showingResults = $derived(searching && canSearch);
   const results = $derived(showingResults ? searchTasks(data, query, now, options, searchFields) : { rows: [] as SearchRow[], total: 0 });
   const searchLine = $derived(searchStatus(query, results.rows.length, results.total));
 
-  /** The focus task, while it belongs to the source in use and is in the list of tasks. */
-  const focusTask = $derived(connected && status?.hasSnapshot && ui ? focusTaskOf(focus, data, ui.source.kind) : null);
+  /** The focus task, while its source is shown and it is in the list of tasks. */
+  const focusTask = $derived(connected && status?.hasSnapshot && ui ? focusTaskOf(focus, data, shown) : null);
   const focusName = $derived(focusTask ? plainText(focusTask.content) : "Focus time");
-  const focusProject = $derived.by(() => {
-    const projectId = caps.projects ? (focusTask?.project_id ?? null) : null;
-    return projectId === null ? null : (data.projects.find((each) => each.id === projectId) ?? null);
-  });
+  /** What the focus task's own source can do. */
+  const focusCaps = $derived(capabilitiesFor(ui, focusTask?.source));
+  const focusProject = $derived(focusTask && focusCaps.projects ? projectOfTask(data.projects, focusTask) : null);
+  /** In multi mode, where the focus task is: "Todoist · Work", or its source's name alone. */
+  const focusWhere = $derived(multi && focusTask?.source ? whereLabel(focusProject, focusTask.source, options) : null);
   /** The focus timer, running or paused; null while there is none. */
   const timerState = $derived(focus?.timer ?? null);
   const timerRunning = $derived(timerState !== null && timerState.endsAt !== null);
@@ -390,8 +507,17 @@
     }
   });
 
+  /**
+   * Multi mode only: one line for each shown source in trouble (offline,
+   * signed out, needing setup), under the header. None with one source, whose
+   * trouble the body and the footer say as before.
+   */
+  const notices = $derived(multi ? laneNotices(shownLanes, ui?.sources ?? [], now) : []);
+
   /** Something the folded widget would otherwise keep to itself; shown as a dot with the text behind it. */
-  const foldedAlert = $derived(notice ?? ui?.settingsProblem ?? ui?.skinNotice ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? hotkeyProblem?.detail ?? null);
+  const foldedAlert = $derived(
+    notice ?? ui?.settingsProblem ?? ui?.skinNotice ?? (statusLine.tone === "warn" ? statusLine.text : null) ?? notices[0]?.text ?? hotkeyProblem?.detail ?? null,
+  );
 
   /** The folded bar shows the focus task, or the timer, in place of the view's title. */
   const barFocus = $derived(focusShown);
@@ -402,8 +528,8 @@
   const doneToday = $derived(connected && caps.completedToday ? doneRows(done, now) : []);
   /** How many were completed today; null until the source has been asked, and for a source that has no such list. */
   const doneCount = $derived(connected && caps.completedToday && done?.ready ? doneToday.length : null);
-  /** Where the list of completions comes from, when it is not simply the service's own. */
-  const doneText = $derived(doneNote(done));
+  /** Where the list of completions comes from, when it is not simply the service's own; with several sources, each one's. */
+  const doneText = $derived(fromLanes.doneText);
   /** The seven days ending today, over the list of what was done: today's count is the live list's, the earlier days' the history's. */
   const doneDays = $derived(connected && caps.completedToday ? doneWeek(history, doneCount, today) : []);
   const doneRun = $derived(doneDays.length > 0 ? doneStreak(history, doneCount, today) : 0);
@@ -413,7 +539,8 @@
   /** How many changes wait to be sent; 0 for a backend that does not say. */
   const pendingCount = $derived(connected ? (status?.pending ?? 0) : 0);
   const pendingText = $derived(pendingLabel(pendingCount));
-  const pendingListRows = $derived(pendingRows(pendingItems, sourceName));
+  /** Each waiting change names its own source. */
+  const pendingListRows = $derived(pendingRows(pendingItems, (kind) => sourceNameFor(ui, kind)));
   let pendingRequest = 0;
 
   // The list is read when it opens, and again when the queue changes under it.
@@ -452,11 +579,12 @@
   // The sync time goes along, so that the backend decides what was missed
   // while the PC slept only on a list made after it woke. The status comes
   // after the tasks it describes, so this time is never newer than the list.
+  // With several sources, it is the oldest of the sources the tasks came from.
   const scheduleTick = $derived(Math.floor(now.getTime() / 600_000));
   // Plain values, so that a change of the sync phase alone sends nothing, and
   // a sync that changed none of the list sends only its time.
   const scheduleLive = $derived(connected && (status?.hasSnapshot ?? false));
-  const scheduleSynced = $derived(status?.syncedAt ?? null);
+  const scheduleSynced = $derived(fromLanes.syncedAt);
   let sentSchedule: string | undefined;
   $effect(() => {
     void scheduleTick;
@@ -526,6 +654,32 @@
     });
   });
 
+  /** The shown sources a reading of the lanes was last asked for. */
+  let lanesAskedFor = "";
+  let lanesRequest = 0;
+
+  // When the shown sources change after the start, the lanes are read again:
+  // what a newly shown source said before the window state showed it. The
+  // reading never goes over what an event has brought since.
+  $effect(() => {
+    const key = shownKey;
+    if (!lanesStarted || key === "" || key === lanesAskedFor) return;
+    lanesAskedFor = key;
+    const request = ++lanesRequest;
+    Promise.all([getLanes(), getDoneLists()])
+      .then(
+        ([bundles, lists]) => {
+          if (request !== lanesRequest) return;
+          const kinds = shown;
+          lanes = withDoneLists(withBundles(lanes, bundles, kinds), lists, kinds);
+        },
+        (error) => console.error("could not read the shown sources", error),
+      )
+      .finally(() => {
+        if (request === lanesRequest) lanesReadFor = key;
+      });
+  });
+
   onMount(() => {
     let disposed = false;
     const stops: (() => void)[] = [];
@@ -533,14 +687,17 @@
       subscription.then((stop) => (disposed ? stop() : stops.push(stop)));
 
     // What an event has brought before the first reading came back is newer
-    // than that reading: the first sync can end while the page starts.
-    const heard = { ui: false, status: false, data: false, filter: false };
+    // than that reading: the first sync can end while the page starts. Each
+    // source's events go to its own lane, which keeps the newer of its tasks
+    // (a large reading can arrive late) and what an event brought over a
+    // reading (src/lib/lanes.ts).
+    const heard = { ui: false };
     keep(onUiState((next) => ((heard.ui = true), (ui = next))));
-    keep(onSyncStatus((next) => ((heard.status = true), (status = next))));
-    // Never an older reading over a newer one (a large one can arrive late).
-    keep(onTaskData((next) => ((heard.data = true), isNewerData(data, next) && (data = next))));
-    keep(onFilterResult((next) => ((heard.filter = true), (filter = next))));
-    keep(onDoneToday((next) => (done = next)));
+    const fold = (update: LaneEvent) => (lanes = foldLane(lanes, update, untrack(() => shown)));
+    keep(onSyncStatus((payload) => fold({ event: "sync-status", payload })));
+    keep(onTaskData((payload) => fold({ event: "tasks-data", payload })));
+    keep(onFilterResult((payload) => fold({ event: "filter-result", payload })));
+    keep(onDoneToday((payload) => fold({ event: "done-today", payload })));
     // The done history has a reading of its own too: only the week over Done today needs it.
     let heardHistory = false;
     keep(onDoneHistory((next) => ((heardHistory = true), (history = next))));
@@ -577,17 +734,20 @@
     // A ticked task that could not be completed is back in the list; say why.
     keep(onNotice((next) => say(closeFailure(next.tasks, next.reason))));
 
-    Promise.all([getUiState(), getData(), getDoneToday()])
-      .then(([initialUi, bundle, completions]) => {
+    Promise.all([getUiState(), getLanes(), getDoneLists()])
+      .then(([initialUi, bundles, lists]) => {
         if (!heard.ui) ui = initialUi;
-        if (!heard.status) status = bundle.status;
-        if (!heard.data) data = bundle.data;
-        if (!heard.filter) filter = bundle.filter;
-        // Unless an update has already come in, which is newer.
-        done ??= completions;
+        const kinds = shownKinds(ui);
+        lanes = withDoneLists(withBundles(lanes, bundles, kinds), lists, kinds);
+        // What the backend showed when it answered; if the shown sources have changed since, they are read again.
+        lanesAskedFor = shownKinds(initialUi).join(",");
+        lanesReadFor = lanesAskedFor;
       })
       .catch((error) => console.error("could not read the widget state", error))
-      .finally(() => widgetReady());
+      .finally(() => {
+        lanesStarted = true;
+        void widgetReady();
+      });
 
     // Keeps "today", overdue marks and the date line right as time passes.
     const clock = setInterval(() => (now = new Date()), 30_000);
@@ -609,6 +769,9 @@
     clearTimeout(noticeTimer);
     if (!untilDismissed) noticeTimer = setTimeout(() => (notice = null), NOTICE_MS);
   }
+
+  /** A source's notice in full, with the service's own words under it: the line itself may be cut short. */
+  const noticeTitle = (each: LaneNotice) => (each.detail && each.detail !== each.text ? `${each.text}\n${each.detail}` : each.text);
 
   const messageOf = (reason: unknown) => (typeof reason === "string" ? reason : "Something went wrong. Try again.");
   const sayFailure = (reason: unknown) => say(messageOf(reason));
@@ -649,7 +812,7 @@
 
   async function discard(row: PendingRow): Promise<void> {
     try {
-      await discardPending(row.id);
+      await discardPending(row.id, row.source);
     } catch (reason) {
       say(messageOf(reason));
       throw reason;
@@ -657,7 +820,7 @@
   }
 
   function restore(row: DoneRow) {
-    restoreTask(row.key).catch(sayFailure);
+    restoreTask(row.key, row.source).catch(sayFailure);
   }
 
   // The search. It finds in the tasks the widget already has (src/lib/views.ts),
@@ -748,6 +911,8 @@
       addText = "";
       addMode = "task";
       eventDraft = null;
+      // Opened again, the box starts on the viewed project's source or the default.
+      pickedTarget = null;
     });
   });
 
@@ -760,7 +925,9 @@
    */
   function showInList(id: string): boolean {
     const task = data.tasks.find((each) => each.id === id);
-    const place = placeTask(id, data, placeCandidates(view, task, data.projects, caps.projects), collapsed, new Date(), options, filterAnswer?.tasks ?? null);
+    // Its own project, where its own source has projects.
+    const candidates = placeCandidates(view, task, projectsOfSource(data.projects, task?.source), capabilitiesFor(ui, task?.source).projects);
+    const place = placeTask(id, data, candidates, collapsed, new Date(), options, filterAnswer?.tasks ?? null);
     if (!place) {
       say(task ? `“${plainText(task.content)}” is not in any of the widget's lists.` : "That task is not in the widget's lists any more.");
       return false;
@@ -837,7 +1004,7 @@
       focusClearedSeen = false;
       setFocus(null).then(applyFocus, sayFailure);
     }
-    completeTask(task.id).catch((reason) => {
+    completeTask(task.id, task.source).catch((reason) => {
       if (row) delete row.dataset.leaving;
       if (pinned && focusCleared === pinned) putFocusBack();
       say(messageOf(reason));
@@ -915,7 +1082,7 @@
   }
 
   function openInSource(task: Task) {
-    openTask(task.id).catch(sayFailure);
+    openTask(task.id, task.source).catch(sayFailure);
   }
 
   function openAddress(url: string) {
@@ -934,18 +1101,19 @@
     // A task still waiting to be added has an id of its own making until it is sent.
     if (!ui || !rowActions(task.id).edit) return;
     focusCleared = null;
-    setFocus(focusTask?.id === task.id ? null : focusFromTask(task, ui.source.kind)).then(applyFocus, sayFailure);
+    // Pinned with its own source, which it shows for.
+    setFocus(focusTask?.id === task.id && focusTask.source === task.source ? null : focusFromTask(task, ui.source.kind)).then(applyFocus, sayFailure);
   }
 
   function timerAction(action: TimerAction) {
     focusTimer(action).then(applyFocus, sayFailure);
   }
 
-  /** The card's ✕: no focus task (of the source in use) and no timer. One after the other, so that the last answer is the newest. */
+  /** The card's ✕: no focus task (of a shown source) and no timer. One after the other, so that the last answer is the newest. */
   async function stopFocusing() {
     focusCleared = null;
     try {
-      if (focus?.task && ui && focus.task.source === ui.source.kind) applyFocus(await setFocus(null));
+      if (focus?.task && ui && shown.includes(focus.task.source)) applyFocus(await setFocus(null));
       if (focus?.timer) applyFocus(await focusTimer({ kind: "stop" }));
     } catch (reason) {
       say(messageOf(reason));
@@ -1332,11 +1500,14 @@
   });
 
   async function add(text: string, due: DueInput | null, chosen: string | null, extra?: AddExtra): Promise<string> {
+    // It goes to the source the box is set for (`addTo`): the default source, or the one picked in multi mode.
+    const target = addTo;
     // Todoist reads the text and ignores both; a source that does not read it takes the date, and the list chosen in the add box (Google Tasks) or else the project being viewed.
-    const added = await addTask(text, due, chosen ?? addProjectId(view, caps), extra);
+    // In multi mode the viewed project is taken only when it is the target's own.
+    const added = await addTask(text, due, chosen ?? addProjectId(view, target.caps, multi ? target.projects : undefined), extra, target.kind);
     // The service could not be reached: the add is kept and sent later.
-    if (added && isPendingId(added.id)) return queuedAddMessage(sourceName);
-    return addedSummary(added, data, new Date());
+    if (added && isPendingId(added.id)) return queuedAddMessage(target.name);
+    return addedSummary(added, data, new Date(), target.kind);
   }
 
   /** The add box in Event mode. Resolves to what the box says it added; rejects with the backend's sentence, which the form shows. No Undo, as for a task. */
@@ -1389,20 +1560,21 @@
 
 <svelte:window oncontextmenu={(event) => event.preventDefault()} onkeydown={onKey} onkeydowncapture={noteKey} onpointerdowncapture={notePointer} />
 
-<!-- A task row, as a view lists it, or as a search result with what was found in it. -->
+<!-- A task row, as a view lists it, or as a search result with what was found in it. Each task goes by its own source's rules. -->
 {#snippet taskRow(row: Row, found: SearchRow | null)}
+  {@const rowCaps = capabilitiesFor(ui, row.task.source)}
   <TaskRow
     {row}
     {found}
     {today}
     weekStart={ui?.firstWeekday ?? 1}
     projects={data.projects}
-    {caps}
-    {sourceName}
-    pending={markFor(data.pending, row.task.id)}
+    caps={rowCaps}
+    sourceName={sourceNameFor(ui, row.task.source)}
+    pending={markFor(data.pending, row.task.id, row.task.source)}
     expanded={open?.id === row.task.id ? open.what : "none"}
     details={detailsFor === row.task.id}
-    subtasks={detailsFor === row.task.id ? caps.subtasks ? subtaskRows(data, row.task.id, now, options) : [] : []}
+    subtasks={detailsFor === row.task.id ? rowCaps.subtasks ? subtaskRows(data, row.task.id, now, options) : [] : []}
     dragging={dragging?.id === row.task.id}
     focused={focusTask?.id === row.task.id}
     oncomplete={() => complete(row.task)}
@@ -1454,7 +1626,7 @@
         <button class="toast-button" type="button" onclick={undo}>Undo</button>
       {:else if barFocus}
         {#if focusTask}
-          <Tick level={shownLevel(priorityLevel(focusTask), caps)} label={focusName} completable={isCompletable(focusTask)} oncomplete={() => focusTask && complete(focusTask)} />
+          <Tick level={shownLevel(priorityLevel(focusTask), focusCaps)} label={focusName} completable={isCompletable(focusTask)} oncomplete={() => focusTask && complete(focusTask)} />
         {/if}
         <span class="bar-name" class:plain={!focusTask} title={focusName}>{focusName}</span>
       {:else}
@@ -1478,7 +1650,7 @@
   <header class="header" onmousedown={beginDrag}>
     <div class="titles">
       {#if connected}
-        <ViewSwitcher {view} {title} projects={data.projects} filters={data.filters} showProjects={caps.projects} showFilters={caps.filters} onselect={chooseView} />
+        <ViewSwitcher {view} {title} projects={data.projects} {options} filters={data.filters} showProjects={caps.projects} showFilters={caps.filters} filtersTitle={filtersHeading(ui)} onselect={chooseView} />
       {:else}
         <h1>Tickpane</h1>
       {/if}
@@ -1540,11 +1712,30 @@
     </div>
   </header>
 
+  {#if notices.length > 0}
+    <!-- Multi mode only: a line for each shown source in trouble, the others' tasks showing as usual. -->
+    <ul class="lane-notices" aria-label="Sources with a problem">
+      {#each notices as each (each.source)}
+        {@const name = sourceNameFor(ui, each.source)}
+        <li class="lane-notice" title={noticeTitle(each)}>
+          <span class="source-mark" style:background="var(--source-{each.source})" role="img" aria-label={name} title={name}></span>
+          <span class="lane-notice-text">{each.text}</span>
+          {#if each.settings}
+            <button class="lane-notice-button" type="button" onclick={() => void openSettings()}>Settings</button>
+          {/if}
+        </li>
+      {/each}
+    </ul>
+  {/if}
+
   {#if focusShown}
     <FocusCard
       task={focusTask}
       project={focusProject}
-      {caps}
+      caps={focusCaps}
+      source={focusWhere !== null ? focusTask?.source : undefined}
+      sourceName={sourceNameFor(ui, focusTask?.source)}
+      where={focusWhere}
       timer={timerState}
       now={clockNow}
       presets={focus ? presetsFor(focus) : FOCUS_PRESETS}
@@ -1561,16 +1752,20 @@
       bind:text={addText}
       onadd={add}
       onclose={() => (adding = false)}
-      plainDate={!caps.naturalLanguageAdd}
-      timesOfDay={caps.timesOfDay}
-      chooseProject={caps.chooseProjectOnAdd}
-      projects={data.projects}
-      viewedProject={viewedProjectId(view)}
+      plainDate={!addTo.caps.naturalLanguageAdd}
+      timesOfDay={addTo.caps.timesOfDay}
+      chooseProject={addTo.caps.chooseProjectOnAdd}
+      projects={addTo.projects}
+      viewedProject={addTo.viewedProject}
+      listHeading={multi ? addTo.name : null}
       {today}
       weekStart={ui?.firstWeekday ?? 1}
-      title={addTitle(caps, sourceName, parses)}
-      placeholder={addPlaceholder(caps, parses)}
-      reading={parses ? { caps, kind: ui?.source.kind ?? "todoist", name: sourceName } : null}
+      title={addTo.title}
+      placeholder={addTo.placeholder}
+      reading={addTo.parses ? { caps: addTo.caps, kind: addTo.kind, name: addTo.name } : null}
+      {targets}
+      target={addTo.kind}
+      ontarget={(kind) => (pickedTarget = kind)}
       {eventCalendars}
       onaddevent={addCalendarEvent}
       {eventDraft}
@@ -1581,7 +1776,7 @@
       bind:this={searchBox}
       bind:query
       status={searchLine}
-      title={searchTitle(ui?.source.kind ?? "todoist", searchFields)}
+      title={searchTitle(fallback, searchFields)}
       onclose={closeSearch}
       ondown={() => focusRow(rows()[0])}
       onenter={() => results.rows[0] && showInList(results.rows[0].task.id)}
@@ -1593,11 +1788,11 @@
       <DropStrip days={stripDays(today)} hover={dropHover} name={dragging.name} />
     {/if}
     {#if showPending && connected}
-      <PendingList rows={pendingListRows} {sourceName} ondiscard={discard} onclose={() => (showPending = false)} />
+      <PendingList rows={pendingListRows} {multi} ondiscard={discard} onclose={() => (showPending = false)} />
     {:else if showingResults}
       {#if results.rows.length > 0}
         <ul class="rows results" aria-label="Search results">
-          {#each results.rows as row (row.task.id)}
+          {#each results.rows as row (`${row.task.source ?? ""}|${row.task.id}`)}
             {@render taskRow(row, row)}
           {/each}
         </ul>
@@ -1607,12 +1802,13 @@
         rows={doneToday}
         projects={data.projects}
         note={doneText}
-        {sourceName}
+        nameOf={(kind) => sourceNameFor(ui, kind)}
+        {options}
         week={doneDays}
         streak={doneRun}
         {history}
         {today}
-        sourceKind={ui?.source.kind ?? null}
+        {shown}
         onrestore={restore}
         onclose={() => (showDone = false)}
       />
@@ -1620,7 +1816,7 @@
       {#if ui && chooserShown}
         <SourceChooser {ui} onpick={() => (pickedAccount = true)} />
       {:else}
-        <ConnectPanel invalid={status?.auth === "invalid"} kind={ui?.source.kind ?? "todoist"} others={switchOptions(ui?.sources ?? [], ui?.source.kind ?? "todoist")} pending={status?.pending ?? 0} onback={ui?.chooseSource && pickedAccount ? () => (pickedAccount = false) : undefined} />
+        <ConnectPanel invalid={status?.auth === "invalid"} kind={lead} others={switchOptions(ui?.sources ?? [], lead)} pending={status?.pending ?? 0} onback={ui?.chooseSource && pickedAccount ? () => (pickedAccount = false) : undefined} />
       {/if}
     {:else if body === "list" && view.kind === "day"}
       <!-- The Timeline: Today's tasks and events laid out by time, each task in the same row as everywhere. -->
@@ -1644,6 +1840,13 @@
       {#each model.groups as group (group.id)}
         <!-- While a task is dragged, a day's heading takes it (No date's takes its date away); an event, only a day's. -->
         {@const target = dragging && group.dropDay !== null && !(draggingEvent !== null && group.dropDay === "none") ? group.dropDay : null}
+        {#if group.heading}
+          <!-- Multi mode's All projects: the source whose groups follow. A heading only: no rows, no fold, no drop. -->
+          <h2 class="source-head">
+            <span class="source-mark" style:background="var(--source-{group.heading})" aria-hidden="true"></span>
+            <span class="group-title">{group.title}</span>
+          </h2>
+        {:else}
         <section class="group" class:overdue={group.tone === "overdue"} class:muted={group.tone === "muted"}>
           {#if group.title !== null}
             {#if group.collapsible}
@@ -1693,12 +1896,13 @@
           {/if}
           {#if !group.collapsed && group.rows.length > 0}
             <ul class="rows">
-              {#each group.rows as row (row.task.id)}
+              {#each group.rows as row (`${row.task.source ?? ""}|${row.task.id}`)}
                 {@render taskRow(row, null)}
               {/each}
             </ul>
           {/if}
         </section>
+        {/if}
       {/each}
       {#if model.total === 0 && hasEvents && view.kind === "today"}
         <p class="events-only">{model.emptyMessage}</p>
@@ -1721,7 +1925,7 @@
           <button class="text-button" type="button" onclick={refreshNow}>Try again</button>
         {:else if body === "filter-error"}
           <p class="notice-title">This filter could not be run</p>
-          <p class="notice-text">{filterAnswer?.error ?? `${sourceName} did not accept the query.`}</p>
+          <p class="notice-text">{filterAnswer?.error ?? `${sourceNameFor(ui, filterAnswer?.source ?? lead)} did not accept the query.`}</p>
         {:else if body === "filter-loading"}
           <p class="notice-title">Running filter…</p>
         {:else if body === "loading"}
@@ -1781,7 +1985,14 @@
     <!-- During a peek the keys need the room. -->
     {#if calendarNote && !peeking}<span class="calendar-note" title={calendarNote}>{calendarNote}</span>{/if}
     {#if pendingText}
-      <button class="pending-button" class:active={showPending} type="button" aria-expanded={showPending} title={showPending ? "Back to the tasks" : `Changes ${sourceName} has not been told about yet`} onclick={togglePending}>
+      <button
+        class="pending-button"
+        class:active={showPending}
+        type="button"
+        aria-expanded={showPending}
+        title={showPending ? "Back to the tasks" : multi ? "Changes the sources have not been told about yet" : `Changes ${sourceName} has not been told about yet`}
+        onclick={togglePending}
+      >
         {pendingText}
       </button>
     {/if}
@@ -2121,6 +2332,82 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
+  }
+
+  /* Several sources shown: the dot that marks a source, the heading over a
+     source's groups in All projects, and the one-line notices under the
+     header for a source in trouble. */
+  .source-mark {
+    flex: none;
+    width: var(--source-mark-size);
+    height: var(--source-mark-size);
+    border-radius: var(--source-mark-radius);
+  }
+
+  .source-head {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin: var(--source-heading-gap) 0 4px;
+    font-size: var(--text-size-small);
+    font-weight: 600;
+    color: var(--text);
+  }
+
+  .source-head:first-child {
+    margin-top: 0;
+  }
+
+  .lane-notices {
+    display: flex;
+    flex: none;
+    flex-direction: column;
+    gap: var(--lane-notice-gap);
+    margin: var(--lane-notice-margin);
+    padding: 0;
+    list-style: none;
+  }
+
+  .lane-notice {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    min-width: 0;
+    padding: var(--lane-notice-padding);
+    border-radius: var(--radius-control);
+    background: var(--surface-raised);
+    box-shadow: inset 0 0 0 1px color-mix(in srgb, var(--warn) 45%, transparent);
+    font-size: var(--text-size-smaller);
+    color: var(--warn);
+  }
+
+  .lane-notice-text {
+    flex: 1;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  .lane-notice-button {
+    flex: none;
+    padding: 0 6px;
+    border: 0;
+    border-radius: 5px;
+    background: transparent;
+    font-size: inherit;
+    font-weight: 600;
+    color: var(--accent);
+    cursor: default;
+  }
+
+  .lane-notice-button:hover {
+    background: var(--fill-hover);
+  }
+
+  .lane-notice-button:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: -1px;
   }
 
   .rows {

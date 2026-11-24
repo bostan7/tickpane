@@ -136,13 +136,20 @@ export interface HistoryRow {
   name: string;
   /** When it was completed, written the way the lists write a time. */
   time: string;
-  /** Its project, only when it was completed in the source in use (another source's projects are not known here). */
+  /** Its project, only when it was completed in a source that is shown (another source's projects are not known here). */
   projectId: string | null;
+  /** The source it was completed in, for its mark in multi mode and to find its project among that source's. */
+  source: SourceKind;
 }
 
-/** What was completed on `day`, newest first, from the history. */
-export function historyRows(history: DoneHistory | null, day: Day, activeSource: SourceKind | null): HistoryRow[] {
+/**
+ * What was completed on `day`, newest first, from the history. `shown` is the
+ * source in use, or the shown sources; a completion names its project only
+ * when its source is one of them.
+ */
+export function historyRows(history: DoneHistory | null, day: Day, shown: SourceKind | readonly SourceKind[] | null): HistoryRow[] {
   if (!history) return [];
+  const known = (source: SourceKind) => (shown === null ? false : typeof shown === "string" ? source === shown : shown.includes(source));
   return history.entries
     .filter((entry) => dayOf(new Date(entry.completedAt)) === day)
     .sort((a, b) => b.completedAt - a.completedAt)
@@ -150,6 +157,7 @@ export function historyRows(history: DoneHistory | null, day: Day, activeSource:
       key: `${entry.source}|${entry.key}`,
       name: plainText(entry.content) || "A task",
       time: formatTime(entry.completedAt),
-      projectId: entry.source === activeSource ? entry.projectId : null,
+      projectId: known(entry.source) ? entry.projectId : null,
+      source: entry.source,
     }));
 }

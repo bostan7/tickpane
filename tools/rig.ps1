@@ -20,6 +20,13 @@
 #                      The copy also gets TICKPANE_MARKDOWN_ROOT=<checkout>\.tickpane-test\vaults
 #                      (folder created if missing): the only folder its Markdown source may
 #                      open. Make test vaults there with tools\make-test-vault.mjs.
+#                      -Proxy <script.mjs> puts a proxy of your own in front of each mock, for
+#                      comparing the requests of two builds: each mock then listens on its port
+#                      plus five (free by design: blocks are ten apart) and the script is started
+#                      as `node <script> <port> <port+5> .tickpane-test\proxy-<mock>.jsonl` on the
+#                      usual port, so the copy and the tools see the same addresses as without it.
+#                      With -Proxy the mocks start fresh, unless the same script's proxies and
+#                      the mocks behind them all still run (then only the copy is started).
 #   stop [-Clean] [-CleanVaults]
 #                      quits this checkout's copy (--quit, only if one runs) and stops the
 #                      mocks it started. -Clean also deletes the identity's mock
@@ -42,7 +49,8 @@ param(
     [switch]$NoCopy,
     [switch]$AllowNoIdentity,
     [switch]$Clean,
-    [switch]$CleanVaults
+    [switch]$CleanVaults,
+    [string]$Proxy
 )
 
 $ErrorActionPreference = 'Stop'
@@ -129,6 +137,27 @@ function Stop-Saved($procId, [string]$file) {
     if (Test-MockAlive $procId $file) { Stop-Process -Id ([int]$procId) -Force -ErrorAction SilentlyContinue; Wait-Process -Id ([int]$procId) -Timeout 5 -ErrorAction SilentlyContinue }
 }
 
+# Starts `cmd.exe /c node …` through WMI (no inherited pipes) and returns the node child's PID.
+function Start-NodeChild([string]$cmd, [string]$what, [string]$err) {
+    $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $root }
+    if ($r.ReturnValue -ne 0) { Fail "could not start $what (WMI error $($r.ReturnValue))." }
+    $procId = $null
+    $sw = [System.Diagnostics.Stopwatch]::StartNew()
+    while ($sw.Elapsed.TotalSeconds -lt 10 -and -not $procId) {
+        $kid = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($r.ProcessId) AND Name='node.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
+        if ($kid) { $procId = $kid.ProcessId } else { Start-Sleep -Milliseconds 200 }
+    }
+    if (-not $procId) { Fail "$what did not start; read $err" }
+    return $procId
+}
+
+function Stop-Proxies($saved) {
+    if (-not $saved -or -not $saved.proxies) { return }
+    foreach ($p in $saved.proxies.PSObject.Properties) {
+        if (Test-MockAlive $p.Value.pid $p.Value.file) { Stop-Saved $p.Value.pid $p.Value.file; "$($p.Name) proxy stopped" }
+    }
+}
+
 # ---------- commands ----------
 
 function Invoke-Build {
@@ -184,10 +213,24 @@ function Start-Rig {
 
     # Mocks of an earlier run: keep those that still run with the same demo setting, stop the rest.
     $alive = @{}
+    # With -Proxy, or after a run that had proxies, every mock starts fresh (their ports differ).
+    # Except when -Proxy names the same script as a run whose proxies and mocks all still run: then
+    # they are kept as they are (to restart only the copy).
+    if ($Proxy -and -not (Test-Path -LiteralPath $Proxy)) { Fail "the proxy script $Proxy does not exist." }
+    $keepProxies = $false
+    if ($Proxy -and $saved -and $saved.proxies -and [bool]$saved.demo -eq [bool]$Demo) {
+        $keepProxies = $true
+        foreach ($m in $mocks) {
+            $pp = $saved.proxies.($m.key)
+            if (-not $pp -or $pp.file -ne (Split-Path $Proxy -Leaf) -or -not (Test-MockAlive $pp.pid $pp.file) -or -not (Test-MockAlive $saved.mocks.($m.key).pid $m.file)) { $keepProxies = $false }
+        }
+    }
+    $freshMocks = -not $keepProxies -and ([bool]$Proxy -or ($saved -and $saved.proxies))
+    if ($saved -and $saved.proxies -and -not $keepProxies) { Stop-Proxies $saved }
     foreach ($m in $mocks) {
         $pidSaved = if ($saved) { $saved.mocks.($m.key).pid } else { $null }
         if (Test-MockAlive $pidSaved $m.file) {
-            if ([bool]$saved.demo -eq [bool]$Demo) { $alive[$m.key] = [int]$pidSaved } else { Stop-Saved $pidSaved $m.file }
+            if (-not $freshMocks -and [bool]$saved.demo -eq [bool]$Demo) { $alive[$m.key] = [int]$pidSaved } else { Stop-Saved $pidSaved $m.file }
         }
     }
     $savedDevtoolsHeld = $saved -and $copies.Count -gt 0
@@ -233,26 +276,29 @@ function Start-Rig {
         ports = [ordered]@{ todoist = $ports[0]; notion = $ports[1]; google = $ports[2]; devtools = $ports[3]; microsoft = $ports[4] }
         mocks = [ordered]@{}; copy = $null; startedAt = (Get-Date).ToString('o')
     }
+    if ($Proxy) { $state.proxies = [ordered]@{} }
     $i = 0
     foreach ($m in $mocks) {
         $port = $ports[$portIndex[$m.key]]; $i++
+        $mockPort = if ($Proxy) { $port + 5 } else { $port }
         $out = Join-Path $stateDir "mock-$($m.key).out.log"; $err = Join-Path $stateDir "mock-$($m.key).err.log"
         if ($alive.ContainsKey($m.key)) { $procId = $alive[$m.key] }
         else {
             $demoArg = if ($Demo) { ' demo' } else { '' }
             # Started through WMI so that the mock does not inherit this shell's output pipe (which would hang a caller that reads it).
-            $cmd = "cmd.exe /c `"`"$($node.Source)`" `"$(Join-Path $PSScriptRoot $m.file)`" $port$demoArg > `"$out`" 2> `"$err`"`""
-            $r = Invoke-CimMethod -ClassName Win32_Process -MethodName Create -Arguments @{ CommandLine = $cmd; CurrentDirectory = $root }
-            if ($r.ReturnValue -ne 0) { Fail "could not start the $($m.key) mock (WMI error $($r.ReturnValue))." }
-            $procId = $null
-            $sw = [System.Diagnostics.Stopwatch]::StartNew()
-            while ($sw.Elapsed.TotalSeconds -lt 10 -and -not $procId) {
-                $kid = Get-CimInstance Win32_Process -Filter "ParentProcessId=$($r.ProcessId) AND Name='node.exe'" -ErrorAction SilentlyContinue | Select-Object -First 1
-                if ($kid) { $procId = $kid.ProcessId } else { Start-Sleep -Milliseconds 200 }
-            }
-            if (-not $procId) { Fail "the $($m.key) mock did not start; read $err" }
+            $cmd = "cmd.exe /c `"`"$($node.Source)`" `"$(Join-Path $PSScriptRoot $m.file)`" $mockPort$demoArg > `"$out`" 2> `"$err`"`""
+            $procId = Start-NodeChild $cmd "the $($m.key) mock" $err
         }
-        $state.mocks[$m.key] = [ordered]@{ pid = $procId; port = $port; file = $m.file; out = $out; err = $err }
+        $state.mocks[$m.key] = [ordered]@{ pid = $procId; port = $mockPort; file = $m.file; out = $out; err = $err }
+        if ($keepProxies) {
+            $state.proxies[$m.key] = $saved.proxies.($m.key)
+        } elseif ($Proxy) {
+            $plog = Join-Path $stateDir "proxy-$($m.key).jsonl"; $perr = Join-Path $stateDir "proxy-$($m.key).err.log"
+            if (-not (Wait-Http "http://127.0.0.1:$mockPort/control/state" 15)) { Fail "the $($m.key) mock did not answer on port $mockPort; read $err" }
+            $pcmd = "cmd.exe /c `"`"$($node.Source)`" `"$([System.IO.Path]::GetFullPath($Proxy))`" $port $mockPort `"$plog`" > `"$perr.out`" 2> `"$perr`"`""
+            $ppid = Start-NodeChild $pcmd "the $($m.key) proxy" $perr
+            $state.proxies[$m.key] = [ordered]@{ pid = $ppid; port = $port; target = $mockPort; file = (Split-Path $Proxy -Leaf); log = $plog }
+        }
         if (-not (Wait-Http "http://127.0.0.1:$port/control/state" 15)) {
             ($state | ConvertTo-Json -Depth 6) | Set-Content -LiteralPath $stateFile
             Fail "the $($m.key) mock did not answer on port $port; read $err"
@@ -373,6 +419,7 @@ function Stop-Rig {
             $m = $saved.mocks.$k
             if ($m -and (Test-MockAlive $m.pid $m.file)) { Stop-Saved $m.pid $m.file; "$k mock stopped" }
         }
+        Stop-Proxies $saved
     }
     if ($CleanVaults) { Remove-Vaults }
     if ($Clean) {
@@ -394,6 +441,9 @@ function Show-Status {
         $m = $s.mocks.$k
         if (-not $m) { "$($k.PadRight(9)) (not in this rig.json: it was written before this mock existed; run start)"; continue }
         "$($k.PadRight(9)) port $($m.port)  pid $($m.pid)  $(if (Test-MockAlive $m.pid $m.file) { 'alive' } else { 'not running' })"
+    }
+    if ($s.proxies) {
+        foreach ($p in $s.proxies.PSObject.Properties) { "$("$($p.Name) proxy".PadRight(9)) port $($p.Value.port) -> $($p.Value.target)  pid $($p.Value.pid)  $(if (Test-MockAlive $p.Value.pid $p.Value.file) { 'alive' } else { 'not running' })  log $($p.Value.log)" }
     }
     $c = Get-CopyProcesses
     "copy      $(if ($c.Count) { "pid $($c[0].ProcessId) alive" } else { 'not running' })"

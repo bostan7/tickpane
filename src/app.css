@@ -148,6 +148,15 @@
   --timer-progress: var(--accent);
   --timer-track: rgba(255, 255, 255, 0.12);
 
+  /* Task sources: the small dot that marks a task from each source when
+     several sources are shown. The name is always shown in text too, so these
+     are non-text marks and need 3:1 against the glass. */
+  --source-todoist: #ff6b5b;
+  --source-notion: #a8a8b3;
+  --source-googletasks: #5aa9ff;
+  --source-markdown: #b694ff;
+  --source-microsofttodo: #3dd6c8;
+
   /* Find and plan, sizes: the focus card's padding (room at the bottom for
      the timer's line), the Today and Tomorrow strip shown while a task is
      dragged, the label that follows the pointer, the heading of an empty day
@@ -158,6 +167,19 @@
   --drag-ghost-padding: 4px 10px;
   --drop-empty-height: 30px;
   --timer-line-height: 2px;
+  /* The dot that marks a task's source, a square of this size. */
+  --source-mark-size: 7px;
+
+  /* Several sources: the corner of a source's mark (a rounded square, so that
+     it is not taken for the round dot of a project), the room over a source's
+     heading in All projects, and the one-line notices under the header for a
+     source in trouble (their padding, the gap between them and the room
+     around them). Not skinnable. */
+  --source-mark-radius: 2px;
+  --source-heading-gap: 14px;
+  --lane-notice-padding: 2px 4px 2px 8px;
+  --lane-notice-gap: 3px;
+  --lane-notice-margin: 0 var(--window-padding) 8px;
 
   /* Day at a glance: the Timeline's axis (the times on its left, the line,
      an item's dot, the free time and the line that says now) and the week

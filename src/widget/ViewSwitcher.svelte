@@ -1,24 +1,30 @@
 <script lang="ts">
   import { colorOf, type Project, type SavedFilter } from "../lib/todoist";
-  import { projectTree, type View } from "../lib/views";
+  import { projectChoices, type View, type ViewOptions } from "../lib/views";
 
   let {
     view,
     title,
     projects,
+    options = {},
     filters,
     showProjects = true,
     showFilters = true,
+    filtersTitle = "Filters",
     onselect,
   }: {
     view: View;
     title: string;
     projects: Project[];
+    /** What the views know of the shown sources: in multi mode the projects are listed under each source's name. */
+    options?: ViewOptions;
     filters: SavedFilter[];
-    /** The source has projects: the menu lists them; without, "All tasks" is the one list of tasks. */
+    /** A shown source has projects: the menu lists them; without, "All tasks" is the one list of tasks. */
     showProjects?: boolean;
-    /** The source has saved filters and filter queries. */
+    /** A shown source has saved filters and filter queries (Todoist). */
     showFilters?: boolean;
+    /** The heading over the filters: whose they are, in multi mode ("Todoist filters"). */
+    filtersTitle?: string;
     onselect: (view: View) => void;
   } = $props();
 
@@ -26,7 +32,8 @@
   let query = $state("");
   let root = $state<HTMLDivElement>();
 
-  const tree = $derived(projectTree(projects));
+  /** With one source, its project tree under "Projects"; in multi mode, each source's under its own name. */
+  const choices = $derived(projectChoices(projects, options));
 
   function choose(next: View) {
     open = false;
@@ -70,24 +77,30 @@
       <button type="button" role="menuitemradio" aria-checked={view.kind === "upcoming"} onclick={() => choose({ kind: "upcoming" })}>Upcoming</button>
       <button type="button" role="menuitemradio" aria-checked={view.kind === "projects"} onclick={() => choose({ kind: "projects" })}>{showProjects ? "All projects" : "All tasks"}</button>
 
-      {#if showProjects && tree.length > 0}
-        <p class="heading">Projects</p>
-        {#each tree as { project, depth } (project.id)}
-          <button
-            type="button"
-            role="menuitemradio"
-            aria-checked={view.kind === "project" && view.projectId === project.id}
-            style:padding-left="{10 + depth * 14}px"
-            onclick={() => choose({ kind: "project", projectId: project.id })}
-          >
-            <span class="dot" style:background={colorOf(project.color)}></span>
-            <span class="item-name">{project.name}</span>
-          </button>
+      {#if showProjects}
+        {#each choices as choice (choice.source ?? "")}
+          {#if choice.source && choice.name}
+            <p class="heading source-heading"><span class="source-mark" style:background="var(--source-{choice.source})" aria-hidden="true"></span>{choice.name}</p>
+          {:else}
+            <p class="heading">Projects</p>
+          {/if}
+          {#each choice.projects as { project, depth } (project.id)}
+            <button
+              type="button"
+              role="menuitemradio"
+              aria-checked={view.kind === "project" && view.projectId === project.id}
+              style:padding-left="{10 + depth * 14}px"
+              onclick={() => choose({ kind: "project", projectId: project.id })}
+            >
+              <span class="dot" style:background={colorOf(project.color)}></span>
+              <span class="item-name">{project.name}</span>
+            </button>
+          {/each}
         {/each}
       {/if}
 
       {#if showFilters}
-      <p class="heading">Filters</p>
+      <p class="heading">{filtersTitle}</p>
       {#each filters as filter (filter.id)}
         <button
           type="button"
@@ -220,6 +233,20 @@
     width: 8px;
     height: 8px;
     border-radius: 50%;
+  }
+
+  /* Several sources shown: each source's projects under its name, with its mark. */
+  .source-heading {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  .source-mark {
+    flex: none;
+    width: var(--source-mark-size);
+    height: var(--source-mark-size);
+    border-radius: var(--source-mark-radius);
   }
 
   form {

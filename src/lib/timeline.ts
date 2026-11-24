@@ -12,7 +12,7 @@ import { plainText } from "./todoist";
 import { OVERDUE_GROUP, type Row, type ViewModel } from "./views";
 
 interface TimedCommon {
-  /** Unique in the timeline: "task:<id>" or "event:<key>". */
+  /** Unique in the timeline: "task:<id>" (with its source in front of the id when tagged, "task:notion|<id>") or "event:<key>". */
   key: string;
   /** Milliseconds since the epoch. */
   startAt: number;
@@ -83,7 +83,7 @@ export function buildTimeline(todayModel: ViewModel, events: readonly CalendarEv
     }
     const start = due.at;
     unsorted.push({
-      item: { kind: "task", row, key: `task:${row.task.id}`, startAt: start, endAt: start, start: formatTime(start), end: null, continues: false, freeBefore: null, freeFrom: null, past: start < at },
+      item: { kind: "task", row, key: `task:${row.task.source ? `${row.task.source}|` : ""}${row.task.id}`, startAt: start, endAt: start, start: formatTime(start), end: null, continues: false, freeBefore: null, freeFrom: null, past: start < at },
       title: plainText(row.task.content),
     });
   }

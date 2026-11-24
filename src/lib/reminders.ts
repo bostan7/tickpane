@@ -3,6 +3,7 @@
 // shows the notifications (src-tauri/src/reminders.rs), because a page that
 // is hidden or covered gets its timers slowed down.
 
+import type { SourceKind } from "./backend";
 import { formatTime } from "./dates";
 import { plainText, type TaskData } from "./todoist";
 import { timedTasks, type ViewOptions } from "./views";
@@ -10,6 +11,8 @@ import { timedTasks, type ViewOptions } from "./views";
 /** One task with a time of day. Mirrors `Entry` in src-tauri/src/reminders.rs. */
 export interface ReminderEntry {
   id: string;
+  /** The source the task belongs to, which a click on its reminder opens it in; only for a task that says. */
+  source?: SourceKind;
   /** The due date as Todoist gives it, which tells one occurrence of a repeating task from the next. */
   due: string;
   /** When it is due, in milliseconds since the epoch. */
@@ -36,12 +39,16 @@ export function reminderSchedule(data: TaskData, now: Date, options: ViewOptions
   return timedTasks(data, now, options)
     .filter(({ at }) => at >= from && at <= to)
     .slice(0, MAX_ENTRIES)
-    .map(({ task, at, project }) => ({
-      id: task.id,
-      due: task.due?.datetime || task.due?.date || "",
-      at,
-      title: plainText(task.content) || "A task",
-      time: formatTime(at),
-      project: project?.name ?? null,
-    }));
+    .map(({ task, at, project }) => {
+      const entry: ReminderEntry = {
+        id: task.id,
+        due: task.due?.datetime || task.due?.date || "",
+        at,
+        title: plainText(task.content) || "A task",
+        time: formatTime(at),
+        project: project?.name ?? null,
+      };
+      if (task.source) entry.source = task.source;
+      return entry;
+    });
 }

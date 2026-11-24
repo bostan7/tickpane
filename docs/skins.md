@@ -95,6 +95,11 @@ skin, use hex. For example, `rgba(255, 255, 255, 0.92)` is `#ffffffeb`, because
 | `focusTaskAccent` | The edge and the mark of the focus card. | `var(--accent)`, that is `accent` |
 | `timerProgress` | The run-down line of the focus timer. | `var(--accent)`, that is `accent` |
 | `timerTrack` | The line behind the timer's run-down line. | `rgba(255, 255, 255, 0.12)` |
+| `sourceTodoist` | Small square that marks a task from Todoist when several sources are shown. | `#ff6b5b` |
+| `sourceNotion` | Small square that marks a task from Notion when several sources are shown. | `#a8a8b3` |
+| `sourceGoogleTasks` | Small square that marks a task from Google Tasks when several sources are shown. | `#5aa9ff` |
+| `sourceMarkdown` | Small square that marks a task from a Markdown notes folder when several sources are shown. | `#b694ff` |
+| `sourceMicrosoftTodo` | Small square that marks a task from Microsoft To Do when several sources are shown. | `#3dd6c8` |
 | `track`          | The track of a switch or a slider.                         | `rgba(255, 255, 255, 0.18)`                          |
 | `thumb`          | The knob of a switch or a slider.                          | `#f2f4f8`                                            |
 | `thumbBorder`    | The edge of the knob.                                      | `rgba(0, 0, 0, 0.35)`                                |

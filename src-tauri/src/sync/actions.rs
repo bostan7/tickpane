@@ -22,7 +22,7 @@ use tauri::{AppHandle, Manager, Runtime};
 use uuid::Uuid;
 
 use super::queue::{self, Queued};
-use super::{emit, now_ms, sentence, task_data, Auth, FilterResult, Inner, Session, SyncEngine, Touched, DATA_EVENT};
+use super::{emit, now_ms, sentence, task_data, Auth, FilterResult, Inner, Lane, Session, SyncEngine, Touched, DATA_EVENT};
 use crate::source::model::{ApiError, DueInput, Refusals, SyncDelta, Task, FULL_SYNC_TOKEN};
 use crate::source::{Change, Descriptions, NewTask, SourceKind};
 use crate::store::Snapshot;
@@ -148,6 +148,10 @@ pub struct TaskEdit {
     /// The new description; the pages send it only for a source with `edit_descriptions`.
     #[serde(default)]
     pub description: Option<String>,
+    /// The task's source. Left out, the change goes to the shown source that
+    /// holds the task (`SyncEngine::route`).
+    #[serde(default)]
+    pub source: Option<SourceKind>,
 }
 
 /// A task that one of several changes did not reach, for the page to name.
@@ -335,7 +339,7 @@ struct Sent {
     seq: u64,
 }
 
-impl SyncEngine {
+impl Lane {
     /// Hides a task as done and tells the source a few seconds later, unless
     /// `undo_complete` comes first.
     pub fn complete<R: Runtime>(&self, app: &AppHandle<R>, task_id: String) -> Result<(), String> {
@@ -355,10 +359,10 @@ impl SyncEngine {
         };
         emit(app, DATA_EVENT, data);
 
-        let app = app.clone();
+        let (app, kind) = (app.clone(), self.kind);
         tauri::async_runtime::spawn(async move {
             tokio::time::sleep(undo_window).await;
-            app.state::<SyncEngine>().send_closes(&app).await;
+            app.state::<SyncEngine>().lane(kind).send_closes(&app).await;
         });
         Ok(())
     }
@@ -366,6 +370,12 @@ impl SyncEngine {
     /// Whether the widget holds this task: in the snapshot, or in the filter result on show.
     pub fn has_task(&self, id: &str) -> bool {
         find_task(&self.lock(), id).is_some()
+    }
+
+    /// A task's name as it shows (a change waiting counts), for naming it
+    /// when a change to it is not made. Empty if the task is not known.
+    pub fn task_name(&self, id: &str) -> String {
+        queue::shown_task(&self.lock(), id).map(|task| task.content).unwrap_or_default()
     }
 
     /// Brings back every ticked task that the source has not been told about yet.
@@ -400,7 +410,7 @@ impl SyncEngine {
                     let base = queue::shown_task(&inner, &task_id);
                     items.push(Queued::change(change, base, None, now).ordered(seq));
                 }
-                SyncEngine::enqueue(&mut inner, items, None);
+                Lane::enqueue(&mut inner, items, None);
                 let data = task_data(&inner);
                 drop(inner);
                 self.queued(app, data);
@@ -445,7 +455,7 @@ impl SyncEngine {
             if error.is_some() {
                 inner.queue_blocked = true;
             }
-            SyncEngine::enqueue(inner, items, error);
+            Lane::enqueue(inner, items, error);
         };
         let answer = match self.run_direct(app, &session, &changes, settle, wait).await {
             Ok(Outcome::Waiting { tried }) => {
@@ -515,7 +525,7 @@ impl SyncEngine {
             // Its place in the order, taken now: the moment the user made it.
             let (seq, made_at) = (inner.reserve(changes.len()), now_ms());
             if !inner.queue.is_empty() {
-                SyncEngine::enqueue(&mut inner, queued_changes(&task, &changes, made_at, seq), None);
+                Lane::enqueue(&mut inner, queued_changes(&task, &changes, made_at, seq), None);
                 let data = task_data(&inner);
                 drop(inner);
                 self.queued(app, data);
@@ -551,7 +561,7 @@ impl SyncEngine {
                 failed(&mut items, error, session.kind);
                 inner.queue_blocked = true;
             }
-            SyncEngine::enqueue(inner, items, error);
+            Lane::enqueue(inner, items, error);
         };
         match self.run_direct(app, &session, &changes, settle, wait).await {
             Ok(Outcome::Answered(refused)) => match changes.iter().find(|change| refused.contains_key(change.id())) {
@@ -598,7 +608,7 @@ impl SyncEngine {
             }
             if waiting && !planned.is_empty() {
                 let items = planned.iter().flat_map(|each| queued_changes(&each.task, &each.changes, each.made_at, each.seq)).collect();
-                SyncEngine::enqueue(&mut inner, items, None);
+                Lane::enqueue(&mut inner, items, None);
                 let data = task_data(&inner);
                 drop(inner);
                 self.queued(app, data);
@@ -634,7 +644,7 @@ impl SyncEngine {
                 if error.is_some() {
                     inner.queue_blocked = true;
                 }
-                SyncEngine::enqueue(inner, items, error);
+                Lane::enqueue(inner, items, error);
             };
             match self.run_direct(app, &session, &changes, settle, wait).await {
                 Ok(Outcome::Answered(refused)) => unchanged.extend(batch.iter().filter_map(|each| each.refusal(&refused))),
@@ -669,24 +679,11 @@ impl SyncEngine {
 
     /// Adds a task. A source that reads the text (Todoist's Quick Add) takes
     /// the date, project, priority and labels out of it and leaves `due` and
-    /// `project_id` aside; another takes those as given. Returns the task as
+    /// `project_id` aside; another takes those as given, with the priority
+    /// (1 to 4) and the labels the quick-add parser read. Returns the task as
     /// the source made it, when it says, or, when the add waits in the queue,
     /// the temporary task that shows meanwhile (its id starts with
-    /// `queue::TEMP_PREFIX`). The error is a message for the user. (The
-    /// command goes through `add_with`; the tests use this.)
-    #[cfg(test)]
-    pub async fn add<R: Runtime>(
-        &self,
-        app: &AppHandle<R>,
-        text: String,
-        due: Option<DueInput>,
-        project_id: Option<String>,
-    ) -> Result<Option<Task>, String> {
-        self.add_with(app, text, due, project_id, None, Vec::new()).await
-    }
-
-    /// `add`, with the priority (1 to 4) and the labels the quick-add parser
-    /// read, for a source that takes them as given.
+    /// `queue::TEMP_PREFIX`). The error is a message for the user.
     pub async fn add_with<R: Runtime>(
         &self,
         app: &AppHandle<R>,
@@ -713,7 +710,7 @@ impl SyncEngine {
             // Its place in the order, taken now: the moment the user made it.
             let seq = inner.reserve(1);
             if !inner.queue.is_empty() {
-                SyncEngine::enqueue(&mut inner, vec![Queued::add(&key, task, now_ms()).ordered(seq)], None);
+                Lane::enqueue(&mut inner, vec![Queued::add(&key, task, now_ms()).ordered(seq)], None);
                 let data = task_data(&inner);
                 drop(inner);
                 let temporary = temporary_in(&data, &key);
@@ -766,7 +763,7 @@ impl SyncEngine {
                     // The request may have arrived without its answer coming back.
                     item.uncertain = true;
                     inner.queue_blocked = true;
-                    SyncEngine::enqueue(&mut inner, vec![item], Some(&error));
+                    Lane::enqueue(&mut inner, vec![item], Some(&error));
                     task_data(&inner)
                 };
                 let temporary = temporary_in(&data, &key);
@@ -808,21 +805,6 @@ impl SyncEngine {
             }
             format!("The description could not be read. {}", why(&error, session.kind))
         })
-    }
-
-    /// Before the app closes: every ticked task the source has not confirmed
-    /// joins the queue, whose file is written first, and then the queued
-    /// closes are sent at once, without the Undo wait. What goes through
-    /// leaves the file; the rest is sent after the first sync of the next
-    /// start. Blocks for a few seconds at most.
-    ///
-    /// This is also what stands between a task ticked a moment ago and
-    /// Windows shutting down: Windows waits for the app's answer to its
-    /// end-of-session message for about five seconds, and the exit timeout
-    /// keeps this inside that.
-    pub fn finish_closes(&self) {
-        self.closings_to_queue();
-        tauri::async_runtime::block_on(self.send_queued_closes());
     }
 
     /// Tells the source at once about every ticked task it has not confirmed,
@@ -1615,6 +1597,7 @@ mod tests {
         ]);
         let mut inner = Inner::new(Some("token".into()), snapshot, Some("today".into()));
         inner.filter = Some(FilterResult {
+            source: SourceKind::Todoist,
             query: "today".into(),
             tasks: Some(inner.snapshot.tasks.values().cloned().collect()),
             error: None,

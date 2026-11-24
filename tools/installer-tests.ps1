@@ -12,12 +12,12 @@
 # it is started: from the installer's last page, a shortcut or Windows at
 # sign-in. It installs into .installer-test\app in the project.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 0.18.0 and
-#                                        0.18.1, a minute or two each
+#   tools\installer-tests.ps1 -Build     builds the test installers 0.19.0 and
+#                                        0.19.1, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        builds the test installer of the version
-#                                        the user has installed (0.17.0, commit
-#                                        7ba138e) in a detached git worktree with
+#                                        the user has installed (0.18.0, commit
+#                                        9207d79) in a detached git worktree with
 #                                        a target folder of its own (a first
 #                                        build takes several minutes), keeps the
 #                                        setup file in .installer-test\setup and
@@ -58,12 +58,12 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '0.18.0',
-    [string]$Second = '0.18.1',
+    [string]$First = '0.19.0',
+    [string]$Second = '0.19.1',
     # The version the user has installed, built from its commit, which $First
     # must update without losing the setup.
-    [string]$Previous = '0.17.0',
-    [string]$PreviousCommit = '7ba138e',
+    [string]$Previous = '0.18.0',
+    [string]$PreviousCommit = '9207d79',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
@@ -376,6 +376,13 @@ function Invoke-Backend([string]$command, [string]$arguments = '{}') {
     Invoke-Page "window.__TAURI_INTERNALS__.invoke('$command', $arguments)"
 }
 
+# The data and sync status of a copy of this tree's version (0.19.0 has no
+# get_data): the bundle of the first shown source, which with one source
+# shown is the bundle get_data gave.
+function Get-ShownBundle {
+    Invoke-Page "window.__TAURI_INTERNALS__.invoke('get_lanes', {}).then((lanes) => lanes[0] ?? null)"
+}
+
 # Ticks a task off in the test copy's page; returns when.
 function Tick([string]$task) {
     $output = & node (Join-Path $PSScriptRoot 'cdp.mjs') "waitfor:$task" "click:Complete $task" 2>&1
@@ -674,7 +681,7 @@ function Test-Silent {
     $ui = Invoke-Backend 'get_ui_state'
     Check 'it uses the mock token entry' ($ui.mockApi -and $ui.tokenEntry -eq $tokenEntry) $ui.tokenEntry
     Check 'it kept the settings of the copy in the build folder (opacity 35)' ($ui.opacity -eq 35) $ui.opacity
-    $data = Invoke-Backend 'get_data'
+    $data = Get-ShownBundle
     Check 'it shows the tasks that copy cached, still connected' ($data.status.auth -eq 'ok' -and $data.status.hasSnapshot) "$($data.status.auth), $($data.status.hasSnapshot)"
     $startup = Invoke-Backend 'get_autostart'
     Check 'its settings screen says Windows starts this copy' ($startup.state -eq 'on') "$($startup.state) $($startup.otherProgram)"
@@ -812,11 +819,12 @@ function Test-Update {
     Check 'the mock is stopped for the start' (Wait-Until { try { Invoke-RestMethod "$mockBase/control/state" -TimeoutSec 1 | Out-Null; $false } catch { $true } } 10)
     Start-Copy $program 'updated' -Cdp
     Wait-Page
-    $data = Invoke-Backend 'get_data'
+    $data = Get-ShownBundle
     Check "the updated copy shows Todoist's tasks at once, from the cache" ($data.status.hasSnapshot -and @($data.data.tasks).Count -gt 0 -and $data.status.auth -eq 'ok') "$(@($data.data.tasks).Count) tasks, snapshot $($data.status.hasSnapshot), $($data.status.auth)"
     $ui = Invoke-Backend 'get_ui_state'
     $notion = @($ui.sources | Where-Object { $_.kind -eq 'notion' })[0]
     Check "the settings $Previous wrote are read as Todoist, with Todoist's token entry" ($ui.source.kind -eq 'todoist' -and $ui.source.connected -and $ui.tokenEntry -eq $tokenEntry) "$($ui.source.kind), $($ui.tokenEntry)"
+    Check 'and Todoist is the one source shown, as before (no source marks, no choice of target)' ((@($ui.shown) -join ',') -eq 'todoist') (@($ui.shown) -join ',')
     Check 'and Notion is not connected' ($null -ne $notion -and -not $notion.connected -and $notion.tokenEntry -eq $notionTokenEntry) "$($notion.connected), $($notion.tokenEntry)"
     $google = @($ui.sources | Where-Object { $_.kind -like 'google*' })[0]
     Check 'and Google Tasks is not connected' ($null -ne $google -and -not $google.connected) "$($google.kind) $($google.connected)"
@@ -828,7 +836,7 @@ function Test-Update {
     Start-Mock
     [void](Invoke-Page "window.__TAURI_INTERNALS__.invoke('refresh').then(() => 'asked')")
     Check 'the token still works: with the mock back, it syncs' (Wait-Until { (Get-MockSyncCount) -gt 0 } 60)
-    $status = (Invoke-Backend 'get_data').status
+    $status = (Get-ShownBundle).status
     Check 'and stays connected' ($status.auth -eq 'ok') "$($status.auth), $($status.error)"
     $startup = Invoke-Backend 'get_autostart'
     Check 'its settings screen says Windows starts this copy at sign-in' ($startup.state -eq 'on' -and $startup.entry -eq $runValue) "$($startup.state), $($startup.entry)"
@@ -839,6 +847,7 @@ function Test-Update {
     Check 'no Google entry, no Google Tasks cache and no calendar cache were made' (-not ((Get-CredentialNames) -contains $googleTokenEntry) -and -not ((Get-CredentialNames) -contains $googleClientEntry) -and -not (Test-Path -LiteralPath $googleCacheFile) -and -not (Test-Path -LiteralPath $calendarCacheFile))
     $settings = Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json
     Check "the settings now name Todoist as the source, if they say one" ($null -eq $settings.PSObject.Properties['source'] -or $settings.source -eq 'todoist') "$($settings.source)"
+    Check 'and say nothing about the sources shown (no shownSources written)' ($null -eq $settings.PSObject.Properties['shownSources']) "$($settings.shownSources)"
     Check 'the settings say the source was chosen, or say nothing about it (never "sourceChosen": false)' ($null -eq $settings.PSObject.Properties['sourceChosen'] -or $settings.sourceChosen -eq $true) "$($settings.sourceChosen)"
     Check 'the startup entry still starts the installed program' ((Get-Value $runKey $runValue) -eq "`"$program`"") (Get-Value $runKey $runValue)
 }

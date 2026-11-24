@@ -2,7 +2,7 @@
 // same today as the Today view's: the PC's own day), and how the widget words
 // them. Pure functions, so the rules can be tested.
 
-import type { DoneToday } from "./backend";
+import type { DoneToday, SourceKind } from "./backend";
 import { dayOf, formatTime } from "./dates";
 import { plainText } from "./todoist";
 
@@ -18,9 +18,15 @@ export interface DoneRow {
   repeats: boolean;
   /** Why Restore is not offered, as a sentence; null when it is. */
   noRestore: string | null;
+  /**
+   * The source it was completed in (null when the list does not say): what
+   * Restore is sent with, whose projects `projectId` is among, and, in multi
+   * mode, the row's source mark and its "In Notion" texts.
+   */
+  source: SourceKind | null;
 }
 
-/** Today's completions, newest first; none while there is no list yet. */
+/** Today's completions, newest first; none while there is no list yet. From several sources, merged first (`mergeDone`). */
 export function doneRows(done: DoneToday | null, now: Date): DoneRow[] {
   if (!done) return [];
   const today = dayOf(now);
@@ -35,6 +41,7 @@ export function doneRows(done: DoneToday | null, now: Date): DoneRow[] {
       projectId: entry.projectId,
       repeats: entry.repeats,
       noRestore: entry.noRestore,
+      source: entry.source ?? done.sourceKind ?? null,
     }));
 }
 
@@ -45,7 +52,8 @@ export function doneLabel(count: number): string {
 
 /**
  * What to say under the list about where it comes from: nothing when it is
- * Todoist's own, up to date.
+ * Todoist's own, up to date. For one source's list; with several shown,
+ * `doneNoteOf` in src/lib/lanes.ts says it for each.
  */
 export function doneNote(done: DoneToday | null, time: (at: number) => string = formatTime): string | null {
   if (!done || (done.problem === null && done.staleSince === null)) return null;

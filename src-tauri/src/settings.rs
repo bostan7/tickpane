@@ -129,6 +129,13 @@ pub struct Settings {
     /// none, and stays with Todoist.
     #[serde(deserialize_with = "source_or_default")]
     pub source: SourceKind,
+    /// The sources whose tasks the widget shows (`shown`), each once, in
+    /// `SourceKind::ALL` order. A file from before there were several has
+    /// none, and shows `source` alone; it gets the list only once the user
+    /// changes what is shown (`shown_to_keep`). `source` is where new tasks
+    /// go, and is always one of them.
+    #[serde(deserialize_with = "kinds_or_none", skip_serializing_if = "Vec::is_empty")]
+    pub shown_sources: Vec<SourceKind>,
     /// What Tickpane keeps about Notion that is not secret.
     #[serde(deserialize_with = "notion_or_default")]
     pub notion: NotionSettings,
@@ -154,6 +161,46 @@ pub struct Settings {
     /// Never in a backup (backup.rs).
     #[serde(deserialize_with = "on_unless_off")]
     pub source_chosen: bool,
+}
+
+impl Settings {
+    /// The sources whose tasks the widget shows: the list, each once in
+    /// `SourceKind::ALL` order, or `source` alone when there is none. When
+    /// `source` is not among them, new tasks go to the first (the engine
+    /// settles that, `sync::SyncEngine::new`).
+    pub fn shown(&self) -> Vec<SourceKind> {
+        let listed: Vec<SourceKind> = SourceKind::ALL.into_iter().filter(|kind| self.shown_sources.contains(kind)).collect();
+        if listed.is_empty() {
+            vec![self.source]
+        } else {
+            listed
+        }
+    }
+}
+
+/// What the settings keep as the shown sources once the user has changed
+/// them to `shown`: the list as it is, except that one source shown alone
+/// while the file had no list (`before` empty) keeps the file without one,
+/// so that an install that never showed two sources never gets the key.
+pub fn shown_to_keep(before: &[SourceKind], shown: &[SourceKind]) -> Vec<SourceKind> {
+    if before.is_empty() && shown.len() <= 1 {
+        Vec::new()
+    } else {
+        shown.to_vec()
+    }
+}
+
+/// A list of sources that cannot be read is none; a source this version does
+/// not know, or something that is not a source, is left out, and each one
+/// is kept once, in `SourceKind::ALL` order.
+fn kinds_or_none<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<SourceKind>, D::Error> {
+    let value = Option::<serde_json::Value>::deserialize(deserializer)?;
+    let listed: Vec<SourceKind> = value
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .map(|items| items.iter().filter_map(|item| serde_json::from_value::<SourceKind>(item.clone()).ok()).collect())
+        .unwrap_or_default();
+    Ok(SourceKind::ALL.into_iter().filter(|kind| listed.contains(kind)).collect())
 }
 
 /// Whether where the tasks are kept counts as chosen at this start: a source
@@ -313,6 +360,7 @@ impl Default for Settings {
             morning_summary_minutes: DEFAULT_SUMMARY_MINUTES,
             skin: skins::DEFAULT_ID.to_string(),
             source: SourceKind::Todoist,
+            shown_sources: Vec::new(),
             notion: NotionSettings::default(),
             google: GoogleSettings::default(),
             microsoft: MicrosoftSettings::default(),
@@ -987,5 +1035,55 @@ mod tests {
         }
         // A first run starts from the defaults, which say chosen: the file is not there to say so.
         assert!(!chosen_at_start(true, Settings::default().source_chosen, false));
+    }
+
+    #[test]
+    fn a_file_without_shown_sources_shows_its_source_alone_and_never_gets_the_list_by_itself() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        // What 0.18.0 and earlier wrote: the source in use, shown alone.
+        let old = read(r#"{"locked":true,"source":"notion"}"#);
+        assert!(old.shown_sources.is_empty());
+        assert_eq!(old.shown(), [SourceKind::Notion]);
+        assert_eq!(Settings::default().shown(), [SourceKind::Todoist]);
+        // Written back unchanged, it still has no list.
+        let written = serde_json::to_string(&old).unwrap();
+        assert!(!written.contains("shownSources"), "{written}");
+        // Several: each once, in order, whatever the file says.
+        let both = read(r#"{"source":"notion","shownSources":["notion","todoist","notion"]}"#);
+        assert_eq!(both.shown_sources, [SourceKind::Todoist, SourceKind::Notion]);
+        assert_eq!(both.shown(), [SourceKind::Todoist, SourceKind::Notion]);
+        assert!(serde_json::to_string(&both).unwrap().contains(r#""shownSources":["todoist","notion"]"#));
+        // A default not among them: the engine sends new tasks to the first (`sync::hub::normalised`).
+        let elsewhere = read(r#"{"source":"markdown","shownSources":["googletasks","microsofttodo"]}"#);
+        assert_eq!(elsewhere.shown(), [SourceKind::GoogleTasks, SourceKind::MicrosoftTodo]);
+    }
+
+    #[test]
+    fn shown_sources_that_cannot_be_read_are_none_and_the_rest_of_the_file_stays() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        for odd in ["7", "\"notion\"", "{}", "null", "[null, 3, \"later\", {\"kind\":\"notion\"}]", "[]"] {
+            let settings = read(&format!(r#"{{"locked":true,"source":"googletasks","shownSources":{odd}}}"#));
+            assert!(settings.shown_sources.is_empty(), "{odd}");
+            assert_eq!(settings.shown(), [SourceKind::GoogleTasks], "{odd}");
+            assert!(settings.locked, "{odd}");
+        }
+        // A source this version does not know is left out, the others stay.
+        let some = read(r#"{"shownSources":["todoist","somewhere-new","markdown"]}"#);
+        assert_eq!(some.shown_sources, [SourceKind::Todoist, SourceKind::Markdown]);
+    }
+
+    #[test]
+    fn the_shown_sources_are_kept_as_shown_once_changed_but_one_alone_adds_no_list() {
+        use SourceKind::{Markdown, Notion, Todoist};
+        // A 0.18.0 file switching from one source to another: still no list.
+        assert!(shown_to_keep(&[], &[Notion]).is_empty());
+        // Showing two: the list, as shown.
+        assert_eq!(shown_to_keep(&[], &[Todoist, Notion]), [Todoist, Notion]);
+        // Once there is a list, it follows what is shown, one alone too.
+        assert_eq!(shown_to_keep(&[Todoist, Notion], &[Notion]), [Notion]);
+        assert_eq!(shown_to_keep(&[Notion], &[Todoist, Notion, Markdown]), [Todoist, Notion, Markdown]);
+        let mut settings = Settings { source: Notion, ..Settings::default() };
+        settings.shown_sources = shown_to_keep(&settings.shown_sources, &[Notion]);
+        assert!(!serde_json::to_string(&settings).unwrap().contains("shownSources"));
     }
 }

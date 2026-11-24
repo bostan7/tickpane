@@ -97,7 +97,7 @@
       <MoveOverdue count={line.overdue.length} onmove={() => onmoveoverdue(line.overdue.map((each) => each.task))} />
     </h2>
     <ul class="rows">
-      {#each line.overdue as row (row.task.id)}
+      {#each line.overdue as row (`${row.task.source ?? ""}|${row.task.id}`)}
         {@render taskRow(row, null)}
       {/each}
     </ul>
@@ -117,7 +117,7 @@
     {/if}
     {#if line.allDayTasks.length > 0}
       <ul class="rows">
-        {#each line.allDayTasks as row (row.task.id)}
+        {#each line.allDayTasks as row (`${row.task.source ?? ""}|${row.task.id}`)}
           {@render taskRow(row, null)}
         {/each}
       </ul>

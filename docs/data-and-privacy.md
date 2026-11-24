@@ -29,6 +29,17 @@ The focus task and its timer are local only: they are not sent to Todoist, Notio
 
 If you allow it at sign-in, Tickpane also sends Google Calendar the events you add, change or delete (their name, day, times and calendar, nothing else), each marked so that Google sends no invitation or update to anyone. Otherwise it only reads events.
 
+When you show several sources at once (see [Showing several
+sources at once](sources.md#showing-several-sources-at-once)), each source still
+keeps its own copy of the tasks, its own waiting changes and its own sign-in on
+this PC, in the files and Credential Manager entries above. Nothing is copied
+between services: a task stays in the service it came from, and each source's
+requests go only to that source. Which sources are shown and which one new tasks
+go to are kept in `settings.json`, and a backup holds them (see [Back up and
+restore](settings.md#back-up-and-restore)). A restore shows only the sources
+that are connected on that PC, and a backup from an earlier version never
+changes them.
+
 Setup also makes the Start menu shortcut and, if you ticked it, the desktop
 one. Tickpane itself sends nothing anywhere but to the service you chose, Todoist, Notion, Google or Microsoft (Google's sign-in, Tasks and Calendar, and Microsoft's sign-in, To Do and Outlook Calendar, when you use them).
 

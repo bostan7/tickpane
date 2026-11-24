@@ -63,6 +63,29 @@ to quit and waits up to 15 seconds for it; if a copy does not answer in that
 time, Setup offers to end it by force, which loses a task ticked in the last
 five seconds. Usually choosing **OK** is fine.
 
+**One source shows a notice line.** With several sources shown, a source that
+has trouble gets a line of its own under the header, naming it, and the other
+sources go on as usual. What the lines mean:
+
+- "Notion is offline · last updated 10:42", or "Notion could not be reached yet":
+  the service or the internet cannot be reached. The last tasks it gave are
+  still shown, and changes wait until it can be reached. Nothing to fix.
+- "Todoist turned down the saved token. Reconnect it in Settings.", or "Notion
+  is not connected. Connect it in Settings.": press **Settings** on the line and
+  paste a token on that source's card.
+- "Google signed Tickpane out of Google Tasks. Sign in again in Settings." and
+  the same for Microsoft To Do: sign in again in Settings → Google or Settings
+  → Microsoft.
+- "Tickpane cannot read the folder of Markdown notes. Choose it again in
+  Settings.": choose the folder again on the Markdown notes card.
+- "Notion needs setting up in Settings.": open its card and finish the setup
+  (for Notion, the database and the mapping).
+
+A source that is signed out or needs setting up shows no tasks until it is fixed.
+If you do not want the source any more, switch off **Show its tasks** on its card.
+If it says a change "could not be sent" when you try to hide a source, see
+[Settings](settings.md#source-showing-several).
+
 **Notion says a database is not shared, or a property is missing.** The widget
 and Settings say which property or database is the problem. Share the database
 with the integration again (step 2 of [Using Notion](sources.md#using-notion)), or press

@@ -3,20 +3,28 @@
   // and one card per service with its token, its state and, for Notion, the
   // database and the mapping. Every action takes effect at once, through the
   // backend, and the state that comes back is what this shows.
-  import { connectSource, disconnectSource, googleSignOut, microsoftSignOut, openMarkdownFolder, pickMarkdownFolder, setParseAddText, setSource, useThisPc, type SourceInfo, type SourceKind, type SyncStatus, type UiState } from "../lib/backend";
+  import { connectSource, disconnectSource, googleSignOut, microsoftSignOut, openMarkdownFolder, pickMarkdownFolder, setParseAddText, setShownSources, setSource, useThisPc, type SourceInfo, type SourceKind, type UiState } from "../lib/backend";
   import { googleTasksCardNote, googleTasksShowsConnected, SIGN_OUT_TEXT } from "../lib/google";
+  import { laneStatus, type Lane } from "../lib/lanes";
   import { MICROSOFT_SIGN_OUT_TEXT, microsoftTodoCardNote, microsoftTodoShowsConnected } from "../lib/microsoft";
   import { testRunNote, THIS_PC_LIMITS, thisPcNote, thisPcPlace } from "../lib/local-start";
+  import { cardOf, isRejected, offersSingleChoice, shownAfterDefault, shownAfterSwitch, showSwitch, type ShownChoice } from "../lib/settings-sources";
+  import { defaultKind, shownKinds } from "../lib/source";
   import MarkdownSetup from "./MarkdownSetup.svelte";
   import NotionSetup from "./NotionSetup.svelte";
   import Toggle from "./Toggle.svelte";
 
-  let { ui, status }: { ui: UiState; status: SyncStatus | null } = $props();
+  let { ui, lanes }: { ui: UiState; lanes: readonly Lane[] } = $props();
 
   const messageOf = (reason: unknown) => (typeof reason === "string" ? reason : "Something went wrong. Try again.");
 
   let switching = $state(false);
   let switchError = $state<string | null>(null);
+  /** The sources shown and the one new tasks go to. */
+  const shown = $derived(shownKinds(ui));
+  const defaultSource = $derived(defaultKind(ui));
+  /** What the last change of the shown sources was refused with, on the card of the source it was about. */
+  let shownError = $state<{ kind: SourceKind; text: string } | null>(null);
 
   /** The token being typed, per source. */
   let tokens = $state<Record<string, string>>({});
@@ -28,15 +36,33 @@
   let notes = $state<Record<string, { tone: "error" | "note"; text: string } | null>>({});
 
   /**
-   * The sources as the cards show them. For the active one, what must be done
-   * in Settings comes from the sync status, which a sync updates the moment it
+   * The sources as the cards show them. For a shown one, what must be done in
+   * Settings comes from its own sync status, which a sync updates the moment it
    * finds a problem (a mapped property deleted, the database no longer shared)
    * or finds it gone; the copy in the UI state only changes with the next one.
    */
-  const cards = $derived(ui.sources.map((source) => (source.active && status ? { ...source, setup: status.setup } : source)));
+  const cards = $derived(ui.sources.map((source) => cardOf(source, laneStatus(lanes, source.kind))));
 
-  /** The active source's token was turned down: the saved token is no use, and a new one is asked for. */
-  const rejected = (source: SourceInfo) => source.active && source.connected && status?.auth === "invalid";
+  /** A shown source's token was turned down: the saved token is no use, and a new one is asked for. */
+  const rejected = (source: SourceInfo) => isRejected(source, laneStatus(lanes, source.kind));
+
+  /** Asks for the shown sources to be these; a refusal is said on the card of `kind`, and what shows is what the backend says next. */
+  async function applyShown(choice: ShownChoice | null, kind: SourceKind) {
+    if (switching || !choice) return;
+    switching = true;
+    switchError = null;
+    shownError = null;
+    try {
+      await setShownSources(choice.kinds, choice.defaultSource);
+    } catch (reason) {
+      shownError = { kind, text: messageOf(reason) };
+    } finally {
+      switching = false;
+    }
+  }
+
+  const switchShown = (kind: SourceKind, on: boolean) => applyShown(shownAfterSwitch(ui.sources, shown, defaultSource, kind, on), kind);
+  const chooseDefault = (kind: SourceKind) => applyShown(shownAfterDefault(shown, defaultSource, kind), kind);
 
   async function choose(kind: SourceKind) {
     if (switching || ui.source.kind === kind) return;
@@ -145,16 +171,21 @@
 <section aria-labelledby="source-heading">
   <h2 id="source-heading">Source</h2>
 
-  <div class="row">
-    <span class="label" id="source-choice">Show tasks from</span>
-    <div class="segments" role="radiogroup" aria-labelledby="source-choice" aria-busy={switching}>
-      {#each ui.sources as source (source.kind)}
-        <button type="button" role="radio" aria-checked={source.active} disabled={switching} onclick={() => void choose(source.kind)}>
-          {source.name}
-        </button>
-      {/each}
+  <!-- With one source shown this is the 0.18.0 choice. With several, each card's switch says what is shown. -->
+  {#if offersSingleChoice(shown)}
+    <div class="row">
+      <span class="label" id="source-choice">Show tasks from</span>
+      <div class="segments" role="radiogroup" aria-labelledby="source-choice" aria-busy={switching}>
+        {#each ui.sources as source (source.kind)}
+          <button type="button" role="radio" aria-checked={source.active} disabled={switching} onclick={() => void choose(source.kind)}>
+            {source.name}
+          </button>
+        {/each}
+      </div>
     </div>
-  </div>
+  {:else}
+    <p class="note">The widget shows the tasks of {shown.length} sources. Switch each one on or off on its card.</p>
+  {/if}
   {#if switching}<p class="note" role="status">Switching…</p>{/if}
   {#if switchError}<p class="note error" role="alert">{switchError}</p>{/if}
 
@@ -185,7 +216,7 @@
             {:else}
               Only {source.name}’s token and the copy of its tasks kept on this PC are removed. Nothing changes in {source.name}{others.length > 0 ? `, and ${others.join(" and ")} ${others.length > 1 ? "stay" : "stays"} as ${others.length > 1 ? "they are" : "it is"}` : ""}.
             {/if}
-            {#if source.active}The widget goes back to its connect screen.{/if}
+            {#if source.active}{shown.length > 1 ? "Its tasks leave the widget." : "The widget goes back to its connect screen."}{/if}
           </p>
           <div class="choices">
             <button class="button danger" type="button" disabled={disconnecting} onclick={() => void disconnect(source)}>
@@ -195,6 +226,23 @@
           </div>
         </div>
       {:else}
+        {@const display = showSwitch(source, shown, ui.sources.filter((each) => each.connected).length)}
+        {#if display.visible}
+          <div class="row switch show">
+            <div>
+              <p class="name">Show its tasks</p>
+              {#if display.why}<p class="note quiet">{display.why}</p>{/if}
+            </div>
+            <Toggle checked={display.on} label="Show the tasks of {source.name}" disabled={display.disabled || switching} onchange={(next) => void switchShown(source.kind, next)} />
+          </div>
+          {#if display.offersDefault}
+            <label class="default">
+              <input type="radio" name="default-source" checked={source.kind === defaultSource} disabled={switching} onchange={() => void chooseDefault(source.kind)} />
+              New tasks go here
+            </label>
+          {/if}
+          {#if shownError?.kind === source.kind}<p class="note error" role="alert">{shownError.text}</p>{/if}
+        {/if}
         {#if source.connected && !showsConnected && !rejected(source)}
           <!-- Nothing here: the not-allowed sentence below stands in for it. -->
         {:else if source.connected}
@@ -337,6 +385,32 @@
 
   .row.switch > :global(:last-child) {
     margin-top: 1px;
+  }
+
+  /* The "Show its tasks" switch of a card sits closer than the section's own switch below. */
+  .row.switch.show {
+    min-height: 0;
+    margin-top: 4px;
+    padding: 2px 0;
+  }
+
+  .default {
+    display: flex;
+    align-items: center;
+    gap: 7px;
+    margin-top: 2px;
+    font-size: var(--text-size-small);
+    color: var(--text-2);
+  }
+
+  .default input {
+    margin: 0;
+    accent-color: var(--accent);
+  }
+
+  .default input:focus-visible {
+    outline: 2px solid var(--accent);
+    outline-offset: 2px;
   }
 
   .label {

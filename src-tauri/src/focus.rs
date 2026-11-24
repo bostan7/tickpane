@@ -648,10 +648,10 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
             told = revision;
         }
 
-        // The focus task, when the widget can show it: of the source in use,
+        // The focus task, when the widget can show it: of a shown source,
         // and among its tasks. Otherwise the notification leaves it out.
         let engine = app.state::<SyncEngine>();
-        let task = state.task.filter(|task| task.source == engine.active_kind() && engine.has_task(&task.id));
+        let task = state.task.filter(|task| engine.shows_task(task.source, &task.id));
         for event in events {
             match event {
                 ToastEvent::Activated { tag, .. } => {

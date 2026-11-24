@@ -25,9 +25,9 @@
   }: {
     task: Task;
     subtasks: SubtaskRow[];
-    /** What the source can do: what is shown here follows from it. */
+    /** What the task's own source can do: what is shown here follows from it. */
     caps: Capabilities;
-    /** What the service is called, for "Open in …". */
+    /** What the task's own source is called, for "Open in …". */
     sourceName: string;
     /** Completes a subtask, with the usual Undo. */
     oncomplete: (task: Task) => void;
@@ -37,14 +37,14 @@
     onblocktime?: () => void;
   } = $props();
 
-  // A source whose descriptions come on demand is asked once, when the task is opened.
+  // A source whose descriptions come on demand is asked once, when the task is opened: the task's own source.
   let fetched = $state<{ state: "loading" } | { state: "done"; text: string } | { state: "failed"; reason: string }>({ state: "loading" });
   const onDemand = $derived(caps.descriptions === "onDemand");
 
   onMount(() => {
     if (!onDemand) return;
     let disposed = false;
-    taskDescription(task.id).then(
+    taskDescription(task.id, task.source).then(
       (text) => {
         if (!disposed) fetched = { state: "done", text: text ?? "" };
       },

@@ -1,7 +1,7 @@
 <script lang="ts">
   // The "Back up and restore" block of the settings. Export writes one file;
   // Import shows what the chosen file would change and only restores after
-  // "Restore". A backup never changes the source or a sign-in. Wording and
+  // "Restore". A backup never signs in or connects a source; it can change which connected sources are shown. Wording and
   // decisions are in src/lib/backup.ts.
   import { applyBackup, exportBackup, pickBackup, previewBackup, type BackupPreview } from "../lib/backend";
   import {

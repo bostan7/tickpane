@@ -1,11 +1,18 @@
-//! Keeps the snapshot in step with the active source: one incremental read on
-//! a timer, one more whenever the user asks, and back-off while the source is
-//! unreachable. What the user changes from the widget is in `actions`, what
-//! was completed today in `done`.
+//! Keeps the snapshots in step with the sources on show: for each one, an
+//! incremental read on a timer, one more whenever the user asks, and back-off
+//! while the source is unreachable. What the user changes from the widget is
+//! in `actions`, what was completed today in `done`.
 //!
-//! One source is active at a time. Each keeps its own secret and cache file;
-//! switching sends the active source's ticked tasks, saves its cache and then
-//! puts the other's token and cache in place, so the other shows at once.
+//! Each source has a lane (`Lane`), which is what the whole engine was when
+//! one source was shown at a time: its own token, snapshot, cache file,
+//! queue, loop and back-off. The hub (`SyncEngine`, in `hub`) holds the five
+//! lanes, which of them are shown and where new tasks go, and sends each
+//! request of the pages to the lane it is for. One lane's trouble never holds
+//! up another.
+//!
+//! A lane that is not shown holds nothing in memory and its loop waits.
+//! Showing one puts its token and cache in place, so its tasks show at once;
+//! hiding one sends its ticked tasks and its queue first and saves its cache.
 //!
 //! Changes that cannot reach the source wait in its queue (`queue`), on disk,
 //! and show at once laid over the snapshot; they are sent after the next
@@ -13,13 +20,14 @@
 
 mod actions;
 mod done;
+mod hub;
 mod queue;
 mod report;
 #[cfg(test)]
 mod tests;
 
 use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -31,16 +39,14 @@ pub use self::actions::{TaskEdit, Unchanged};
 use self::actions::{ClosingTask, Closings, Preview};
 pub use self::done::DoneToday;
 use self::done::{Done, DONE_EVENT};
+pub use self::hub::{start, SyncEngine};
 pub use self::queue::{PendingItem, PendingMark};
 use self::queue::Queued;
-use crate::credentials::{CredentialManager, LocalStore, SecretStore, LOCAL_FILE};
+use crate::credentials::SecretStore;
 use crate::diagnostics;
-use crate::google::GoogleAuth;
-use crate::microsoft::MicrosoftAuth;
-use crate::source::markdown::{Folders, MarkdownOptions, MarkdownSource};
 use crate::source::model::{self, ApiError, Project, SyncDelta, Task, FULL_SYNC_TOKEN};
 use crate::source::notion::{NotionDatabase, NotionMapping, NotionSchema, NOT_AVAILABLE};
-use crate::source::{self, Source, SourceInfo, SourceKind, Sources};
+use crate::source::{SourceKind, Sources};
 use crate::store::{self, DataView, Snapshot};
 
 const STATUS_EVENT: &str = "sync-status";
@@ -59,7 +65,8 @@ const CACHE_SAVE_INTERVAL_MS: u64 = 5 * 60 * 1000;
 const RETRY_DELAYS: [u64; 4] = [15, 30, 60, 120];
 /// While changes wait in the queue, an unreachable source is tried at least this often.
 const QUEUE_RETRY: Duration = Duration::from_secs(30);
-/// With no usable token there is nothing to do until `connect` wakes the loop.
+/// With no usable token (or the lane not shown) there is nothing to do
+/// until `connect` or showing the source wakes the loop.
 const WAIT_FOR_TOKEN: Duration = Duration::from_secs(60 * 60);
 /// With something to change in Settings first, the source is asked again
 /// this often, for a change made in the service itself (the database shared
@@ -72,10 +79,10 @@ const WAIT_FOR_SETUP: Duration = Duration::from_secs(5 * 60);
 struct Timings {
     /// How long a ticked task waits before the source is told, so that Undo only has to cancel.
     undo_window: Duration,
-    /// How long quitting (or switching) may wait for the last ticked tasks,
-    /// and a switch for the queue, to reach the source.
+    /// How long quitting (or hiding a source) may wait for the last ticked
+    /// tasks, and hiding for the queue, to reach the source.
     exit_timeout: Duration,
-    /// How long disconnecting or switching waits for a request that is being answered just then.
+    /// How long disconnecting or hiding waits for a request that is being answered just then.
     settle_wait: Duration,
     /// The source is not asked for its list of completed tasks more often than this.
     done_gap: Duration,
@@ -116,6 +123,8 @@ pub enum Phase {
 #[derive(Clone, Debug, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct SyncStatus {
+    /// The source this is the status of.
+    pub source: SourceKind,
     pub auth: Auth,
     pub phase: Phase,
     pub error: Option<String>,
@@ -134,16 +143,20 @@ pub struct SyncStatus {
 /// What the filter endpoint said about one query.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FilterResult {
+    /// The source whose filter this is.
+    pub source: SourceKind,
     pub query: String,
     /// `None` when the filter could not be run; see `error`.
     pub tasks: Option<Vec<Task>>,
     pub error: Option<String>,
 }
 
-/// What the page shows: the snapshot with the queue laid over it, and what
-/// the user has just done to it.
+/// What the page shows of one source: the snapshot with the queue laid over
+/// it, and what the user has just done to it.
 #[derive(Clone, Serialize)]
 pub struct TaskData {
+    /// The source these tasks are from; every id in here is that source's.
+    pub source: SourceKind,
     #[serde(flatten)]
     pub snapshot: DataView,
     /// Tasks the user ticked off that the source has not confirmed as done yet.
@@ -160,9 +173,10 @@ pub struct TaskData {
 /// The last `TaskData::seq` given.
 static DATA_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// Everything the page needs when it starts.
+/// Everything the page needs of one shown source when it starts.
 #[derive(Clone, Serialize)]
 pub struct DataBundle {
+    pub source: SourceKind,
     pub status: SyncStatus,
     pub data: TaskData,
     pub filter: Option<FilterResult>,
@@ -182,7 +196,7 @@ pub enum Occurrence {
 
 /// Whom a request is made for: a source, the secret it is made with, and
 /// which time the tasks on show were put in place. An answer for anyone else,
-/// because the user switched sources, connected another account or chose
+/// because the user hid the source, connected another account or chose
 /// another database meanwhile, is dropped when it arrives.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct Session {
@@ -191,10 +205,15 @@ struct Session {
     generation: u64,
 }
 
-pub struct SyncEngine {
+/// One source's engine. Its source is fixed when it is made; the hub shows
+/// and hides it.
+pub struct Lane {
+    /// The source this lane is for.
+    kind: SourceKind,
     inner: Mutex<Inner>,
     wake: Notify,
-    sources: Sources,
+    /// Made once, and shared by the five lanes.
+    sources: Arc<Sources>,
     /// Credential Manager: where the sources' secrets are.
     secrets: Arc<dyn SecretStore>,
     /// Where a source keeps what it needs as a secret but is none (the
@@ -208,14 +227,14 @@ pub struct SyncEngine {
     /// Held for the length of each request that reads from the source in
     /// order, so that cursors are used in the order the source hands them out.
     sync_gate: tokio::sync::Mutex<()>,
-    /// One switch, connect or disconnect at a time.
+    /// One show, hide, connect or disconnect of this source at a time.
     accounts: tokio::sync::Mutex<()>,
     /// One flush of the queue at a time.
     flush_gate: tokio::sync::Mutex<()>,
-    /// One write of the queue file at a time. Holds the sources whose queue
-    /// file could be neither read nor kept aside when it was loaded: it is
-    /// not written over until it can be kept aside.
-    queue_file: Mutex<HashSet<SourceKind>>,
+    /// One write of the queue file at a time. True while the file could be
+    /// neither read nor kept aside when it was loaded: it is not written over
+    /// until it can be kept aside.
+    queue_file: Mutex<bool>,
 }
 
 /// What a step taken together with a sync response changed.
@@ -230,10 +249,13 @@ struct Touched {
 }
 
 struct Inner {
-    /// Where the tasks on show come from.
+    /// Where the tasks of this lane come from; never changes.
     source: SourceKind,
+    /// The widget shows this source's tasks. A lane that is not shown holds
+    /// no token, snapshot or queue in memory.
+    shown: bool,
     token: Option<String>,
-    /// Goes up each time other tasks are put in place: another source, account or database.
+    /// Goes up each time other tasks are put in place: shown again, another account or database.
     generation: u64,
     auth: Auth,
     phase: Phase,
@@ -252,10 +274,10 @@ struct Inner {
     closing: Closings,
     /// What was completed today, from the source's list and from here.
     done: Done,
-    /// The sources with a secret saved, kept here so that the pages' state
+    /// A secret is saved for this source, kept here so that the pages' state
     /// never has to ask Credential Manager.
-    connected: HashSet<SourceKind>,
-    /// The active source's changes waiting to be sent, in the order they were made.
+    connected: bool,
+    /// This source's changes waiting to be sent, in the order they were made.
     queue: Vec<Queued>,
     /// A failure that may pass stopped the last flush: nothing more is sent
     /// from the queue until a sync goes through.
@@ -275,8 +297,10 @@ impl Inner {
     fn new(token: Option<String>, snapshot: Snapshot, filter_query: Option<String>) -> Inner {
         Inner {
             source: SourceKind::Todoist,
+            shown: false,
             generation: 0,
             auth: if token.is_some() { Auth::Ok } else { Auth::Missing },
+            connected: token.is_some(),
             token,
             phase: Phase::Idle,
             error: None,
@@ -290,7 +314,6 @@ impl Inner {
             cache_saved_ms: now_ms(),
             closing: Closings::default(),
             done: Done::default(),
-            connected: HashSet::new(),
             queue: Vec::new(),
             queue_blocked: false,
             next_seq: 1,
@@ -324,15 +347,27 @@ impl Inner {
         self.token.clone().map(|token| Session { kind: self.source, token, generation: self.generation })
     }
 
+    /// Whether this source holds a filter: the filter view's query, or its
+    /// answer. Only then can the page hold an answer of this source's, and
+    /// only then is it told the answer is gone when the source starts over. A
+    /// filter answer of none names no source, and the page clears every
+    /// source's with it: from a source without a filter it would clear the
+    /// answer of the one that has it, and nothing would bring that back until
+    /// its filter ran again.
+    fn holds_filter(&self) -> bool {
+        self.filter_query.is_some() || self.filter.is_some()
+    }
+
     /// Whether the tasks on show are still the ones `session` asked for.
     fn holds(&self, session: &Session) -> bool {
         self.source == session.kind && self.generation == session.generation && self.token.as_deref() == Some(session.token.as_str())
     }
 
-    /// Puts another source's tasks and queue in place of the ones on show.
-    /// Ticked tasks, the done list and the filter belong to the one that leaves.
-    fn install(&mut self, kind: SourceKind, token: Option<String>, snapshot: Snapshot, queue: Vec<Queued>) {
-        self.source = kind;
+    /// Puts other tasks and another queue of this source in place of the
+    /// ones it holds: when it is shown (from its cache), hidden (none), or
+    /// given another Notion database. Ticked tasks, the done list and the
+    /// filter belong to the ones that leave.
+    fn install(&mut self, token: Option<String>, snapshot: Snapshot, queue: Vec<Queued>) {
         self.generation += 1;
         self.auth = if token.is_some() { Auth::Ok } else { Auth::Missing };
         self.token = token;
@@ -347,7 +382,7 @@ impl Inner {
         self.failures = 0;
         self.cache_saved_ms = now_ms();
         self.closing.clear();
-        self.done = Done::for_source(kind);
+        self.done = Done::for_source(self.source);
         self.forget_flights();
         // What waits for it is checked against its tasks once a sync has read them.
         self.queue_blocked = !queue.is_empty();
@@ -356,72 +391,49 @@ impl Inner {
     }
 }
 
-impl SyncEngine {
-    /// `google` is the Google sign-in, which Google Tasks shares with the
-    /// calendar; `microsoft` the Microsoft sign-in, which Microsoft To Do
-    /// shares with Outlook Calendar. The Markdown notes' folder is kept in
-    /// the config folder.
+impl Lane {
+    /// The lane of `kind`. A shown one reads its token, cache and queue as
+    /// the active source did at start; one that is not shown only whether a
+    /// secret is saved for it, which stays where it is. `filter_query` is
+    /// the filter view's query, for the lane that runs it.
     #[allow(clippy::too_many_arguments)]
-    pub fn new(
-        cache_dir: PathBuf,
-        config_dir: &Path,
-        active: SourceKind,
-        filter_query: Option<String>,
-        notion_mapping: Option<NotionMapping>,
-        markdown_options: MarkdownOptions,
-        google: Arc<GoogleAuth>,
-        microsoft: Arc<MicrosoftAuth>,
-    ) -> Result<SyncEngine, String> {
-        let markdown = Arc::new(MarkdownSource::new(cache_dir.clone(), markdown_options, Folders::of_this_run()));
-        let sources = Sources::new(notion_mapping, google, markdown, microsoft)?;
-        let local = Arc::new(LocalStore::new(config_dir.join(LOCAL_FILE)));
-        Ok(SyncEngine::with_parts(sources, Arc::new(CredentialManager), local, source::mock_mode(), cache_dir, active, filter_query, Timings::default()))
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    fn with_parts(
-        sources: Sources,
+    fn new(
+        kind: SourceKind,
+        sources: Arc<Sources>,
         secrets: Arc<dyn SecretStore>,
         local: Arc<dyn SecretStore>,
         mock: bool,
         cache_dir: PathBuf,
-        active: SourceKind,
-        filter_query: Option<String>,
         timings: Timings,
-    ) -> SyncEngine {
-        let store = |kind: SourceKind| -> &dyn SecretStore { if kind.keeps_secret_locally() { &*local } else { &*secrets } };
-        let token = store(active).load(active.credential_target(mock)).unwrap_or_else(|error| {
+        shown: bool,
+        filter_query: Option<String>,
+    ) -> Lane {
+        let store: &dyn SecretStore = if kind.keeps_secret_locally() { &*local } else { &*secrets };
+        let secret = store.load(kind.credential_target(mock)).unwrap_or_else(|error| {
             eprintln!("credentials: {error}");
             None
         });
-        // Of the other sources only whether they have a secret; it stays where it is.
-        let connected = SourceKind::ALL
-            .into_iter()
-            .filter(|kind| match *kind == active {
-                true => token.is_some(),
-                false => store(*kind)
-                    .load(kind.credential_target(mock))
-                    .unwrap_or_else(|error| {
-                        eprintln!("credentials: {error}");
-                        None
-                    })
-                    .is_some(),
-            })
-            .collect();
+        let connected = secret.is_some();
+        let token = secret.filter(|_| shown);
         // A cache without a token belongs to no account we can sync as; do not show it.
-        let snapshot = if token.is_some() { store::load(&cache_dir.join(active.cache_file())) } else { Snapshot::default() };
-        let mut inner = Inner::new(token, snapshot, filter_query);
-        inner.source = active;
-        inner.done = Done::for_source(active);
+        let snapshot = if token.is_some() { store::load(&cache_dir.join(kind.cache_file())) } else { Snapshot::default() };
+        let mut inner = Inner::new(token, snapshot, filter_query.filter(|_| shown));
+        inner.source = kind;
+        inner.shown = shown;
+        inner.done = Done::for_source(kind);
         inner.connected = connected;
-        // What was waiting when the app last ended shows at once; the first sync sends it.
-        let (waiting, stuck) = queue::load_for(&cache_dir, active);
-        inner.order_after(&waiting);
-        inner.queue = waiting;
-        // Checked against the tasks as they are now, which the first sync reads.
-        inner.queue_blocked = !inner.queue.is_empty();
-        let stuck: HashSet<SourceKind> = stuck.then_some(active).into_iter().collect();
-        SyncEngine {
+        let mut stuck = false;
+        if shown {
+            // What was waiting when the app last ended shows at once; the first sync sends it.
+            let (waiting, aside) = queue::load_for(&cache_dir, kind);
+            inner.order_after(&waiting);
+            inner.queue = waiting;
+            // Checked against the tasks as they are now, which the first sync reads.
+            inner.queue_blocked = !inner.queue.is_empty();
+            stuck = aside;
+        }
+        Lane {
+            kind,
             inner: Mutex::new(inner),
             wake: Notify::new(),
             sources,
@@ -437,9 +449,14 @@ impl SyncEngine {
         }
     }
 
+    /// The source this lane is for.
+    pub fn kind(&self) -> SourceKind {
+        self.kind
+    }
+
     pub fn bundle(&self) -> DataBundle {
         let inner = self.lock();
-        DataBundle { status: status_of(&inner), data: task_data(&inner), filter: inner.filter.clone() }
+        DataBundle { source: self.kind, status: status_of(&inner), data: task_data(&inner), filter: inner.filter.clone() }
     }
 
     /// The projects (task lists) alone, in their order: what quick add's
@@ -448,44 +465,46 @@ impl SyncEngine {
         self.lock().snapshot.projects_in_order()
     }
 
-    /// The source the tasks come from now.
-    pub fn active_kind(&self) -> SourceKind {
-        self.lock().source
+    /// Whether the widget shows this source's tasks.
+    pub fn is_shown(&self) -> bool {
+        self.lock().shown
     }
 
-    pub fn active_source(&self) -> Arc<dyn Source> {
-        self.sources.get(self.active_kind())
+    /// Whether a secret is saved for this source.
+    pub fn is_connected(&self) -> bool {
+        self.lock().connected
     }
 
-    /// The name of the active source's entry in Credential Manager.
-    pub fn token_entry(&self) -> &'static str {
-        self.active_kind().credential_target(self.mock)
+    /// What the source said must be changed in Settings first, while it is shown.
+    fn live_setup(&self) -> Option<String> {
+        let inner = self.lock();
+        inner.setup.clone().filter(|_| inner.shown)
     }
 
-    /// The Markdown notes source, for its options and what Settings shows of it.
-    pub fn markdown(&self) -> Option<Arc<MarkdownSource>> {
-        self.sources.markdown()
+    /// Whether this source has a project (task list) of this id.
+    pub fn knows_project(&self, id: &str) -> bool {
+        self.lock().snapshot.projects.contains_key(id)
     }
 
     /// The saved secret of a source that keeps it outside Credential Manager
     /// because it is none (the Markdown notes' folder), for Settings to show.
     /// Always `None` for a source whose secret is a secret.
-    pub fn local_secret(&self, kind: SourceKind) -> Option<String> {
-        if !kind.keeps_secret_locally() {
+    pub fn local_secret(&self) -> Option<String> {
+        if !self.kind.keeps_secret_locally() {
             return None;
         }
         {
             let inner = self.lock();
-            if inner.source == kind {
+            if inner.shown {
                 return inner.token.clone();
             }
         }
-        self.local.load(kind.credential_target(self.mock)).ok().flatten()
+        self.local.load(self.kind.credential_target(self.mock)).ok().flatten()
     }
 
-    /// The label names the active source's tasks know, for quick add's
-    /// parser: the snapshot's labels and every label on its tasks, each once
-    /// (case-blind, the first spelling kept), sorted.
+    /// The label names this source's tasks know, for quick add's parser: the
+    /// snapshot's labels and every label on its tasks, each once (case-blind,
+    /// the first spelling kept), sorted.
     pub fn labels(&self) -> Vec<String> {
         let inner = self.lock();
         let mut seen: HashSet<String> = HashSet::new();
@@ -502,46 +521,14 @@ impl SyncEngine {
         names
     }
 
-    /// Where a source's secret is kept: Credential Manager, or, for a source
-    /// whose secret is none, the config folder's file.
-    fn store(&self, kind: SourceKind) -> &dyn SecretStore {
-        if kind.keeps_secret_locally() {
+    /// Where this source's secret is kept: Credential Manager, or, for a
+    /// source whose secret is none, the config folder's file.
+    fn store(&self) -> &dyn SecretStore {
+        if self.kind.keeps_secret_locally() {
             &*self.local
         } else {
             &*self.secrets
         }
-    }
-
-    /// Whether any source has a secret saved: read for every source at start
-    /// (a secret that could not be read counts as none) and kept up to date by
-    /// connecting and disconnecting. Cheap: nothing is asked of Credential Manager.
-    pub fn any_connected(&self) -> bool {
-        !self.lock().connected.is_empty()
-    }
-
-    /// Every source as the pages see it, Todoist first. Cheap: nothing is asked of Credential Manager.
-    pub fn source_infos(&self) -> Vec<SourceInfo> {
-        let (active, connected, setup) = {
-            let inner = self.lock();
-            (inner.source, inner.connected.clone(), inner.setup.clone())
-        };
-        SourceKind::ALL
-            .into_iter()
-            .map(|kind| {
-                let source = self.sources.get(kind);
-                debug_assert_eq!(source.kind(), kind);
-                let own = if kind == active { setup.clone() } else { None };
-                SourceInfo {
-                    kind,
-                    name: kind.name(),
-                    capabilities: source.capabilities(),
-                    token_entry: kind.credential_target(self.mock),
-                    connected: connected.contains(&kind),
-                    active: kind == active,
-                    setup: own.or_else(|| source.setup_needed()),
-                }
-            })
-            .collect()
     }
 
     /// What has become of a task's occurrence at `due` (as `model::moment_of`
@@ -559,13 +546,28 @@ impl SyncEngine {
         }
     }
 
+    /// Whether `id` is this lane's: a task in its snapshot or filter result,
+    /// a task still waiting to be added, a waiting change, or a completion
+    /// in its done list. Only for sending a request that names no source to
+    /// the lane it is for.
+    fn holds_id(&self, id: &str) -> bool {
+        {
+            let inner = self.lock();
+            if actions::find_task(&inner, id).is_some() || inner.queue.iter().any(|item| item.id == id || item.task_id() == id) {
+                return true;
+            }
+        }
+        // A completion's key is the task's id and its time.
+        id.contains('@') && self.done_today().items.iter().any(|entry| entry.key == id)
+    }
+
     /// Asks for a sync now (subject to `MIN_GAP`).
     pub fn refresh(&self) {
         self.lock().filter_forced = true;
         self.wake.notify_one();
     }
 
-    /// Tells the engine which filter the page is showing, or `None` for the other views.
+    /// Tells the lane which filter the page is showing, or `None` for the other views.
     pub fn set_filter_query<R: Runtime>(&self, app: &AppHandle<R>, query: Option<String>) {
         {
             let mut inner = self.lock();
@@ -579,18 +581,19 @@ impl SyncEngine {
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         if query.is_some() {
             // Run it straight away rather than waiting for the next sync cycle.
-            let app = app.clone();
+            let (app, kind) = (app.clone(), self.kind);
             tauri::async_runtime::spawn(async move {
-                app.state::<SyncEngine>().fetch_filter(&app).await;
+                app.state::<SyncEngine>().lane(kind).fetch_filter(&app).await;
             });
         }
     }
 
-    /// Checks a source's secret and, if the source accepts it, saves it. For
-    /// the active source the widget starts over with it; another source's
-    /// tasks, when the check brought them, wait in its cache for when it is
-    /// put in use.
-    pub async fn connect_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind, token: String) -> Result<(), String> {
+    /// Checks this source's secret and, if the source accepts it, saves it.
+    /// A shown source starts over with it; one that is not shown keeps the
+    /// tasks the check brought, when it brought them, in its cache for when
+    /// it is shown.
+    pub async fn connect_source<R: Runtime>(&self, app: &AppHandle<R>, token: String) -> Result<(), String> {
+        let kind = self.kind;
         let token = token.trim().to_string();
         if token.is_empty() {
             return Err(kind.missing_secret());
@@ -601,8 +604,8 @@ impl SyncEngine {
             ApiError::Network(_) => kind.unreachable_on_connect(),
             other => sentence(&other.describe(kind)),
         })?;
-        self.store(kind).save(kind.credential_target(self.mock), kind.credential_user(), &token)?;
-        self.put_in_use(app, kind, token, checked);
+        self.store().save(kind.credential_target(self.mock), kind.credential_user(), &token)?;
+        self.put_in_use(app, token, checked);
         Ok(())
     }
 
@@ -610,38 +613,39 @@ impl SyncEngine {
     /// Google sign-in): checked like a connected one, and put in use with the
     /// tasks its check read. It stays in use when the check fails, since the
     /// sign-in stands all the same; the failure comes back as a sentence.
-    pub async fn take_secret<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind, secret: String) -> Option<String> {
+    pub async fn take_secret<R: Runtime>(&self, app: &AppHandle<R>, secret: String) -> Option<String> {
+        let kind = self.kind;
         let _accounts = self.accounts.lock().await;
         let (checked, problem) = match self.sources.get(kind).check(&secret).await {
             Ok(checked) => (checked, None),
             Err(ApiError::Network(_)) => (None, Some(format!("Could not reach {} to read the tasks yet; they come at the next try.", kind.name()))),
             Err(error) => (None, Some(sentence(&error.describe(kind)))),
         };
-        self.put_in_use(app, kind, secret, checked);
+        self.put_in_use(app, secret, checked);
         problem
     }
 
-    /// A secret saved for `kind` now: the source counts as connected, and,
-    /// if it is the active one, the widget starts over with it and with what
-    /// its check read.
-    fn put_in_use<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind, token: String, checked: Option<SyncDelta>) {
+    /// A secret saved for this source now: it counts as connected, and, if
+    /// it is shown, it starts over with it and with what its check read.
+    fn put_in_use<R: Runtime>(&self, app: &AppHandle<R>, token: String, checked: Option<SyncDelta>) {
         let now = now_ms();
         let mut fresh = Snapshot::default();
         if let Some(delta) = checked {
             fresh.apply(delta, now);
         }
-        let active = {
+        let shown = {
             let mut inner = self.lock();
-            inner.connected.insert(kind);
-            inner.source == kind
+            inner.connected = true;
+            inner.shown
         };
-        if !active {
-            self.keep_cache(kind, &fresh);
+        if !shown {
+            self.keep_cache(&fresh);
             return;
         }
 
-        let (snapshot, data) = {
+        let (snapshot, data, held_filter) = {
             let mut inner = self.lock();
+            let held_filter = inner.holds_filter();
             inner.token = Some(token);
             inner.generation += 1;
             inner.snapshot = fresh;
@@ -660,12 +664,16 @@ impl SyncEngine {
             // back, and what waits is checked against this account's tasks
             // before it is sent, once a sync has read them.
             inner.queue_blocked = true;
-            inner.done = Done::for_source(kind);
-            (inner.snapshot.clone(), task_data(&inner))
+            inner.done = Done::for_source(self.kind);
+            (inner.snapshot.clone(), task_data(&inner), held_filter)
         };
-        self.keep_cache(kind, &snapshot);
+        self.keep_cache(&snapshot);
         emit(app, DATA_EVENT, data);
-        emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+        // The filter, if this source runs it, runs again in the next cycle
+        // (its query stays); a source without one has no answer to clear.
+        if held_filter {
+            emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+        }
         emit(app, DONE_EVENT, self.done_today());
         self.emit_status(app);
         self.want_done(app);
@@ -673,74 +681,82 @@ impl SyncEngine {
         self.wake.notify_one();
     }
 
-    /// Makes another source the one the tasks come from. The tasks ticked in
-    /// the last few seconds go to the source they were ticked in first, and
-    /// its cache is saved; then the other source's token and cache are put in
-    /// place, so its tasks show at once, and the loop reads what changed.
-    /// Returns whether it switched: the source already in use is left as it is.
-    /// The error is a message for the user, and then nothing has changed, as
-    /// when ticked tasks could not be sent to the source in use.
-    pub async fn set_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind) -> Result<bool, String> {
-        let _accounts = self.accounts.lock().await;
-        let leaving = self.active_kind();
-        if leaving == kind {
-            return Ok(false);
-        }
-        if let Some(reason) = self.sources.get(kind).refuses_switch() {
+    /// What could stop this source from being shown, found out before any
+    /// other is hidden: the source refuses (Google Tasks signed in without
+    /// Tasks allowed), or its secret cannot be read. Otherwise its secret,
+    /// if one is saved.
+    fn ready_to_show(&self) -> Result<Option<String>, String> {
+        if let Some(reason) = self.sources.get(self.kind).refuses_switch() {
             return Err(reason);
         }
-        let token = self.store(kind).load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
-        let snapshot = if token.is_some() { store::load(&self.cache_path(kind)) } else { Snapshot::default() };
+        self.store().load(self.kind.credential_target(self.mock)).map_err(|error| sentence(&error))
+    }
 
-        // The changes waiting for the source in use would wait unseen after
-        // the switch: they are sent first, or the switch waits.
-        self.empty_queue(app, leaving).await?;
-        // They would be lost with the switch: rather not switch yet.
-        let unsent = self.send_waiting_closes().await;
-        if unsent > 0 {
-            return Err(not_sent_yet(unsent, leaving));
-        }
-        // A request of the source that leaves may be answered just then; let it be folded in first.
-        let gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await.ok();
-        // What waited for the other source when it was last in use comes with it.
-        let (waiting, stuck) = queue::load_for(&self.cache_dir, kind);
+    /// Shows this source's tasks: its token (`token`, from `ready_to_show`)
+    /// and its cache are put in place, so its tasks show at once, with what
+    /// waited for it when it was last shown; the loop reads what changed.
+    async fn show<R: Runtime>(&self, app: &AppHandle<R>, token: Option<String>) {
+        let _accounts = self.accounts.lock().await;
+        let snapshot = if token.is_some() { store::load(&self.cache_path()) } else { Snapshot::default() };
+        // What waited for it when it was last shown comes with it.
+        let (waiting, stuck) = queue::load_for(&self.cache_dir, self.kind);
         if stuck {
-            self.queue_file.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).insert(kind);
+            *self.queue_file.lock().unwrap_or_else(|poisoned| poisoned.into_inner()) = true;
         }
-        let (left, mut kept, data) = {
+        let data = {
             let mut inner = self.lock();
-            let left = inner.source;
-            let kept = std::mem::take(&mut inner.snapshot);
-            let kept = (inner.token.is_some() && kept.is_loaded()).then_some(kept);
-            if token.is_some() {
-                inner.connected.insert(kind);
-            } else {
-                inner.connected.remove(&kind);
-            }
-            inner.install(kind, token, snapshot, waiting);
-            (left, kept, task_data(&inner))
+            inner.connected = token.is_some();
+            inner.install(token, snapshot, waiting);
+            inner.shown = true;
+            task_data(&inner)
         };
-        if let Some(kept) = &mut kept {
-            // An answer that arrives from now on is dropped, and a change that
-            // was on show but not confirmed may be in this copy. The first
-            // read after coming back is a full one, which puts both right;
-            // the copy still shows at once.
-            kept.sync_token.clear();
-            self.save_cache(left, kept);
-        }
-        drop(gate);
-
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         emit(app, DATA_EVENT, data);
         emit(app, DONE_EVENT, self.done_today());
         self.emit_status(app);
         self.want_done(app);
         self.wake.notify_one();
-        Ok(true)
     }
 
-    /// Forgets a source's account. The token leaves Credential Manager and its
-    /// tasks the cache file. For the active source the tasks leave memory too
+    /// Stops showing this source's tasks. The tasks ticked in the last few
+    /// seconds and the changes waiting go to the source first, and its cache
+    /// is saved; then it holds nothing. The error is a message for the user,
+    /// and then nothing has changed, as when ticked tasks could not be sent.
+    async fn hide<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(), String> {
+        let _accounts = self.accounts.lock().await;
+        // The changes waiting for it would wait unseen once it is hidden:
+        // they are sent first, or it stays.
+        self.empty_queue(app, self.kind).await?;
+        // They would be lost: rather not hide it yet.
+        let unsent = self.send_waiting_closes().await;
+        if unsent > 0 {
+            return Err(not_sent_yet(unsent, self.kind));
+        }
+        // A request may be answered just then; let it be folded in first.
+        let gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await.ok();
+        let mut kept = {
+            let mut inner = self.lock();
+            let kept = std::mem::take(&mut inner.snapshot);
+            let kept = (inner.token.is_some() && kept.is_loaded()).then_some(kept);
+            // The queue is empty by now (`empty_queue`).
+            inner.install(None, Snapshot::default(), Vec::new());
+            inner.shown = false;
+            kept
+        };
+        if let Some(kept) = &mut kept {
+            // An answer that arrives from now on is dropped, and a change that
+            // was on show but not confirmed may be in this copy. The first
+            // read after it is shown again is a full one, which puts both
+            // right; the copy still shows at once.
+            kept.sync_token.clear();
+            self.save_cache(kept);
+        }
+        drop(gate);
+        Ok(())
+    }
+
+    /// Forgets this source's account. The token leaves Credential Manager and
+    /// its tasks the cache file. For a shown source the tasks leave memory too
     /// and the page is told, which takes it back to its connect screen; tasks
     /// ticked in the last few seconds are sent first, while there is still a
     /// token to send them with; those that cannot be sent are named in the
@@ -748,29 +764,30 @@ impl SyncEngine {
     ///
     /// The error is a message for the user, and then nothing has changed.
     /// `Ok` may carry a note about something that did not go cleanly, and
-    /// says whether it was the active source.
-    pub async fn disconnect_source<R: Runtime>(&self, app: &AppHandle<R>, kind: SourceKind) -> Result<(Option<String>, bool), String> {
+    /// says whether the source was shown.
+    async fn disconnect<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(Option<String>, bool), String> {
+        let kind = self.kind;
         let _accounts = self.accounts.lock().await;
         let source = self.sources.get(kind);
-        if self.active_kind() != kind {
-            let secret = self.store(kind).load(kind.credential_target(self.mock)).unwrap_or_else(|error| {
+        if !self.lock().shown {
+            let secret = self.store().load(kind.credential_target(self.mock)).unwrap_or_else(|error| {
                 eprintln!("credentials: {error}");
                 None
             });
             let ended = source.forget_account(secret.as_deref()).await?;
-            self.store(kind).delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
-            self.lock().connected.remove(&kind);
+            self.store().delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
+            self.lock().connected = false;
             // What waited for it in its own file goes with the account.
-            let waiting = queue::load(&self.queue_path(kind)).0.len();
-            let dropped = self.forget_queue(kind, waiting);
-            return Ok((joined(joined(dropped, ended), self.forget_cache(kind)), false));
+            let waiting = queue::load(&self.queue_path()).0.len();
+            let dropped = self.forget_queue(waiting);
+            return Ok((joined(joined(dropped, ended), self.forget_cache()), false));
         }
 
         let unsent = self.send_waiting_closes().await;
         // The ticked tasks are sent first, while there is still a secret to send them with.
         let secret = self.lock().token.clone();
         let ended = source.forget_account(secret.as_deref()).await?;
-        self.store(kind).delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
+        self.store().delete(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?;
 
         let (data, waiting) = {
             let mut inner = self.lock();
@@ -790,7 +807,7 @@ impl SyncEngine {
             inner.closing.clear();
             inner.forget_flights();
             inner.done = Done::for_source(kind);
-            inner.connected.remove(&kind);
+            inner.connected = false;
             // The changes waiting for it go with the account.
             let waiting = std::mem::take(&mut inner.queue).len();
             inner.queue_blocked = false;
@@ -800,8 +817,8 @@ impl SyncEngine {
         // cache; let it finish, so that the file is not written after it is deleted.
         let _ = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await;
         let unsent = (unsent > 0).then(|| not_sent_before_disconnect(unsent, kind));
-        let dropped = self.forget_queue(kind, waiting);
-        let note = joined(joined(joined(unsent, dropped), ended), self.forget_cache(kind));
+        let dropped = self.forget_queue(waiting);
+        let note = joined(joined(joined(unsent, dropped), ended), self.forget_cache());
 
         emit(app, FILTER_EVENT, Option::<FilterResult>::None);
         emit(app, DATA_EVENT, data);
@@ -811,32 +828,32 @@ impl SyncEngine {
     }
 
     /// The databases shared with the Notion integration, for the settings page.
-    pub async fn notion_databases(&self) -> Result<Vec<NotionDatabase>, String> {
+    async fn notion_databases(&self) -> Result<Vec<NotionDatabase>, String> {
         let notion = self.sources.notion().ok_or(NOT_AVAILABLE)?;
-        let secret = self.secret_of(SourceKind::Notion)?;
+        let secret = self.secret_of()?;
         notion.databases(&secret).await.map_err(|error| sentence(&error.describe(SourceKind::Notion)))
     }
 
     /// A Notion data source's properties and a suggested mapping.
-    pub async fn notion_schema(&self, data_source_id: &str) -> Result<NotionSchema, String> {
+    async fn notion_schema(&self, data_source_id: &str) -> Result<NotionSchema, String> {
         let notion = self.sources.notion().ok_or(NOT_AVAILABLE)?;
-        let secret = self.secret_of(SourceKind::Notion)?;
+        let secret = self.secret_of()?;
         notion.schema(&secret, data_source_id).await.map_err(|error| sentence(&error.describe(SourceKind::Notion)))
     }
 
     /// Puts a Notion mapping in use, once the database as it is now has been
     /// found to fit it. Another database's tasks are not this one's, so its
     /// copy goes, once the tasks ticked in it have been sent: when they cannot
-    /// be, nothing changes and the error says so. With Notion active, a read
-    /// follows at once.
-    pub async fn set_notion_mapping<R: Runtime>(&self, app: &AppHandle<R>, mapping: NotionMapping) -> Result<(), String> {
+    /// be, nothing changes and the error says so. With Notion shown, a read
+    /// follows at once. (The Notion lane's.)
+    async fn set_notion_mapping<R: Runtime>(&self, app: &AppHandle<R>, mapping: NotionMapping) -> Result<(), String> {
         let notion = self.sources.notion().ok_or(NOT_AVAILABLE)?;
-        let secret = self.secret_of(SourceKind::Notion)?;
+        let secret = self.secret_of()?;
         notion.check_mapping(&secret, &mapping).await.map_err(|error| sentence(&error.describe(SourceKind::Notion)))?;
         let _accounts = self.accounts.lock().await;
         let moved = notion.mapping().is_some_and(|old| old.data_source_id != mapping.data_source_id);
-        let active = self.active_kind() == SourceKind::Notion;
-        if moved && active {
+        let shown = self.is_shown();
+        if moved && shown {
             // What waits is about the pages of the database in use: sent first, or the change waits.
             self.empty_queue(app, SourceKind::Notion).await?;
             let unsent = self.send_waiting_closes().await;
@@ -846,25 +863,30 @@ impl SyncEngine {
         }
         notion.set_mapping(Some(mapping));
         if moved {
-            if active {
+            if shown {
                 let _gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await;
-                let data = {
+                let (data, held_filter) = {
                     let mut inner = self.lock();
+                    let held_filter = inner.holds_filter();
                     let token = inner.token.take();
                     // The queue is empty by now (`empty_queue`).
                     let queue = std::mem::take(&mut inner.queue);
-                    inner.install(SourceKind::Notion, token, Snapshot::default(), queue);
-                    task_data(&inner)
+                    inner.install(token, Snapshot::default(), queue);
+                    (task_data(&inner), held_filter)
                 };
-                emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+                // Notion runs no filter, so this says nothing to the page
+                // about the filter answer of the source that runs one.
+                if held_filter {
+                    emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+                }
                 emit(app, DATA_EVENT, data);
                 emit(app, DONE_EVENT, self.done_today());
             }
-            if let Some(note) = self.forget_cache(SourceKind::Notion) {
+            if let Some(note) = self.forget_cache() {
                 eprintln!("{note}");
             }
         }
-        if active {
+        if shown {
             self.lock().setup = None;
             self.emit_status(app);
             self.want_done(app);
@@ -873,29 +895,29 @@ impl SyncEngine {
         Ok(())
     }
 
-    /// A source's secret: the one in use for the active source, else the saved one.
-    fn secret_of(&self, kind: SourceKind) -> Result<String, String> {
+    /// This source's secret: the one in use while it is shown, else the saved one.
+    fn secret_of(&self) -> Result<String, String> {
         let in_use = {
             let inner = self.lock();
-            (inner.source == kind).then(|| inner.token.clone())
+            inner.shown.then(|| inner.token.clone())
         };
         let secret = match in_use {
             Some(token) => token,
-            None => self.store(kind).load(kind.credential_target(self.mock)).map_err(|error| sentence(&error))?,
+            None => self.store().load(self.kind.credential_target(self.mock)).map_err(|error| sentence(&error))?,
         };
-        secret.ok_or_else(|| format!("Connect {} first.", kind.name()))
+        secret.ok_or_else(|| format!("Connect {} first.", self.kind.name()))
     }
 
     /// Writes the cache one last time before the app exits.
     pub fn flush(&self) {
-        let (kind, snapshot) = {
+        let snapshot = {
             let inner = self.lock();
             if !inner.snapshot.is_loaded() {
                 return;
             }
-            (inner.source, inner.snapshot.clone())
+            inner.snapshot.clone()
         };
-        self.save_cache(kind, &snapshot);
+        self.save_cache(&snapshot);
     }
 
     /// One sync attempt. Returns how long to wait before the next automatic one.
@@ -934,7 +956,7 @@ impl SyncEngine {
         // The filter has its own endpoint and needs no place in the queue.
         drop(gate);
         match run_filter {
-            // Another account or source was put in use while this request was in flight.
+            // Hidden, or another account put in use, while this request was in flight.
             None => MIN_GAP,
             Some(run_filter) => {
                 if run_filter {
@@ -1000,7 +1022,7 @@ impl SyncEngine {
         };
 
         if let Some(snapshot) = to_save {
-            self.save_cache(session.kind, &snapshot);
+            self.save_cache(&snapshot);
         }
         // The filter result goes first: a task taken out of both lists must not
         // show for a moment from the filter's copy of it.
@@ -1059,6 +1081,7 @@ impl SyncEngine {
             // loading. Say why there is nothing; a later successful sync runs it.
             let filter_notice = match (&inner.filter_query, &inner.filter) {
                 (Some(query), None) => Some(FilterResult {
+                    source: session.kind,
                     query: query.clone(),
                     tasks: None,
                     error: Some(format!("{name} could not be reached, so this filter has not been run yet.")),
@@ -1117,7 +1140,7 @@ impl SyncEngine {
         delay
     }
 
-    /// Runs the active filter and publishes the result if that filter is still the active one.
+    /// Runs the filter on show and publishes the result if that filter is still the one on show.
     async fn fetch_filter<R: Runtime>(&self, app: &AppHandle<R>) {
         let (session, query) = {
             let inner = self.lock();
@@ -1128,9 +1151,9 @@ impl SyncEngine {
         };
         let source = self.sources.get(session.kind);
         let result = match source.filter(&session.token, &query).await {
-            Ok(tasks) => FilterResult { query: query.clone(), tasks: Some(tasks), error: None },
+            Ok(tasks) => FilterResult { source: session.kind, query: query.clone(), tasks: Some(tasks), error: None },
             Err(ApiError::Rejected { message, .. }) => {
-                FilterResult { query: query.clone(), tasks: None, error: Some(sentence(&message)) }
+                FilterResult { source: session.kind, query: query.clone(), tasks: None, error: Some(sentence(&message)) }
             }
             Err(error) => {
                 // Connection trouble: keep showing an earlier result for this query if there is one.
@@ -1139,7 +1162,7 @@ impl SyncEngine {
                 if has_earlier || inner.filter_query.as_deref() != Some(query.as_str()) || !inner.holds(&session) {
                     return;
                 }
-                let result = FilterResult { query, tasks: None, error: Some(sentence(&error.describe(session.kind))) };
+                let result = FilterResult { source: session.kind, query, tasks: None, error: Some(sentence(&error.describe(session.kind))) };
                 inner.filter = Some(result.clone());
                 drop(inner);
                 emit(app, FILTER_EVENT, Some(result));
@@ -1163,21 +1186,22 @@ impl SyncEngine {
         }
     }
 
-    fn cache_path(&self, kind: SourceKind) -> PathBuf {
-        self.cache_dir.join(kind.cache_file())
+    fn cache_path(&self) -> PathBuf {
+        self.cache_dir.join(self.kind.cache_file())
     }
 
-    fn queue_path(&self, kind: SourceKind) -> PathBuf {
-        self.cache_dir.join(kind.queue_file())
+    fn queue_path(&self) -> PathBuf {
+        self.cache_dir.join(self.kind.queue_file())
     }
 
-    /// Deletes a source's queue file, and those kept aside as unreadable, for
-    /// a disconnect: `waiting` changes were in it. A note for the user when
-    /// there were any.
-    fn forget_queue(&self, kind: SourceKind, waiting: usize) -> Option<String> {
+    /// Deletes this source's queue file, and those kept aside as unreadable,
+    /// for a disconnect: `waiting` changes were in it. A note for the user
+    /// when there were any.
+    fn forget_queue(&self, waiting: usize) -> Option<String> {
+        let kind = self.kind;
         let mut stuck = self.queue_file.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-        stuck.remove(&kind);
-        let path = self.queue_path(kind);
+        *stuck = false;
+        let path = self.queue_path();
         let mut files = queue::aside_paths(&path);
         files.push(path);
         for each in files {
@@ -1191,8 +1215,8 @@ impl SyncEngine {
         })
     }
 
-    fn save_cache(&self, kind: SourceKind, snapshot: &Snapshot) {
-        let path = self.cache_path(kind);
+    fn save_cache(&self, snapshot: &Snapshot) {
+        let path = self.cache_path();
         if let Err(error) = store::save(&path, snapshot) {
             eprintln!("cache: could not save {}: {error}", path.display());
         }
@@ -1200,25 +1224,33 @@ impl SyncEngine {
 
     /// Writes what a check of a new secret brought, or, when it brought
     /// nothing, removes what an earlier account left.
-    fn keep_cache(&self, kind: SourceKind, snapshot: &Snapshot) {
+    fn keep_cache(&self, snapshot: &Snapshot) {
         if snapshot.is_loaded() {
-            self.save_cache(kind, snapshot);
-        } else if let Some(note) = self.forget_cache(kind) {
+            self.save_cache(snapshot);
+        } else if let Some(note) = self.forget_cache() {
             eprintln!("{note}");
         }
     }
 
-    /// Deletes a source's cache. A note for the user when that failed.
-    fn forget_cache(&self, kind: SourceKind) -> Option<String> {
-        let path = self.cache_path(kind);
+    /// Deletes this source's cache. A note for the user when that failed.
+    fn forget_cache(&self) -> Option<String> {
+        let path = self.cache_path();
         store::forget(&path).err().map(|error| {
             eprintln!("cache: could not delete {}: {error}", path.display());
             format!("Disconnected, but the copy of your tasks kept on this PC could not be deleted ({error}): {}", path.display())
         })
     }
 
+    /// Tells the page how this source's syncing goes, while it is shown: a
+    /// request of a source hidden while it was on its way says nothing.
     fn emit_status<R: Runtime>(&self, app: &AppHandle<R>) {
-        let status = status_of(&self.lock());
+        let status = {
+            let inner = self.lock();
+            if !inner.shown {
+                return;
+            }
+            status_of(&inner)
+        };
         emit(app, STATUS_EVENT, status);
     }
 
@@ -1227,36 +1259,13 @@ impl SyncEngine {
     }
 }
 
-/// Starts the background loop: sync, wait for the timer or a refresh request, repeat.
-pub fn start(app: &AppHandle) {
-    let app = app.clone();
-    tauri::async_runtime::spawn(async move {
-        let engine = app.state::<SyncEngine>();
-        let mut last_cycle: Option<Instant> = None;
-        loop {
-            if let Some(since) = last_cycle.map(|at| at.elapsed()) {
-                if since < MIN_GAP {
-                    tokio::time::sleep(MIN_GAP - since).await;
-                }
-            }
-            let delay = engine.cycle(&app).await;
-            last_cycle = Some(Instant::now());
-            tokio::select! {
-                _ = tokio::time::sleep(delay) => {}
-                _ = engine.wake.notified() => {}
-            }
-        }
-    });
-}
-
 /// The tasks for the page: the snapshot as it is while nothing waits, else
-/// with the queue laid over it.
-/// The tasks as the page sees them. Always made under the engine's lock, so
-/// that `seq` follows the order of the engine's own changes.
+/// with the queue laid over it. Always made under the lane's lock, so that
+/// `seq` follows the order of the lane's own changes.
 fn task_data(inner: &Inner) -> TaskData {
     let seq = DATA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
     if inner.queue.is_empty() {
-        return TaskData { snapshot: inner.snapshot.view(), closing: inner.closing.view(), pending: Vec::new(), seq };
+        return TaskData { source: inner.source, snapshot: inner.snapshot.view(), closing: inner.closing.view(), pending: Vec::new(), seq };
     }
     let shown = queue::overlay(&inner.snapshot.tasks, &inner.snapshot.projects, &inner.queue);
     let mut closing = inner.closing.view();
@@ -1265,11 +1274,12 @@ fn task_data(inner: &Inner) -> TaskData {
             closing.push(ClosingTask { id, undoable: false });
         }
     }
-    TaskData { snapshot: inner.snapshot.view_over(&shown.tasks), closing, pending: shown.marks, seq }
+    TaskData { source: inner.source, snapshot: inner.snapshot.view_over(&shown.tasks), closing, pending: shown.marks, seq }
 }
 
 fn status_of(inner: &Inner) -> SyncStatus {
     SyncStatus {
+        source: inner.source,
         auth: inner.auth,
         phase: inner.phase,
         error: inner.error.clone(),
@@ -1295,7 +1305,7 @@ fn ticked_tasks(count: usize) -> String {
     }
 }
 
-/// Why the source in use was not left: what was ticked in it would be lost.
+/// Why a source was not hidden (or left): what was ticked in it would be lost.
 fn not_sent_yet(count: usize, kind: SourceKind) -> String {
     let name = kind.name();
     format!("{} could not be sent to {name} yet. Try again when {name} can be reached.", ticked_tasks(count))
