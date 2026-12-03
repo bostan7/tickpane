@@ -1,0 +1,83 @@
+# CI: the page tests, the Svelte checks and the Rust tests, on every push to
+# main and on every pull request. No secrets, a read-only token, and the
+# checkout keeps no credentials.
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A newer push to the same pull request cancels the run it makes stale;
+  # every push to main gets a run of its own.
+  group: ci-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  test:
+    name: Tests (Windows)
+    # Pinned to a fixed image instead of windows-latest, which moves to a new
+    # Windows and Visual Studio when GitHub decides. This label names both:
+    # Windows Server 2025 (the Windows 11 24H2 kernel) and Visual Studio 2026,
+    # whose MSVC linker and Windows SDK the Rust MSVC target builds with.
+    # (The plain windows-2025 label was moved to this image when VS 2026 came.)
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      # Every cargo and rustc call uses the pinned Rust, not the image's.
+      RUSTUP_TOOLCHAIN: 1.89.0
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: "0"
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install Rust 1.89.0
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Cache cargo downloads and build output
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.cargo/registry/index/
+            ~/.cargo/registry/cache/
+            ~/.cargo/git/db/
+            src-tauri/target/
+          key: ${{ runner.os }}-cargo-1.89.0-${{ hashFiles('src-tauri/Cargo.lock') }}
+          restore-keys: |
+            ${{ runner.os }}-cargo-1.89.0-
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Build the pages (the Rust crate embeds dist)
+        run: npm run build
+
+      - name: Page tests
+        run: npm test
+
+      - name: Svelte checks
+        run: npm run check
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked

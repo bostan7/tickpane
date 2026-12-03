@@ -1,7 +1,7 @@
 //! The engine run against stand-in sources (`source::fake`) on Tauri's mock
 //! runtime: no window, no network, and secrets in memory only.
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
@@ -2892,4 +2892,336 @@ fn a_shown_set_is_kept_in_order_once_each_and_never_empty() {
     // An engine started with a default not shown sends new tasks to the first shown.
     let rig = shown_rig("start-default", &[SourceKind::Notion, SourceKind::GoogleTasks], SourceKind::Todoist, &[], quick());
     assert_eq!((rig.engine().shown(), rig.engine().default_kind()), (vec![SourceKind::Notion, SourceKind::GoogleTasks], SourceKind::Notion));
+}
+
+#[test]
+fn while_an_update_takes_over_ticks_and_adds_are_refused_until_it_is_called_off() {
+    let rig = rig("leaving", SourceKind::Todoist, &[SourceKind::Todoist]);
+    rig.todoist.put(fake::task("1", "Call dentist"));
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.cycle(app).await;
+        // updates.rs: the setup is about to take over, and the program ends with it.
+        engine.set_leaving(true);
+        let ticked = engine.complete(app, Some(SourceKind::Todoist), "1".into());
+        assert!(ticked.unwrap_err().contains("installing an update"));
+        let added = engine.add_with(app, None, "Buy milk".into(), None, None, None, Vec::new()).await;
+        assert!(added.unwrap_err().contains("installing an update"));
+        // Edits, moves, restores and discards too: none goes out to be cut off.
+        assert!(engine.update_many(app, Vec::new()).await.unwrap_err().contains("installing an update"));
+        assert!(engine.restore(app, Some(SourceKind::Todoist), "1".into()).await.unwrap_err().contains("installing an update"));
+        assert!(engine.discard_pending(app, Some(SourceKind::Todoist), "1").unwrap_err().contains("installing an update"));
+        assert!(rig.todoist.calls().iter().all(|call| !matches!(call, Call::Send { .. })), "nothing was sent");
+        // The setup did not start: taken again.
+        engine.set_leaving(false);
+        engine.complete(app, Some(SourceKind::Todoist), "1".into()).unwrap();
+    });
+}
+
+// ------------------------------------------- what happens while a source is hidden
+
+/// A switch to `kind` asked for from the page, while the test does something else.
+fn spawn_switch(app: &AppHandle<MockRuntime>, kind: SourceKind) -> tauri::async_runtime::JoinHandle<Result<bool, String>> {
+    let app = app.clone();
+    tauri::async_runtime::spawn(async move { app.state::<SyncEngine>().set_source(&app, kind).await })
+}
+
+/// From now on, as each request that makes changes at once (`send`) begins,
+/// the next of `ids` is ticked in `kind`: a task ticked while those ticked
+/// before it are on their way.
+fn tick_on_send(rig: &Rig, kind: SourceKind, ids: &[&str]) {
+    let app = rig.handle().clone();
+    let ids: Mutex<VecDeque<String>> = Mutex::new(ids.iter().map(|id| id.to_string()).collect());
+    rig.fake(kind).on_send(move || {
+        if let Some(id) = ids.lock().unwrap().pop_front() {
+            app.state::<SyncEngine>().complete(&app, Some(kind), id).unwrap();
+        }
+    });
+}
+
+/// The changes of each request that made changes at once (`send`), in order.
+fn sends(fake: &FakeSource) -> Vec<Vec<Change>> {
+    fake.calls()
+        .into_iter()
+        .filter_map(|call| match call {
+            Call::Send { changes } => Some(changes),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn a_change_that_joins_the_queue_while_a_hide_settles_holds_the_hide_back_and_stays_in_memory_and_in_its_file() {
+    let rig = rig("hide-queued-meanwhile", SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::Notion]);
+    rig.todoist.put(fake::task("1", "Call dentist"));
+    rig.notion.put(fake::task("n1", "Notion page"));
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.cycle(app).await;
+        // A rename on its way, held there. The connection drops under it, and
+        // is still down when the hide tries to send it.
+        let go_on = rig.todoist.hold(Op::Apply);
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        let rename = spawn_update(app, json!({ "id": "1", "content": "Call the dentist" }));
+        until("the rename to be on its way", || rig.todoist.holding() == 1).await;
+
+        // The switch: nothing waits and nothing is ticked yet, so it waits for
+        // the answer to the rename, which then joins the queue.
+        let switch = spawn_switch(app, SourceKind::Notion);
+        pause(100).await;
+        go_on.notify_one();
+        rename.await.unwrap().unwrap();
+        let refused = switch.await.unwrap().unwrap_err();
+        assert_eq!(refused, "1 change could not be sent to Todoist yet. Try again when Todoist can be reached, or discard them in the pending list.");
+
+        // Nothing has changed: Todoist is in use and the rename shows and
+        // waits, in memory and in its file.
+        assert_eq!(engine.active_kind(), SourceKind::Todoist);
+        assert!(engine.lane(SourceKind::Todoist).is_shown() && !engine.lane(SourceKind::Notion).is_shown());
+        assert_eq!(rig.shown(), ["Call the dentist"]);
+        let waiting: Vec<String> = engine.pending_items().into_iter().map(|item| item.label).collect();
+        assert_eq!(waiting, ["Rename “Call dentist”"]);
+        let file = store_queue(&rig);
+        assert_eq!(file.iter().map(|item| (item.word(), item.task_id())).collect::<Vec<_>>(), [("update", "1")]);
+        assert!(requests(&rig.notion).is_empty());
+
+        // Todoist answers again: the rename goes first, then the switch.
+        assert!(engine.set_source(app, SourceKind::Notion).await.unwrap());
+        assert_eq!(rig.todoist.open_task("1").unwrap().content, "Call the dentist");
+        assert!(!rig.queue(SourceKind::Todoist).exists());
+        assert_eq!(engine.active_kind(), SourceKind::Notion);
+    });
+}
+
+#[test]
+fn a_task_ticked_while_a_hide_sends_the_ticks_goes_out_before_the_source_is_hidden() {
+    let rig = rig_with("hide-ticked-meanwhile", SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::Notion], patient());
+    for (id, content) in [("t1", "Todoist task"), ("t2", "Ticked first"), ("t3", "Ticked meanwhile")] {
+        rig.todoist.put(fake::task(id, content));
+    }
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.cycle(app).await;
+        engine.complete(app, None, "t2".into()).unwrap();
+        // The other is ticked while the first is on its way.
+        tick_on_send(&rig, SourceKind::Todoist, &["t3"]);
+        assert!(engine.set_source(app, SourceKind::Notion).await.unwrap());
+
+        // Both went to Todoist, one request each, before it was left.
+        let sent = sends(&rig.todoist);
+        assert_eq!(sent.iter().map(|changes| closes(changes)).collect::<Vec<_>>(), [["t2"], ["t3"]]);
+        assert_eq!(rig.todoist.open_names(), ["Todoist task"]);
+        assert_eq!(engine.active_kind(), SourceKind::Notion);
+        // Its copy was saved without either.
+        let kept = store::load(&rig.cache(SourceKind::Todoist));
+        assert_eq!(kept.tasks.keys().collect::<Vec<_>>(), ["t1"]);
+    });
+}
+
+#[test]
+fn ticks_that_keep_coming_while_a_hide_sends_hold_it_back_after_a_few_rounds_and_nothing_changes() {
+    let rig = rig_with("hide-ticks-keep-coming", SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::Notion], patient());
+    for (id, content) in [("t1", "Todoist task"), ("t2", "One"), ("t3", "Two"), ("t4", "Three"), ("t5", "Four")] {
+        rig.todoist.put(fake::task(id, content));
+    }
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.cycle(app).await;
+        engine.complete(app, None, "t2".into()).unwrap();
+        // Another is ticked under each send.
+        tick_on_send(&rig, SourceKind::Todoist, &["t3", "t4", "t5"]);
+        let refused = engine.set_source(app, SourceKind::Notion).await.unwrap_err();
+        assert_eq!(refused, "1 ticked task could not be sent to Todoist yet. Try again when Todoist can be reached.");
+
+        // What was sent went through. The last one ticked is still ticked,
+        // with Undo on offer, and Todoist is still in use.
+        let sent = sends(&rig.todoist);
+        assert_eq!(sent.iter().map(|changes| closes(changes)).collect::<Vec<_>>(), [["t2"], ["t3"], ["t4"]]);
+        assert_eq!(engine.active_kind(), SourceKind::Todoist);
+        assert!(engine.lane(SourceKind::Todoist).is_shown() && !engine.lane(SourceKind::Notion).is_shown());
+        assert_eq!(engine.bundle().data.closing, [ClosingTask { id: "t5".into(), undoable: true }]);
+        assert_eq!(rig.shown(), ["Todoist task"]);
+        assert!(requests(&rig.notion).is_empty());
+
+        // Once nothing more comes, it goes too, and then the switch.
+        assert!(engine.set_source(app, SourceKind::Notion).await.unwrap());
+        assert_eq!(closes(&sends(&rig.todoist).concat()), ["t2", "t3", "t4", "t5"]);
+        assert_eq!(rig.todoist.open_names(), ["Todoist task"]);
+        assert_eq!(engine.active_kind(), SourceKind::Notion);
+    });
+}
+
+#[test]
+fn sending_the_ticked_tasks_at_once_keeps_one_ticked_while_they_were_on_their_way() {
+    let rig = connected_with("send-ticks-meanwhile", SourceKind::Todoist, &[("1", "Call dentist"), ("2", "Buy milk"), ("3", "Renew passport")], patient());
+    let (engine, app) = (rig.engine(), rig.handle());
+    let lane = engine.lane(SourceKind::Todoist);
+    run(async {
+        engine.complete(app, None, "1".into()).unwrap();
+        tick_on_send(&rig, SourceKind::Todoist, &["2"]);
+        assert_eq!(lane.send_waiting_closes().await, 0);
+
+        // The one sent is done with. The one ticked meanwhile is still
+        // ticked, with Undo on offer, for the next send.
+        assert_eq!(closes(&rig.todoist.sent_changes().concat()), ["1"]);
+        assert_eq!(engine.bundle().data.closing, [ClosingTask { id: "2".into(), undoable: true }]);
+        assert_eq!(rig.shown(), ["Renew passport"]);
+        assert!(rig.todoist.open_task("2").is_some());
+        // Undo still takes it back, and then nothing more is sent.
+        engine.undo_complete(app);
+        assert_eq!(rig.shown(), ["Buy milk", "Renew passport"]);
+        assert_eq!(lane.send_waiting_closes().await, 0);
+        assert_eq!(rig.todoist.sent_changes().len(), 1);
+    });
+}
+
+#[test]
+fn a_hide_with_nothing_happening_meanwhile_sends_what_it_always_sent() {
+    let rig = rig_with("hide-ordinary", SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::Notion], patient());
+    for (id, content) in [("t1", "Todoist task"), ("t2", "Ticked just now")] {
+        rig.todoist.put(fake::task(id, content));
+    }
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.cycle(app).await;
+        // A change that waits, and a task ticked a moment ago.
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.update(app, edit(json!({ "id": "t1", "content": "Renamed" }))).await.unwrap();
+        engine.complete(app, None, "t2".into()).unwrap();
+        let before = requests(&rig.todoist).len();
+        assert!(engine.set_source(app, SourceKind::Notion).await.unwrap());
+
+        // The queue with a sync, then the ticks on their own: two requests,
+        // as 0.19.0 sent them, and nothing else.
+        let calls = requests(&rig.todoist)[before..].to_vec();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(matches!(&calls[0], Call::Apply { changes, .. } if kinds_of(changes) == [("update", "t1".to_string())]), "{calls:?}");
+        assert!(matches!(&calls[1], Call::Send { changes } if closes(changes) == ["t2"]), "{calls:?}");
+        assert_eq!(rig.todoist.open_names(), ["Renamed"]);
+        assert!(!rig.queue(SourceKind::Todoist).exists());
+        let kept = store::load(&rig.cache(SourceKind::Todoist));
+        assert_eq!(kept.tasks.values().map(|task| task.content.as_str()).collect::<Vec<_>>(), ["Renamed"]);
+        assert_eq!(engine.active_kind(), SourceKind::Notion);
+        let hidden = engine.lane(SourceKind::Todoist).bundle();
+        assert!(!engine.lane(SourceKind::Todoist).is_shown());
+        assert!(hidden.data.closing.is_empty() && hidden.status.pending == 0 && !hidden.status.has_snapshot);
+    });
+}
+
+#[test]
+fn a_task_ticked_while_another_notion_database_is_put_in_use_goes_to_the_one_in_use_first() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{OnceLock, Weak};
+
+    use crate::notion::client::script::{self, Script};
+    use crate::notion::client::{Method, Reply, Transport};
+    use crate::source::notion::{DoneMapping, NotionMapping, NotionSource, PropertyRef};
+    use crate::source::Fut;
+
+    /// Notion's stand-in, with `probe` called as each request begins.
+    struct Probed {
+        script: Script,
+        probe: Box<dyn Fn(Method, &str) + Send + Sync>,
+    }
+
+    impl Transport for Probed {
+        fn send<'a>(&'a self, token: &'a str, method: Method, path: &'a str, body: Option<&'a Value>) -> Fut<'a, Result<Reply, ApiError>> {
+            (self.probe)(method, path);
+            self.script.send(token, method, path, body)
+        }
+    }
+
+    let schema = |data_source: &str| {
+        json!({
+            "object": "data_source", "id": data_source, "title": [{ "plain_text": "Tasks" }],
+            "parent": { "type": "database_id", "database_id": format!("db-{data_source}") },
+            "properties": {
+                "Name": { "id": "title", "name": "Name", "type": "title", "title": {} },
+                "Due": { "id": "d", "name": "Due", "type": "date", "date": {} },
+                "Done": { "id": "x", "name": "Done", "type": "checkbox", "checkbox": {} }
+            }
+        })
+    };
+    let done_page = |id: &str, name: &str| {
+        json!({
+            "object": "page", "id": id, "in_trash": false,
+            "properties": {
+                "Name": { "id": "title", "type": "title", "title": [{ "plain_text": name }] },
+                "Due": { "id": "d", "type": "date", "date": null },
+                "Done": { "id": "x", "type": "checkbox", "checkbox": true }
+            }
+        })
+    };
+    let property = |id: &str, name: &str| PropertyRef { id: id.into(), name: name.into() };
+    let mapping = |data_source: &str| NotionMapping {
+        data_source_id: data_source.into(),
+        database_id: format!("db-{data_source}"),
+        database_name: "Tasks".into(),
+        title: property("title", "Name"),
+        date: property("d", "Due"),
+        done: DoneMapping::Checkbox { property: property("x", "Done") },
+        priority: None,
+        project: None,
+        tags: None,
+    };
+
+    // The database in use as each page is changed; and, as the first is,
+    // the second is ticked.
+    let app_cell: Arc<OnceLock<AppHandle<MockRuntime>>> = Arc::default();
+    let notion_cell: Arc<OnceLock<Weak<NotionSource>>> = Arc::default();
+    let in_use: Arc<Mutex<Vec<(String, String)>>> = Arc::default();
+    let probe = {
+        let (app_cell, notion_cell, in_use, ticked) = (app_cell.clone(), notion_cell.clone(), in_use.clone(), AtomicBool::new(false));
+        move |method: Method, path: &str| {
+            if method != Method::Patch {
+                return;
+            }
+            let notion = notion_cell.get().and_then(Weak::upgrade);
+            let database = notion.and_then(|notion| notion.mapping()).map(|mapping| mapping.data_source_id).unwrap_or_default();
+            in_use.lock().unwrap().push((path.to_string(), database));
+            if path == "pages/p1" && !ticked.swap(true, Ordering::SeqCst) {
+                let app = app_cell.get().unwrap();
+                app.state::<SyncEngine>().complete(app, Some(SourceKind::Notion), "p2".into()).unwrap();
+            }
+        }
+    };
+    let answers = Script::new()
+        .on(Method::Get, "data_sources/ds2", vec![script::ok(schema("ds2"))])
+        .on(Method::Patch, "pages/p1", vec![script::ok(done_page("p1", "Page"))])
+        .on(Method::Patch, "pages/p2", vec![script::ok(done_page("p2", "Another page"))]);
+    let transport = Arc::new(Probed { script: answers, probe: Box::new(probe) });
+
+    let dir = std::env::temp_dir().join(format!("tickpane-engine-{}-notion-ticked-meanwhile", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let cache = dir.join(SourceKind::Notion.cache_file());
+    let secrets = Arc::new(MemoryStore::default());
+    secrets.put(entry(SourceKind::Notion), NOTION_SECRET);
+    let notion = Arc::new(NotionSource::with_transport(Some(mapping("ds1")), transport, script::QUICK));
+    notion_cell.set(Arc::downgrade(&notion)).unwrap();
+    let sources = Sources::with_notion(Arc::new(FakeSource::new(SourceKind::Todoist, TODOIST_SECRET)), notion.clone());
+    let mut copy = Snapshot::default();
+    let pages = vec![fake::task("p1", "Page"), fake::task("p2", "Another page")];
+    copy.apply(SyncDelta { sync_token: "notion1|full=1".into(), full_sync: true, tasks: pages, ..SyncDelta::default() }, 100);
+    store::save(&cache, &copy).unwrap();
+
+    let app = mock_app();
+    app.manage(SyncEngine::with_parts(sources, secrets, Arc::new(MemoryStore::default()), true, dir.clone(), &[SourceKind::Notion], SourceKind::Notion, None, patient()));
+    app_cell.set(app.handle().clone()).unwrap();
+    let (engine, handle) = (app.state::<SyncEngine>(), app.handle());
+    run(async {
+        engine.complete(handle, None, "p1".into()).unwrap();
+        engine.set_notion_mapping(handle, mapping("ds2")).await.unwrap();
+
+        // Both pages were completed in the database they are in, the second
+        // ticked while the first was on its way; then the other database was
+        // put in use.
+        let changed = in_use.lock().unwrap().clone();
+        assert_eq!(changed, [("pages/p1".to_string(), "ds1".to_string()), ("pages/p2".to_string(), "ds1".to_string())]);
+        assert_eq!(notion.mapping(), Some(mapping("ds2")));
+        assert!(engine.bundle().data.closing.is_empty());
+        assert!(engine.bundle().data.snapshot.tasks.is_empty());
+        assert!(!cache.exists());
+    });
+    let _ = fs::remove_dir_all(&dir);
 }

@@ -4,35 +4,36 @@
 
 ## Building from source
 
-Requirements: Windows 11, Node 20 or newer, Rust (stable, MSVC toolchain), the
-Microsoft C++ Build Tools and the WebView2 runtime. Tauri is held at 2.11 (the
+Requirements: Windows 11, Node 24 with npm, Rust 1.89 (MSVC toolchain), the
+Microsoft C++ Build Tools (with a Windows SDK) and the WebView2 runtime. Tauri is held at 2.11 (the
 `tauri` crate and the npm packages `@tauri-apps/api` and `@tauri-apps/cli`
 together).
 
 ```
-npm install
+npm ci
 npm run tauri dev
 ```
 
 To build the installer:
 
 ```
-npm run tauri build
+npx tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_0.19.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_1.0.0_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
 
 ```
-npm run tauri build -- --no-bundle
+npx tauri build --no-bundle
 ```
 
-The version number is in three files that move together: `package.json`,
+The version number is in five places that move together: `package.json`,
 `src-tauri/Cargo.toml` (shown in the settings screen) and
 `src-tauri/tauri.conf.json` (used by Setup to tell an update from a
-reinstall), and in the root entries of the two lock files.
+reinstall), and the root entries of `package-lock.json` and
+`src-tauri/Cargo.lock`.
 
 ### The installer
 
@@ -115,6 +116,13 @@ the top.
   paging, a sign-in that Microsoft ends, a refused permission, and events
   that are declined or cancelled.
 - `mock-microsoft-check.mjs` tests the Microsoft stand-in itself.
+- `mock-updates.mjs` is a mock update server: it serves a `latest.json` and a
+  setup file the way GitHub's release does, so the update check and the
+  install can be tried without GitHub. A debug build never contacts GitHub; it
+  checks only against the address in `TICKPANE_UPDATE_BASE` (and takes the
+  public half of a throwaway test key from `TICKPANE_UPDATE_PUBKEY`).
+  `tools\rig.ps1 start` starts it and passes both. `mock-updates-check.mjs`
+  tests the mock itself.
 - All four stand-ins have two controls for the offline queue:
   `/control/offline?on=1` makes every request fail as if the network were down
   (`on=0` ends it), and `/control/fail?mode=lost` (Google: `api=tasks&mode=lost`)
@@ -128,7 +136,8 @@ the top.
 - `rig.ps1` starts and stops a whole test setup for this checkout: `start`
   (with `-Build` to build first, `-Demo` for the demo tasks, `-NoCopy` for the
   stand-ins only) picks free ports, starts the four stand-ins and this
-  checkout's debug build wired to them, and writes `.tickpane-test\rig.json`;
+  checkout's debug build wired to them (and to the mock update server,
+  `TICKPANE_UPDATE_BASE`), and writes `.tickpane-test\rig.json`;
   `status`, `env` (the port and address lines for your own shell), `identity`
   (the test identity, below), `build`, and `stop` (`-Clean` also removes the
   identity's mock entries and folders).
@@ -159,11 +168,28 @@ the top.
   stand-ins' addresses built into its program (`TICKPANE_BUILT_IN_API_BASE`,
   `TICKPANE_BUILT_IN_NOTION_API_BASE`, `TICKPANE_BUILT_IN_GOOGLE_API_BASE` and
   `TICKPANE_BUILT_IN_MICROSOFT_API_BASE`, which only debug builds read), so a copy it installs uses the stand-ins
-  however it is started. `-Build` makes two versions (0.19.0 and 0.19.1); without
-  switches it installs into a folder of its own over a copy run from another
-  folder, starts the installed copy as Windows would at sign-in, updates it
-  without being told the folder, tries the startup entry in each state and
-  uninstalls; `-Gui` also clicks through the pages, found with UI Automation. It checks first that it cannot reach the real Tickpane, and
+  however it is started. Its updates go only to `tools/mock-updates.mjs` on a
+  fixed port of this PC (`TICKPANE_BUILT_IN_UPDATE_BASE`), checked with the
+  public half of a throwaway test key (`TICKPANE_BUILT_IN_UPDATE_PUBKEY`).
+  `-Build` makes that key pair in the git-ignored `.installer-test` folder with
+  a random password kept in memory, makes two versions (1.0.0 and 1.0.1, the
+  second signed for the updater as a release is, plus a signed decoy file) and
+  deletes the private key when it is done; `-BuildPrevious` builds the version
+  the user has installed (0.19.0) from its commit. Without switches it installs
+  into a folder of its own over a copy run from another folder, starts the
+  installed copy as Windows would at sign-in, updates it without being told the
+  folder, tries the startup entry in each state, uninstalls and updates from
+  0.19.0. Then the updates: with 1.0.0 installed in a folder whose path has
+  spaces, the app refuses a setup with another file's signature, a signature
+  made for another version, a download outside the mock and a downgrade, then
+  updates itself to 1.0.1 through Settings' "Install and restart" (a passive
+  setup with `/UPDATE` that starts it again), and the 1.0.1 setup is run with
+  `/S /UPDATE` and `/P /UPDATE` by hand: each time the startup entry and
+  Windows' note about it stay exactly as they were (on, switched off in Task
+  Manager, or absent), and so do the folder, the settings and the cache. A
+  passive setup shows a progress window, so those steps run only once the PC
+  has been unused for a minute and are skipped otherwise. `-Gui` also clicks
+  through the pages, found with UI Automation. It checks first that it cannot reach the real Tickpane, and
   afterwards that the real entries are as they were, and removes what it made
   (`-Cleanup` does only that).
 
@@ -222,6 +248,112 @@ owner asks. The first to finish merges first; the other merges `main` into its
 branch, runs its tests again and rebuilds its setup file before it is tested. A
 single piece of work goes straight onto `main`. Never run two copies with the
 same identity at once.
+
+## Continuous integration
+
+`.github/workflows/ci.yml` runs on every push to `main` and on every pull
+request, on a Windows runner. It installs with `npm ci`, then runs `npm test`,
+`npm run check` and `cargo test` in `src-tauri` (and the tests of the scripts in
+`tools`). It builds nothing that is published and uses no secret, so it runs
+for pull requests from forks too. A pull request should be green before it is
+merged.
+
+## Release builds and path remapping
+
+A release build should not carry the names of the folders it was built in, such
+as a user folder. Two settings in `src-tauri/tauri.conf.json` take care of it:
+
+- `beforeBuildCommand` and `beforeDevCommand` first run
+  `node tools/remap-config.mjs build` (or `dev`). It writes
+  `src-tauri/target/tickpane-remap.toml`, a cargo config file. For a release
+  build (`tauri build` without `--debug`) the file holds
+  `[build] rustflags` with `--remap-path-prefix` for the cargo folder
+  (`CARGO_HOME`, by default `%USERPROFILE%\.cargo`), the rustup folder
+  (`RUSTUP_HOME`, by default `%USERPROFILE%\.rustup`) and the user's profile
+  folder, which become `/cargo`, `/rustup` and `/home`. The paths are read
+  from the environment at build time, so nothing in the repository names a
+  user folder. For `tauri build --debug` and `tauri dev` the file holds no
+  flags, so those builds keep sharing their cache with `cargo test` and
+  `tools\rig.ps1 build`.
+- `build.runner` is `cargo` with `--config target/tickpane-remap.toml`, so the
+  Tauri CLI runs `cargo build --config target/tickpane-remap.toml …` (or
+  `cargo run …` for `tauri dev`) in `src-tauri`. Cargo itself stays the CLI's
+  direct child, so `tauri dev` can stop and restart the app as usual.
+
+`RUSTFLAGS` or `CARGO_ENCODED_RUSTFLAGS` in the environment take the place of
+config-file rustflags in cargo. If either is set, a release build is not
+remapped (`remap-config.mjs` prints a warning). Leave them unset for release
+builds. Cargo stops with an error if the file is missing; every
+`tauri build` and `tauri dev` writes it again first (also after `cargo clean`).
+Plain `cargo build` and `cargo test` do not read it.
+
+To check a release build, run
+
+```
+node tools/scan-build.mjs src-tauri\target\release\tickpane.exe
+```
+
+It counts the values of the user's profile folder and Windows user name in the
+file (as UTF-8 and UTF-16, ignoring case) and prints only the counts. Both must
+be 0; any hit makes it exit with code 1. The release workflow runs the same
+check on the program it builds.
+
+## Cutting a release
+
+1. Bump the version in the five places (see above) and add the version's
+   section to `CHANGELOG.md`, dated the day you tag
+   (`## [1.0.0] - 2026-12-03`). The release workflow stops at a section
+   without a date, such as `## [1.0.0] - Unreleased`.
+2. Run the tests, and `/tickpane-verify` if you use Claude Code.
+3. Commit, then tag and push:
+
+   ```
+   git tag v1.0.0
+   git push origin main v1.0.0
+   ```
+
+4. The release workflow (`.github/workflows/release.yml`) starts on the tag. It
+   builds the setup file, signs the updater artifact with the update key,
+   writes `latest.json`, and makes a **draft** release with the setup file, its
+   signature, `latest.json` and `SHA256SUMS.txt` attached.
+5. Open the draft on GitHub, check it (the files, the notes, the version), and
+   publish it. Only a published release is "latest", so updates reach users
+   only when you publish. Until then, installed copies see nothing. They also
+   see nothing while the repository is private: they ask GitHub without
+   signing in, and GitHub answers 404 for a private repository's releases.
+
+If something is wrong, delete the draft and the tag, fix it and tag again.
+Never edit a published release's setup file: copies that downloaded it would
+fail the signature check.
+
+### The update signing key (once)
+
+Updates are signed. You make the key pair once, on your own PC, and keep it.
+
+1. Make the key pair:
+
+   ```powershell
+   npx tauri signer generate -w "$env:USERPROFILE\.tauri\tickpane.key"
+   ```
+
+   Set a password when it asks. This writes two files: `tickpane.key` (the
+   private key) and `tickpane.key.pub` (the public key).
+2. Keep `tickpane.key` and its password safe, and back them up somewhere else.
+   If you lose them, installed copies can never accept an update again, and
+   everyone has to install the next version by hand. Never commit them, paste
+   them in an issue or put them in a log.
+3. In the GitHub repository, open Settings → Secrets and variables → Actions
+   and add two repository secrets: `TAURI_SIGNING_PRIVATE_KEY` (the whole
+   content of `tickpane.key`) and `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`.
+4. Put the content of `tickpane.key.pub` in `src-tauri/tauri.conf.json`, as
+   `plugins.updater.pubkey`, and commit it. The public key is meant to be
+   public.
+
+Without the public key in `tauri.conf.json`, a release build refuses to check
+for updates ("built without the update key"), and without the secrets the
+release workflow stops. The release workflow turns on the updater artifacts
+itself (through `src-tauri/tauri.release.json`); a plain `npx tauri build` on
+your PC makes only the setup file.
 
 ## How the desktop pinning works
 

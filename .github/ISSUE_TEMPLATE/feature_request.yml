@@ -1,0 +1,48 @@
+name: Feature request
+description: Suggest an idea for Tickpane.
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the idea. Tickpane is a small, one-person project, so a short note on the problem you want solved helps more than a design.
+  - type: textarea
+    id: problem
+    attributes:
+      label: What are you trying to do?
+      description: Describe the problem or the day-to-day situation, not only the solution.
+    validations:
+      required: true
+  - type: textarea
+    id: idea
+    attributes:
+      label: What would you like Tickpane to do?
+    validations:
+      required: true
+  - type: dropdown
+    id: sources
+    attributes:
+      label: Which task source does this concern?
+      multiple: true
+      options:
+        - All of them
+        - On this PC (Markdown notes)
+        - Todoist
+        - Notion
+        - Google Tasks
+        - Microsoft To Do
+        - Google Calendar
+        - Outlook Calendar
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Anything you do now instead (optional)
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before you send
+      options:
+        - label: I looked through the open issues and the docs, and did not find this already.
+          required: true
+        - label: This issue has no tokens, secrets or private task text.
+          required: true

@@ -10,6 +10,7 @@
 //! lane keeps the ids its service gives.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -43,7 +44,14 @@ pub struct SyncEngine {
     sources: Arc<Sources>,
     /// A test run against stand-ins: their credential entries are used.
     mock: bool,
+    /// An update's setup is about to take over (updates.rs): ticks, adds,
+    /// edits, moves, restores and discards are refused, since the program
+    /// ends without sending them.
+    leaving: AtomicBool,
 }
+
+/// What a change to the tasks made while an update's setup takes over is told.
+const LEAVING: &str = "Tickpane is installing an update. Do it again once Tickpane has started again.";
 
 /// A shown set as it is kept: each source once, in `SourceKind::ALL` order,
 /// never empty (`default` alone, when nothing is given), and the default
@@ -116,7 +124,22 @@ impl SyncEngine {
             let query = filter_query.clone().filter(|_| filtering == Some(kind));
             Arc::new(Lane::new(kind, sources.clone(), secrets.clone(), local.clone(), mock, cache_dir.clone(), timings, shown.contains(&kind), query))
         });
-        SyncEngine { lanes, shown: Mutex::new(Shown { kinds: shown, default }), changing: tokio::sync::Mutex::new(()), sources, mock }
+        SyncEngine { lanes, shown: Mutex::new(Shown { kinds: shown, default }), changing: tokio::sync::Mutex::new(()), sources, mock, leaving: AtomicBool::new(false) }
+    }
+
+    /// From now on, ticks and adds are refused (an update's setup is about to
+    /// take over), or, with false, taken again (it did not start).
+    pub fn set_leaving(&self, on: bool) {
+        self.leaving.store(on, SeqCst);
+    }
+
+    /// Refuses a change to the tasks while an update's setup takes over: one
+    /// on its way when the program ends would be lost.
+    fn not_leaving(&self) -> Result<(), String> {
+        if self.leaving.load(SeqCst) {
+            return Err(LEAVING.into());
+        }
+        Ok(())
     }
 
     fn held(&self) -> MutexGuard<'_, Shown> {
@@ -295,6 +318,9 @@ impl SyncEngine {
     /// Hides a task as done; its source is told a few seconds later, unless
     /// `undo_complete` comes first.
     pub fn complete<R: Runtime>(&self, app: &AppHandle<R>, source: Option<SourceKind>, id: String) -> Result<(), String> {
+        if self.leaving.load(SeqCst) {
+            return Err(LEAVING.into());
+        }
         self.route(source, Some(&id))?.complete(app, id)
     }
 
@@ -309,6 +335,7 @@ impl SyncEngine {
     /// source is refused before anything is sent: Tickpane never moves a
     /// task between sources.
     pub async fn update<R: Runtime>(&self, app: &AppHandle<R>, edit: TaskEdit) -> Result<(), String> {
+        self.not_leaving()?;
         let lane = self.route(edit.source, Some(&edit.id))?.clone();
         if let Some(reason) = self.move_across(&lane, &edit) {
             return Err(format!("Not changed. {reason}"));
@@ -333,6 +360,7 @@ impl SyncEngine {
     /// were not changed, each with the reason; the error is for when nothing
     /// could be tried at all.
     pub async fn update_many<R: Runtime>(&self, app: &AppHandle<R>, edits: Vec<TaskEdit>) -> Result<Vec<Unchanged>, String> {
+        self.not_leaving()?;
         if edits.is_empty() {
             // Answered by the default source, as one source always answered it.
             let lane = self.default_lane().clone();
@@ -405,6 +433,9 @@ impl SyncEngine {
         priority: Option<u8>,
         labels: Vec<String>,
     ) -> Result<Option<Task>, String> {
+        if self.leaving.load(SeqCst) {
+            return Err(LEAVING.into());
+        }
         let lane = self.route(Some(source.unwrap_or_else(|| self.default_kind())), None)?.clone();
         lane.add_with(app, text, due, project_id, priority, labels).await
     }
@@ -417,6 +448,7 @@ impl SyncEngine {
 
     /// Takes a completion back, in its source.
     pub async fn restore<R: Runtime>(&self, app: &AppHandle<R>, source: Option<SourceKind>, key: String) -> Result<(), String> {
+        self.not_leaving()?;
         let lane = self.route(source, Some(&key))?.clone();
         lane.restore(app, key).await
     }
@@ -441,6 +473,7 @@ impl SyncEngine {
 
     /// Drops one waiting change, of its source.
     pub fn discard_pending<R: Runtime>(&self, app: &AppHandle<R>, source: Option<SourceKind>, id: &str) -> Result<(), String> {
+        self.not_leaving()?;
         self.route(source, Some(id))?.discard_pending(app, id)
     }
 

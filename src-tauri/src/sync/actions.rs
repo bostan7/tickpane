@@ -312,6 +312,11 @@ impl Closings {
         open.map(|closing| (closing.task_id.clone(), closing.change.clone())).collect()
     }
 
+    /// How many ticked tasks the source has not confirmed as done.
+    pub(super) fn unconfirmed_count(&self) -> usize {
+        self.0.iter().filter(|closing| closing.stage != Stage::Confirmed).count()
+    }
+
     pub(super) fn clear(&mut self) {
         self.0.clear();
     }
@@ -747,30 +752,36 @@ impl Lane {
                 self.refresh();
                 Ok(added)
             }
-            Err(error) if queue::passes(&error) && self.holds(&session) => {
-                let data = {
-                    let mut inner = self.lock();
-                    // Nor any task an add made while this one was on its way.
-                    let mut known = known;
-                    for id in &inner.added {
-                        if !known.contains(id) {
-                            known.push(id.clone());
-                        }
-                    }
-                    known.sort();
-                    let mut item = Queued::add(&key, task, first_try).ordered(seq).knowing(known);
-                    item.failed(sentence(&error.describe(session.kind)), first_try);
-                    // The request may have arrived without its answer coming back.
-                    item.uncertain = true;
-                    inner.queue_blocked = true;
-                    Lane::enqueue(&mut inner, vec![item], Some(&error));
-                    task_data(&inner)
-                };
-                let temporary = temporary_in(&data, &key);
-                self.queued_after_failure(app, data);
-                Ok(temporary)
-            }
             Err(error) => {
+                // It may get through later: it joins the queue, in the same
+                // step as the look that its tasks are still on show, so that
+                // it cannot join the queue of tasks that have just left.
+                let mut waiting = None;
+                if queue::passes(&error) {
+                    let mut inner = self.lock();
+                    if inner.holds(&session) {
+                        // Nor any task an add made while this one was on its way.
+                        let mut known = known;
+                        for id in &inner.added {
+                            if !known.contains(id) {
+                                known.push(id.clone());
+                            }
+                        }
+                        known.sort();
+                        let mut item = Queued::add(&key, task, first_try).ordered(seq).knowing(known);
+                        item.failed(sentence(&error.describe(session.kind)), first_try);
+                        // The request may have arrived without its answer coming back.
+                        item.uncertain = true;
+                        inner.queue_blocked = true;
+                        Lane::enqueue(&mut inner, vec![item], Some(&error));
+                        waiting = Some(task_data(&inner));
+                    }
+                }
+                if let Some(data) = waiting {
+                    let temporary = temporary_in(&data, &key);
+                    self.queued_after_failure(app, data);
+                    return Ok(temporary);
+                }
                 match &error {
                     ApiError::Unauthorized => self.token_rejected(app, &session),
                     ApiError::Setup(message) => self.setup_needed(app, &session, message),
@@ -810,7 +821,8 @@ impl Lane {
     /// Tells the source at once about every ticked task it has not confirmed,
     /// and gives up after a few seconds. Returns how many ticked tasks could
     /// not be sent; they are kept, ticked, for another attempt. One the
-    /// source refused counts as sent: the source has had its say.
+    /// source refused counts as sent: the source has had its say. A task
+    /// ticked while they are on their way stays ticked, for the next send.
     pub(super) async fn send_waiting_closes(&self) -> usize {
         let (session, pending) = {
             let inner = self.lock();
@@ -833,6 +845,9 @@ impl Lane {
                 }
                 let now = now_ms();
                 for (task_id, change) in &pending {
+                    // Done with, whatever the answer. Only the ones sent: one
+                    // ticked meanwhile is still to be sent.
+                    inner.closing.finish(change.id());
                     if refused.contains_key(change.id()) {
                         continue;
                     }
@@ -846,7 +861,6 @@ impl Lane {
                         inner.snapshot.remove_tree(task_id);
                     }
                 }
-                inner.closing.clear();
                 0
             }
             Ok(Err(error)) => {

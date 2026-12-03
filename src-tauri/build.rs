@@ -9,6 +9,10 @@ fn main() {
     println!("cargo:rerun-if-env-changed=TICKPANE_BUILT_IN_NOTION_API_BASE");
     println!("cargo:rerun-if-env-changed=TICKPANE_BUILT_IN_GOOGLE_API_BASE");
     println!("cargo:rerun-if-env-changed=TICKPANE_BUILT_IN_MICROSOFT_API_BASE");
+    // The same for a stand-in for GitHub's release downloads, and the public
+    // half of a test key for its updates (src/updates.rs).
+    println!("cargo:rerun-if-env-changed=TICKPANE_BUILT_IN_UPDATE_BASE");
+    println!("cargo:rerun-if-env-changed=TICKPANE_BUILT_IN_UPDATE_PUBKEY");
     // A debug build's test identity (src/identity.rs), the same for every
     // build of this checkout unless TICKPANE_TEST_IDENTITY says otherwise.
     println!("cargo:rerun-if-env-changed=TICKPANE_TEST_IDENTITY");

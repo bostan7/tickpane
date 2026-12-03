@@ -21,6 +21,7 @@ use crate::calendar::CalendarEngine;
 use crate::settings::{Settings, View};
 use crate::skins;
 use crate::sync::SyncEngine;
+use crate::updates::Updates;
 use crate::{diagnostics, geometry, identity, registry, reminders::Reminders};
 
 const WINDOWS_KEY: &str = r"SOFTWARE\Microsoft\Windows NT\CurrentVersion";
@@ -45,6 +46,7 @@ pub fn diagnostics_report(app: AppHandle) -> String {
             chosen: settings.google.calendars.len(),
         },
         reminders: app.state::<Reminders>().diagnostics(),
+        updates: app.state::<Updates>().diagnostics(now),
         monitors: geometry::monitors()
             .iter()
             .map(|monitor| MonitorFact {
@@ -79,6 +81,8 @@ struct Facts {
     engine: Value,
     calendar: CalendarFacts,
     reminders: Value,
+    /// The update checks (`Updates::diagnostics`).
+    updates: Value,
     monitors: Vec<MonitorFact>,
     recent: Vec<String>,
     /// The Markdown source's counts (`MarkdownSource::report`).
@@ -118,6 +122,9 @@ fn render(facts: &Facts) -> String {
 
     heading(&mut out, "Reminders");
     out.push_str(&reminders_text(&facts.reminders));
+
+    heading(&mut out, "Updates");
+    out.push_str(&updates_text(&facts.updates));
 
     heading(&mut out, "Monitors");
     out.push_str(&monitors_text(&facts.monitors));
@@ -294,6 +301,26 @@ fn reminders_text(reminders: &Value) -> String {
     out
 }
 
+/// The update checks: on or off, whether this copy can check and why not,
+/// when a check last got an answer, the last error and the version found.
+/// The sentences are Tickpane's own, with no address or key in them.
+fn updates_text(updates: &Value) -> String {
+    let mut out = String::new();
+    line(&mut out, "Check automatically", yes_no(updates["automatic"].as_bool().unwrap_or(false)));
+    let can = if updates["canCheck"].as_bool().unwrap_or(false) {
+        "yes".to_string()
+    } else {
+        format!("no ({})", updates["cannotCheckReason"].as_str().unwrap_or("unknown"))
+    };
+    line(&mut out, "Can check", &can);
+    line(&mut out, "Against the mock update server", yes_no(updates["mock"].as_bool().unwrap_or(false)));
+    line(&mut out, "Phase", updates["phase"].as_str().unwrap_or("unknown"));
+    line(&mut out, "Last checked", &ago(updates["checkedMinutesAgo"].as_u64()));
+    line(&mut out, "Last error", updates["lastError"].as_str().unwrap_or("none"));
+    line(&mut out, "Version found", updates["found"].as_str().unwrap_or("none"));
+    out
+}
+
 fn monitors_text(monitors: &[MonitorFact]) -> String {
     let mut out = String::new();
     line(&mut out, "Count", &monitors.len().to_string());
@@ -451,6 +478,10 @@ mod tests {
             engine: made_up_hub(),
             calendar: CalendarFacts { state: "ok".into(), events: 12, read_minutes_ago: Some(3), chosen: 2 },
             reminders: json!({ "enabled": true, "leadMinutes": 5, "scheduled": 4, "snoozed": 1, "note": null }),
+            updates: json!({
+                "automatic": true, "canCheck": true, "cannotCheckReason": null, "mock": false, "phase": "idle",
+                "checkedMinutesAgo": 90, "lastError": "Could not reach GitHub to check for updates.", "found": "1.0.1"
+            }),
             monitors: vec![
                 MonitorFact { width: 2560, height: 1440, scale_percent: 150, primary: true },
                 MonitorFact { width: 1920, height: 1080, scale_percent: 100, primary: false },
@@ -589,6 +620,28 @@ mod tests {
         assert!(text.contains("Skin: default"), "{text}");
         assert!(text.contains("Width: default"), "{text}");
         assert!(text.ends_with("none\n"), "{text}");
+    }
+
+    #[test]
+    fn the_update_checks_are_reported_plainly() {
+        let text = render(&made_up_facts());
+        assert!(
+            text.contains(concat!(
+                "== Updates ==\nCheck automatically: yes\nCan check: yes\nAgainst the mock update server: no\nPhase: idle\n",
+                "Last checked: 90 min ago\nLast error: Could not reach GitHub to check for updates.\nVersion found: 1.0.1\n"
+            )),
+            "{text}"
+        );
+        let mut facts = made_up_facts();
+        facts.updates = json!({
+            "automatic": false, "canCheck": false,
+            "cannotCheckReason": "This copy was built without Tickpane's update key, so it does not check for updates.",
+            "mock": false, "phase": "idle", "checkedMinutesAgo": null, "lastError": null, "found": null
+        });
+        let text = render(&facts);
+        assert!(text.contains("Check automatically: no\nCan check: no (This copy was built without Tickpane's update key, so it does not check for updates.)\n"), "{text}");
+        assert!(text.contains("Last checked: never\nLast error: none\nVersion found: none\n"), "{text}");
+        assert!(!text.contains("://"), "{text}");
     }
 
     #[test]

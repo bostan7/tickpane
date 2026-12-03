@@ -397,6 +397,33 @@ fn a_file_that_changed_after_the_preview_is_refused() {
 }
 
 #[test]
+fn the_update_check_switch_is_exported_restored_and_previewed_like_the_other_switches() {
+    // Off in the settings: the export says so, and reading it back over
+    // settings with it on turns it off again, and says so in the preview.
+    let off = Settings { check_for_updates: false, ..Settings::default() };
+    let document = export_document(&off, Vec::new(), SystemTime::now());
+    assert_eq!(document["settings"]["checkForUpdates"], false);
+    let checked = read_untrusted(&serde_json::to_vec(&document).unwrap()).unwrap();
+    let current = Settings::default();
+    assert!(!checked.merged(&current).check_for_updates);
+    let shown = preview_of(&current, &checked);
+    let line = change(&shown, "Check for updates automatically").expect("a line for the switch");
+    assert_eq!((line.from.as_str(), line.to.as_str()), ("on", "off"));
+    // The same file over settings that have it off changes nothing about it.
+    assert!(change(&preview_of(&off, &checked), "Check for updates automatically").is_none());
+
+    // A backup from before it (no key) leaves it as it is.
+    let old = read(json!({ "locked": true }), json!([]));
+    assert!(!old.merged(&off).check_for_updates);
+    assert!(old.merged(&current).check_for_updates);
+    assert!(old.ignored.is_empty());
+    // One that is not a switch is listed and left as it is.
+    let odd = read(json!({ "checkForUpdates": "off" }), json!([]));
+    assert_eq!(odd.ignored, ["Check for updates automatically"]);
+    assert!(odd.merged(&current).check_for_updates);
+}
+
+#[test]
 fn an_export_holds_no_token_client_or_secret() {
     // The only top-level fields a settings file, and so a backup, has. A new
     // field must be added here on purpose, which is the moment to ask
@@ -404,7 +431,7 @@ fn an_export_holds_no_token_client_or_secret() {
     let allowed = [
         "locked", "visible", "geometry", "placements", "view", "collapsedGroups", "hotkey", "peekHotkey", "opacity", "textSize",
         "compact", "reminders", "reminderLead", "morningSummary", "morningSummaryMinutes", "skin", "source", "shownSources", "notion",
-        "google", "microsoft", "markdown", "parseAddText",
+        "google", "microsoft", "markdown", "parseAddText", "checkForUpdates",
     ];
     let document = export_document(&custom(), Vec::new(), SystemTime::now());
     let fields: BTreeSet<&str> = document["settings"].as_object().unwrap().keys().map(String::as_str).collect();

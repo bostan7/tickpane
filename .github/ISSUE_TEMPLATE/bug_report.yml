@@ -1,0 +1,66 @@
+name: Bug report
+description: Something in Tickpane does not work as it should.
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thank you for the report. Please do not put tokens, client secrets or private task text in this form. For a security problem, do not use this form: see [SECURITY.md](https://github.com/bostan7/tickpane/security/policy).
+  - type: input
+    id: version
+    attributes:
+      label: Tickpane version
+      description: Settings shows it, for example 1.0.0.
+    validations:
+      required: true
+  - type: input
+    id: windows
+    attributes:
+      label: Windows version
+      description: For example Windows 11 24H2. Press Win+R, type winver, and press Enter to see it.
+    validations:
+      required: true
+  - type: dropdown
+    id: sources
+    attributes:
+      label: Which task source or sources are you using?
+      multiple: true
+      options:
+        - On this PC (Markdown notes)
+        - Todoist
+        - Notion
+        - Google Tasks
+        - Microsoft To Do
+        - Google Calendar
+        - Outlook Calendar
+    validations:
+      required: true
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ...
+        2. ...
+    validations:
+      required: true
+  - type: textarea
+    id: happened
+    attributes:
+      label: What happened, and what did you expect?
+    validations:
+      required: true
+  - type: textarea
+    id: diagnostics
+    attributes:
+      label: Diagnostics (optional)
+      description: |
+        In Settings, press "Copy diagnostics" and paste the result here. It holds no task names or secrets, but read it first and remove anything private.
+      render: text
+  - type: checkboxes
+    id: confirm
+    attributes:
+      label: Before you send
+      options:
+        - label: I removed tokens, secrets and private task text.
+          required: true

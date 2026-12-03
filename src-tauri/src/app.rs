@@ -30,6 +30,7 @@ use crate::source::{self, SourceInfo, SourceKind};
 use crate::summary::Summary;
 use crate::sync::SyncEngine;
 use crate::tray::TrayHandles;
+use crate::updates::Updates;
 use crate::win::{self, RawHwnd};
 
 pub const WIDGET_LABEL: &str = "widget";
@@ -38,6 +39,10 @@ const UI_STATE_EVENT: &str = "ui-state";
 const REVEAL_TASK_EVENT: &str = "reveal-task";
 /// Tells every page the skin has changed, with what to apply (`SkinLook`).
 const SKIN_CHANGED_EVENT: &str = "skin-changed";
+/// Tells an open settings page to take the section to scroll to (`take_settings_focus`).
+const SETTINGS_FOCUS_EVENT: &str = "settings-focus";
+/// The tray icon's id, as tray.rs gives it when it builds the icon.
+const TRAY_ID: &str = "tickpane";
 
 /// How many tasks are due, as the widget's page counts them for its Today
 /// view, how many were completed today, and how many changes wait to be sent.
@@ -83,6 +88,10 @@ pub struct AppState {
     /// A hash of the backup file last previewed, so that applying refuses a
     /// file that changed after the user saw what it would do.
     backup_hash: Mutex<Option<[u8; 32]>>,
+    /// The section the settings page should scroll to when it next asks
+    /// (`take_settings_focus`), such as "updates" after a click on the
+    /// notice of an update.
+    settings_focus: Mutex<Option<String>>,
 }
 
 impl AppState {
@@ -103,6 +112,7 @@ impl AppState {
             counts: Mutex::new(None),
             layout: Mutex::new(None),
             backup_hash: Mutex::new(None),
+            settings_focus: Mutex::new(None),
         }
     }
 
@@ -511,6 +521,9 @@ pub fn restore_backup(app: &AppHandle, restore: Restore) -> Vec<String> {
     if old.parse_add_text != new.parse_add_text {
         update(app, |settings| settings.parse_add_text = new.parse_add_text);
     }
+    if old.check_for_updates != new.check_for_updates {
+        set_check_for_updates(app, new.check_for_updates);
+    }
     if moved {
         // Lay the widget out again as for new monitors, so that the place
         // kept in the backup for the monitors there are now wins.
@@ -893,6 +906,63 @@ pub fn set_markdown_options(app: &AppHandle, options: MarkdownOptions) -> Result
 pub fn set_parse_add_text(app: &AppHandle, on: bool) {
     update(app, |settings| settings.parse_add_text = on);
     broadcast(app);
+}
+
+/// Switches the automatic update checks on or off: kept, and handed to the
+/// updates' thread, which tells the pages (`update-state`).
+pub fn set_check_for_updates(app: &AppHandle, on: bool) {
+    update(app, |settings| settings.check_for_updates = on);
+    if let Some(updates) = app.try_state::<Updates>() {
+        updates.set_automatic(app, on);
+    }
+}
+
+/// Opens the settings window scrolled to `section` ("updates"): the page
+/// takes it when it mounts (`take_settings_focus`), and a page that is open
+/// already is told with `settings-focus` to take it now.
+pub fn open_settings_at(app: &AppHandle, section: &str) {
+    *held(&app.state::<AppState>().settings_focus) = Some(section.to_string());
+    if app.get_webview_window(settings_window::LABEL).is_some() {
+        if let Err(error) = app.emit_to(settings_window::LABEL, SETTINGS_FOCUS_EVENT, section) {
+            eprintln!("could not tell the settings page where to scroll: {error}");
+        }
+    }
+    open_settings(app);
+}
+
+/// The section the settings page was asked to show, once: a second call says none.
+pub fn take_settings_focus(app: &AppHandle) -> Option<String> {
+    held(&app.state::<AppState>().settings_focus).take()
+}
+
+/// What has to be done before the program ends, on Quit, at the end of a
+/// Windows session and before an update's setup takes over: tasks ticked in
+/// the last few seconds, still waiting out their Undo window, join the queue
+/// files first and then go out, every shown source at once; each shown
+/// source's cache is written; and the reminders note until when they could
+/// be shown, so that what comes due after this counts as missed. It blocks
+/// until the ticked tasks are sent (or fail), so it must not run inside the
+/// async runtime.
+pub fn finish_work(app: &AppHandle) {
+    if let Some(engine) = app.try_state::<SyncEngine>() {
+        engine.finish_closes();
+        engine.flush();
+    }
+    if let Some(reminders) = app.try_state::<Reminders>() {
+        reminders.flush();
+    }
+}
+
+/// Takes the tray icon out of the notification area, or puts it back. An
+/// update's setup is started just before the program ends without running
+/// its usual clean-up, which would leave a dead icon there until the pointer
+/// passes over it; a setup that could not be started puts the icon back.
+pub fn set_tray_icon_shown(app: &AppHandle, shown: bool) {
+    if let Some(tray) = app.tray_by_id(TRAY_ID) {
+        if let Err(error) = tray.set_visible(shown) {
+            eprintln!("could not {} the tray icon: {error}", if shown { "show" } else { "hide" });
+        }
+    }
 }
 
 /// The Notion mapping kept in the settings.

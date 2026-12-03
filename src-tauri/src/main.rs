@@ -38,6 +38,7 @@ mod sync;
 mod toasts;
 mod todoist;
 mod tray;
+mod updates;
 mod win;
 
 use std::sync::Arc;
@@ -856,6 +857,14 @@ fn settings_close(app: AppHandle) {
     settings_window::close(&app);
 }
 
+/// The section the settings page should scroll into view, once: "updates"
+/// after a click on the notice of an update, else none. The page asks when it
+/// mounts and when it gets `settings-focus`.
+#[tauri::command]
+fn take_settings_focus(app: AppHandle) -> Option<String> {
+    app::take_settings_focus(&app)
+}
+
 /// The user has read that the settings file could not be used.
 #[tauri::command]
 fn dismiss_settings_problem(app: AppHandle) {
@@ -945,6 +954,9 @@ fn main() {
             let quit = args.iter().any(|arg| arg == QUIT_SWITCH);
             let _ = app.run_on_main_thread(move || if quit { app::quit(&handle) } else { app::set_visible(&handle, true) });
         }))
+        // Updates (updates.rs), driven from Rust alone: the pages call
+        // Tickpane's own commands, and no `updater:` permission is granted.
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             get_ui_state,
             set_locked,
@@ -1031,6 +1043,7 @@ fn main() {
             open_settings,
             settings_ready,
             settings_close,
+            take_settings_focus,
             dismiss_settings_problem,
             skin_look,
             list_skins,
@@ -1048,7 +1061,11 @@ fn main() {
             backup::apply_backup,
             focus::get_focus,
             focus::set_focus,
-            focus::focus_timer
+            focus::focus_timer,
+            updates::get_update_state,
+            updates::set_check_for_updates,
+            updates::check_for_update,
+            updates::install_update
         ])
         .setup(|app| setup(app.handle()))
         .on_window_event(|window, event| {
@@ -1080,17 +1097,9 @@ fn main() {
             // it to return before it ends the program.
             RunEvent::Exit => {
                 diagnostics::info("app", "exit");
-                if let Some(engine) = app.try_state::<SyncEngine>() {
-                    // Tasks ticked in the last few seconds are still waiting out their
-                    // Undo window: they join the queue files first, then go out, every
-                    // shown source at once.
-                    engine.finish_closes();
-                    engine.flush();
-                }
-                // Until when reminders could be shown: what comes due after this was missed.
-                if let Some(reminders) = app.try_state::<Reminders>() {
-                    reminders.flush();
-                }
+                // Ticked tasks sent, caches written, the reminders' note kept:
+                // the same work an update does before its setup takes over.
+                app::finish_work(app);
                 // At the end of a Windows session this event comes from inside
                 // the message that announces it, and the event loop is left
                 // unable to go on: its next event would stop the program with
@@ -1172,6 +1181,7 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     let locked = loaded.settings.locked;
     let (reminders_on, reminder_lead) = (loaded.settings.reminders, loaded.settings.reminder_lead);
     let (summary_on, summary_minutes) = (loaded.settings.morning_summary, loaded.settings.morning_summary_minutes);
+    let check_for_updates = loaded.settings.check_for_updates;
 
     // The Google sign-in, for Google Tasks and the calendar, kept in the same
     // Credential Manager the engine uses. Whatever it changes, the pages are told.
@@ -1247,6 +1257,9 @@ fn setup(app: &AppHandle) -> Result<(), Box<dyn std::error::Error>> {
     // The morning summary and the done history, beside the reminders: a mock run has its own.
     app.manage(summary::Summary::start(app, cache_dir.join("summary.json"), app_id.clone(), summary_on, summary_minutes));
     app.manage(history::History::start(app, cache_dir.join("done-history.json")));
+    // The update checks, the first a minute from now; `updates.json` is in the
+    // cache folder, so a mock run has its own.
+    app.manage(updates::Updates::start(app, &cache_dir, app_id.clone(), check_for_updates));
     app.manage(Reminders::start(app, cache_dir.join("reminders.json"), app_id, reminders_on, reminder_lead));
 
     // Created hidden; `desktop_pin` shows it once it is styled, placed and painted.

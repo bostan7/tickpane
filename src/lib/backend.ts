@@ -4,6 +4,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import type { ReminderEntry } from "./reminders";
 import type { DueInput, Project, Task, TaskData } from "./todoist";
+import type { UpdateState } from "./updates";
 import type { View } from "./views";
 
 export type PinMode = "desktop" | "fallback" | "disabled";
@@ -1012,6 +1013,14 @@ export const openSettings = () => invoke<void>("open_settings");
 export const settingsReady = () => invoke<void>("settings_ready");
 export const closeSettings = () => invoke<void>("settings_close");
 
+// Updates (src-tauri/src/updates.rs).
+export const getUpdateState = () => invoke<UpdateState>("get_update_state");
+export const setCheckForUpdates = (on: boolean) => invoke<UpdateState>("set_check_for_updates", { on });
+export const checkForUpdate = () => invoke<UpdateState>("check_for_update");
+export const installUpdate = () => invoke<void>("install_update");
+/** What the settings page should show first: "updates" scrolls to the Updates block. Said once. */
+export const takeSettingsFocus = () => invoke<string | null>("take_settings_focus");
+
 // The quick-add popup, for its own page.
 /** Hides the popup and gives the keyboard back to the window that had it. */
 export const closeQuickAdd = () => invoke<void>("quick_add_close");
@@ -1026,6 +1035,8 @@ const on =
     listen<T>(event, (message) => handler(message.payload));
 
 export const onUiState = on<UiState>("ui-state");
+export const onUpdateState = on<UpdateState>("update-state");
+export const onSettingsFocus = on<null>("settings-focus");
 // Each shown source sends its own `sync-status`, `tasks-data`, `filter-result`
 // and `done-today`, naming itself (`source`, or `sourceKind` for a done list);
 // src/lib/lanes.ts folds them into one lane per source. A `filter-result` of

@@ -86,6 +86,22 @@
   --preview-chip-text: var(--text-2);
   --preview-chip-gap: 4px;
 
+  /* Spacing in the settings window's Updates block: the gap between a line's
+     text and its control, a row's padding, the small gap under a name or
+     between controls, a card's and a button's padding, and a tag pill. */
+  --settings-gap: 12px;
+  --settings-row-padding: 6px 0;
+  --settings-space-xs: 3px;
+  --settings-space-s: 6px;
+  --settings-space-m: 8px;
+  --settings-heading-gap: 9px;
+  --settings-heading-padding: 5px;
+  --settings-card-padding: 10px 12px 12px;
+  --settings-button-padding: 5px 11px;
+  --settings-tag-padding: 1px 7px;
+  --settings-control-nudge: 1px;
+  --radius-pill: 999px;
+
   /* An opened task: the panel under it with the description, the subtasks
      and the link to the task source, and the links in the description. */
   --details-surface: rgba(0, 0, 0, 0.16);

@@ -73,6 +73,10 @@ const WAIT_FOR_TOKEN: Duration = Duration::from_secs(60 * 60);
 /// again, a property put back); a new mapping, a switch, a connect or a
 /// refresh wakes the loop sooner.
 const WAIT_FOR_SETUP: Duration = Duration::from_secs(5 * 60);
+/// How many times hiding a source (or putting another Notion database in
+/// use) sends what waits and what was ticked, when more came while it was
+/// on its way, before it gives up and nothing changes.
+const LEAVING_ROUNDS: u32 = 3;
 
 /// How long the engine waits for one thing or another. Tests make them short.
 #[derive(Clone, Copy, Debug)]
@@ -719,30 +723,22 @@ impl Lane {
     }
 
     /// Stops showing this source's tasks. The tasks ticked in the last few
-    /// seconds and the changes waiting go to the source first, and its cache
-    /// is saved; then it holds nothing. The error is a message for the user,
-    /// and then nothing has changed, as when ticked tasks could not be sent.
+    /// seconds and the changes waiting go to the source first, and so do any
+    /// ticked or made while those are on their way; its cache is saved; then
+    /// it holds nothing. The error is a message for the user, and then
+    /// nothing has changed, as when ticked tasks could not be sent.
     async fn hide<R: Runtime>(&self, app: &AppHandle<R>) -> Result<(), String> {
         let _accounts = self.accounts.lock().await;
-        // The changes waiting for it would wait unseen once it is hidden:
-        // they are sent first, or it stays.
-        self.empty_queue(app, self.kind).await?;
-        // They would be lost: rather not hide it yet.
-        let unsent = self.send_waiting_closes().await;
-        if unsent > 0 {
-            return Err(not_sent_yet(unsent, self.kind));
-        }
-        // A request may be answered just then; let it be folded in first.
-        let gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await.ok();
-        let mut kept = {
-            let mut inner = self.lock();
-            let kept = std::mem::take(&mut inner.snapshot);
-            let kept = (inner.token.is_some() && kept.is_loaded()).then_some(kept);
-            // The queue is empty by now (`empty_queue`).
-            inner.install(None, Snapshot::default(), Vec::new());
-            inner.shown = false;
-            kept
-        };
+        let (mut kept, gate) = self
+            .when_all_sent(app, |inner| {
+                let kept = std::mem::take(&mut inner.snapshot);
+                let kept = (inner.token.is_some() && kept.is_loaded()).then_some(kept);
+                // Nothing waits and nothing ticked is unconfirmed (`when_all_sent`).
+                inner.install(None, Snapshot::default(), Vec::new());
+                inner.shown = false;
+                kept
+            })
+            .await?;
         if let Some(kept) = &mut kept {
             // An answer that arrives from now on is dropped, and a change that
             // was on show but not confirmed may be in this copy. The first
@@ -753,6 +749,71 @@ impl Lane {
         }
         drop(gate);
         Ok(())
+    }
+
+    /// For hiding this source or putting another Notion database in use:
+    /// the changes waiting are sent first, then the tasks ticked in the last
+    /// few seconds. Then, with the gate held (as long as `settle_wait`
+    /// allows, so that a request answered just then is folded in first) and
+    /// under the lock, `then` runs on what the lane holds, but only when
+    /// nothing waits in the queue and nothing ticked is unconfirmed: a change
+    /// that joined the queue, or a task ticked, while the others were on their
+    /// way would otherwise leave with the tasks it is about. Each change that
+    /// joins the queue or is ticked does so under the lock, while the tasks
+    /// it was made for are on show (`Inner::holds`), so none can come between
+    /// that look and `then`. Should something have come, the round is made
+    /// again, at most `LEAVING_ROUNDS` times in all and not once the exit
+    /// timeout has passed since the first; then the error says what still
+    /// waits. That bound is looked at between rounds only: a round takes as
+    /// long as its own steps allow (sending the queue, then the ticked tasks,
+    /// each within its time-out, then up to `settle_wait` for the gate), so
+    /// the whole may last a few times the exit timeout, with the caller's
+    /// account lock held all along. On an error nothing has changed: the lane is shown, with its
+    /// queue (in memory and in its file) and its ticked tasks.
+    ///
+    /// Returns what `then` returned, and the gate, held for what is to be
+    /// done before an answer may be folded in again.
+    async fn when_all_sent<R: Runtime, T>(
+        &self,
+        app: &AppHandle<R>,
+        then: impl FnOnce(&mut Inner) -> T,
+    ) -> Result<(T, Option<tokio::sync::MutexGuard<'_, ()>>), String> {
+        let began = Instant::now();
+        let mut round = 0;
+        loop {
+            round += 1;
+            // The changes waiting would wait unseen once their tasks leave:
+            // they are sent first, or nothing changes.
+            self.empty_queue(app, self.kind).await?;
+            // They would be lost: rather change nothing yet.
+            let unsent = self.send_waiting_closes().await;
+            if unsent > 0 {
+                return Err(not_sent_yet(unsent, self.kind));
+            }
+            // A request may be answered just then; let it be folded in first.
+            let gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await.ok();
+            let (waiting, ticked) = {
+                let mut inner = self.lock();
+                let (waiting, ticked) = (inner.queue.len(), inner.closing.unconfirmed_count());
+                if waiting == 0 && ticked == 0 {
+                    return Ok((then(&mut inner), gate));
+                }
+                (waiting, ticked)
+            };
+            drop(gate);
+            if round >= LEAVING_ROUNDS || began.elapsed() >= self.timings.exit_timeout {
+                if waiting == 0 {
+                    return Err(not_sent_yet(ticked, self.kind));
+                }
+                // The file as the queue is now, should what joined it not be written down yet.
+                self.save_queue();
+                return Err(queue::not_sent_yet(waiting, self.kind));
+            }
+            diagnostics::info(
+                "sync",
+                &format!("{}: {waiting} change(s) joined the queue and {ticked} task(s) were ticked while the rest was sent; sending again", self.kind.name()),
+            );
+        }
     }
 
     /// Forgets this source's account. The token leaves Credential Manager and
@@ -843,8 +904,9 @@ impl Lane {
 
     /// Puts a Notion mapping in use, once the database as it is now has been
     /// found to fit it. Another database's tasks are not this one's, so its
-    /// copy goes, once the tasks ticked in it have been sent: when they cannot
-    /// be, nothing changes and the error says so. With Notion shown, a read
+    /// copy goes, once the changes waiting for it and the tasks ticked in it
+    /// have been sent, with any made while those are on their way: when they
+    /// cannot be, nothing changes and the error says so. With Notion shown, a read
     /// follows at once. (The Notion lane's.)
     async fn set_notion_mapping<R: Runtime>(&self, app: &AppHandle<R>, mapping: NotionMapping) -> Result<(), String> {
         let notion = self.sources.notion().ok_or(NOT_AVAILABLE)?;
@@ -854,34 +916,31 @@ impl Lane {
         let moved = notion.mapping().is_some_and(|old| old.data_source_id != mapping.data_source_id);
         let shown = self.is_shown();
         if moved && shown {
-            // What waits is about the pages of the database in use: sent first, or the change waits.
-            self.empty_queue(app, SourceKind::Notion).await?;
-            let unsent = self.send_waiting_closes().await;
-            if unsent > 0 {
-                return Err(not_sent_yet(unsent, SourceKind::Notion));
-            }
-        }
-        notion.set_mapping(Some(mapping));
-        if moved {
-            if shown {
-                let _gate = tokio::time::timeout(self.timings.settle_wait, self.sync_gate.lock()).await;
-                let (data, held_filter) = {
-                    let mut inner = self.lock();
+            // What waits, and what was ticked, is about the pages of the
+            // database in use: sent first, or the change waits. The other
+            // database is put in use in the same step as its tasks leave.
+            let ((data, held_filter), gate) = self
+                .when_all_sent(app, |inner| {
+                    notion.set_mapping(Some(mapping));
                     let held_filter = inner.holds_filter();
                     let token = inner.token.take();
-                    // The queue is empty by now (`empty_queue`).
-                    let queue = std::mem::take(&mut inner.queue);
-                    inner.install(token, Snapshot::default(), queue);
-                    (task_data(&inner), held_filter)
-                };
-                // Notion runs no filter, so this says nothing to the page
-                // about the filter answer of the source that runs one.
-                if held_filter {
-                    emit(app, FILTER_EVENT, Option::<FilterResult>::None);
-                }
-                emit(app, DATA_EVENT, data);
-                emit(app, DONE_EVENT, self.done_today());
+                    // Nothing waits and nothing ticked is unconfirmed (`when_all_sent`).
+                    inner.install(token, Snapshot::default(), Vec::new());
+                    (task_data(inner), held_filter)
+                })
+                .await?;
+            // Notion runs no filter, so this says nothing to the page
+            // about the filter answer of the source that runs one.
+            if held_filter {
+                emit(app, FILTER_EVENT, Option::<FilterResult>::None);
             }
+            emit(app, DATA_EVENT, data);
+            emit(app, DONE_EVENT, self.done_today());
+            drop(gate);
+        } else {
+            notion.set_mapping(Some(mapping));
+        }
+        if moved {
             if let Some(note) = self.forget_cache() {
                 eprintln!("{note}");
             }

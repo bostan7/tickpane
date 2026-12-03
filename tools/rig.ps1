@@ -17,6 +17,13 @@
 #                      addresses and the DevTools port in ITS environment only, and
 #                      writes .tickpane-test\rig.json (ports, PIDs, logs). -NoCopy starts
 #                      only the mocks. Prints the line `$env:CDP_PORT='...'` for the tools.
+#                      A sixth mock, the update server (tools\mock-updates.mjs), listens on
+#                      the block's first port + 8 (files in .tickpane-test\updates, made if
+#                      missing) and the copy gets TICKPANE_UPDATE_BASE=http://127.0.0.1:<that>;
+#                      if .tickpane-test\update-key\test.key.pub exists (the public half of a
+#                      throwaway test key, made by the tester) the copy also gets its text as
+#                      TICKPANE_UPDATE_PUBKEY. The rig never makes or reads private keys. The
+#                      update mock gets no proxy with -Proxy.
 #                      The copy also gets TICKPANE_MARKDOWN_ROOT=<checkout>\.tickpane-test\vaults
 #                      (folder created if missing): the only folder its Markdown source may
 #                      open. Make test vaults there with tools\make-test-vault.mjs.
@@ -59,6 +66,8 @@ $exe = Join-Path $root 'src-tauri\target\debug\tickpane.exe'
 $stateDir = Join-Path $root '.tickpane-test'
 $stateFile = Join-Path $stateDir 'rig.json'
 $vaultsDir = Join-Path $stateDir 'vaults'
+$updatesDir = Join-Path $stateDir 'updates'
+$updateKeyFile = Join-Path $stateDir 'update-key\test.key.pub'
 $rustBin = Join-Path $env:USERPROFILE '.rustup\toolchains\stable-x86_64-pc-windows-msvc\bin'
 $closed = 'http://127.0.0.1:9'
 
@@ -84,7 +93,7 @@ function Get-ExeIdentity([string]$path) {
     $psi.CreateNoWindow = $true
     $psi.RedirectStandardOutput = $true
     $psi.RedirectStandardError = $true
-    foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE', 'TICKPANE_MICROSOFT_API_BASE') { $psi.Environment[$v] = $closed }
+    foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE', 'TICKPANE_MICROSOFT_API_BASE', 'TICKPANE_UPDATE_BASE') { $psi.Environment[$v] = $closed }
     $p = [System.Diagnostics.Process]::Start($psi)
     $out = $p.StandardOutput.ReadToEndAsync()
     [void]$p.StandardError.ReadToEndAsync()
@@ -197,6 +206,7 @@ function Start-Rig {
     if (-not $NoCopy -and $copies.Count -gt 0) { Fail "a copy of this checkout's debug build already runs (PID $($copies[0].ProcessId)); run tools\rig.ps1 stop first." }
     New-Item -ItemType Directory -Force $stateDir | Out-Null
     New-Item -ItemType Directory -Force $vaultsDir | Out-Null
+    New-Item -ItemType Directory -Force $updatesDir | Out-Null
 
     $node = (Get-Command node -ErrorAction SilentlyContinue)
     if (-not $node) { Fail 'node is not on PATH; the mocks need it.' }
@@ -205,6 +215,7 @@ function Start-Rig {
         @{ key = 'notion'; file = 'mock-notion.mjs' }
         @{ key = 'google'; file = 'mock-google.mjs' }
         @{ key = 'microsoft'; file = 'mock-microsoft.mjs' }
+        @{ key = 'updates'; file = 'mock-updates.mjs' }
     )
     # Which of the five ports (todoist, notion, google, devtools, microsoft) each mock listens on.
     $portIndex = @{ todoist = 0; notion = 1; google = 2; microsoft = 4 }
@@ -220,7 +231,7 @@ function Start-Rig {
     $keepProxies = $false
     if ($Proxy -and $saved -and $saved.proxies -and [bool]$saved.demo -eq [bool]$Demo) {
         $keepProxies = $true
-        foreach ($m in $mocks) {
+        foreach ($m in ($mocks | Where-Object { $_.key -ne 'updates' })) {
             $pp = $saved.proxies.($m.key)
             if (-not $pp -or $pp.file -ne (Split-Path $Proxy -Leaf) -or -not (Test-MockAlive $pp.pid $pp.file) -or -not (Test-MockAlive $saved.mocks.($m.key).pid $m.file)) { $keepProxies = $false }
         }
@@ -247,6 +258,8 @@ function Start-Rig {
             $own = if ($key -eq 'devtools') { $savedDevtoolsHeld } else { $alive.ContainsKey($key) }
             if (-not $own -and -not (Test-PortFree $ports[$i])) { return $false }
         }
+        # The update mock's port, the block's first + 8.
+        if (-not $alive.ContainsKey('updates') -and -not (Test-PortFree ($ports[0] + 8))) { return $false }
         return $true
     }
     $ports = $null
@@ -279,18 +292,20 @@ function Start-Rig {
     if ($Proxy) { $state.proxies = [ordered]@{} }
     $i = 0
     foreach ($m in $mocks) {
-        $port = $ports[$portIndex[$m.key]]; $i++
-        $mockPort = if ($Proxy) { $port + 5 } else { $port }
+        $port = if ($m.key -eq 'updates') { $ports[0] + 8 } else { $ports[$portIndex[$m.key]] }; $i++
+        $mockPort = if ($Proxy -and $m.key -ne 'updates') { $port + 5 } else { $port }
         $out = Join-Path $stateDir "mock-$($m.key).out.log"; $err = Join-Path $stateDir "mock-$($m.key).err.log"
         if ($alive.ContainsKey($m.key)) { $procId = $alive[$m.key] }
         else {
-            $demoArg = if ($Demo) { ' demo' } else { '' }
+            $demoArg = if ($m.key -eq 'updates') { " ""$updatesDir""" } elseif ($Demo) { ' demo' } else { '' }
             # Started through WMI so that the mock does not inherit this shell's output pipe (which would hang a caller that reads it).
             $cmd = "cmd.exe /c `"`"$($node.Source)`" `"$(Join-Path $PSScriptRoot $m.file)`" $mockPort$demoArg > `"$out`" 2> `"$err`"`""
             $procId = Start-NodeChild $cmd "the $($m.key) mock" $err
         }
         $state.mocks[$m.key] = [ordered]@{ pid = $procId; port = $mockPort; file = $m.file; out = $out; err = $err }
-        if ($keepProxies) {
+        if ($m.key -eq 'updates') {
+            # The update mock has no proxy: it keeps its port (the block's first + 8) with or without -Proxy.
+        } elseif ($keepProxies) {
             $state.proxies[$m.key] = $saved.proxies.($m.key)
         } elseif ($Proxy) {
             $plog = Join-Path $stateDir "proxy-$($m.key).jsonl"; $perr = Join-Path $stateDir "proxy-$($m.key).err.log"
@@ -320,8 +335,11 @@ function Start-Rig {
             TICKPANE_GOOGLE_API_BASE = "http://127.0.0.1:$($ports[2])"
             TICKPANE_MICROSOFT_API_BASE = "http://127.0.0.1:$($ports[4])"
             WEBVIEW2_ADDITIONAL_BROWSER_ARGUMENTS = "--remote-debugging-port=$($ports[3])"
+            TICKPANE_UPDATE_BASE = "http://127.0.0.1:$($ports[0] + 8)"
             TICKPANE_MARKDOWN_ROOT = $vaultsDir
         }
+        # The throwaway test key's public half, if the tester made one (the rig never makes or reads private keys).
+        if (Test-Path -LiteralPath $updateKeyFile) { $copyEnv['TICKPANE_UPDATE_PUBKEY'] = (Get-Content -LiteralPath $updateKeyFile -Raw).Trim() }
         $before = @{}
         foreach ($k in $copyEnv.Keys) { $before[$k] = [Environment]::GetEnvironmentVariable($k); [Environment]::SetEnvironmentVariable($k, $copyEnv[$k]) }
         try {
@@ -349,6 +367,7 @@ function Start-Rig {
     "  notion mock   http://127.0.0.1:$($ports[1])"
     "  google mock   http://127.0.0.1:$($ports[2])"
     "  microsoft mock http://127.0.0.1:$($ports[4])"
+    "  update mock   http://127.0.0.1:$($ports[0] + 8)  (files in $updatesDir)"
     "  devtools      $($ports[3])$(if ($NoCopy) { ' (no copy started)' })"
     "  markdown root $vaultsDir$(if ($NoCopy) { ' (not passed: no copy started)' })"
     "  state file    $stateFile"
@@ -406,7 +425,8 @@ function Stop-Rig {
             $psi.Environment['TICKPANE_GOOGLE_API_BASE'] = "http://127.0.0.1:$($saved.ports.google)"
             # A rig.json from before the Microsoft mock has no port for it: the closed address.
             $psi.Environment['TICKPANE_MICROSOFT_API_BASE'] = if ($saved.ports.microsoft) { "http://127.0.0.1:$($saved.ports.microsoft)" } else { $closed }
-        } else { foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE', 'TICKPANE_MICROSOFT_API_BASE') { $psi.Environment[$v] = $closed } }
+            $psi.Environment['TICKPANE_UPDATE_BASE'] = "http://127.0.0.1:$($saved.ports.todoist + 8)"
+        } else { foreach ($v in 'TICKPANE_API_BASE', 'TICKPANE_NOTION_API_BASE', 'TICKPANE_GOOGLE_API_BASE', 'TICKPANE_MICROSOFT_API_BASE', 'TICKPANE_UPDATE_BASE') { $psi.Environment[$v] = $closed } }
         $q = [System.Diagnostics.Process]::Start($psi)
         if (-not $q.WaitForExit(10000)) { try { $q.Kill($true) } catch {} }
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
@@ -415,7 +435,7 @@ function Stop-Rig {
         'copy stopped'
     } else { 'no copy of this checkout is running' }
     if ($saved) {
-        foreach ($k in 'todoist', 'notion', 'google', 'microsoft') {
+        foreach ($k in 'todoist', 'notion', 'google', 'microsoft', 'updates') {
             $m = $saved.mocks.$k
             if ($m -and (Test-MockAlive $m.pid $m.file)) { Stop-Saved $m.pid $m.file; "$k mock stopped" }
         }
@@ -437,7 +457,7 @@ function Show-Status {
     $s = Read-State
     if (-not $s) { 'no rig state (tools\rig.ps1 start has not run in this checkout)'; return }
     "identity:  $($s.identity.name)    started: $($s.startedAt)"
-    foreach ($k in 'todoist', 'notion', 'google', 'microsoft') {
+    foreach ($k in 'todoist', 'notion', 'google', 'microsoft', 'updates') {
         $m = $s.mocks.$k
         if (-not $m) { "$($k.PadRight(9)) (not in this rig.json: it was written before this mock existed; run start)"; continue }
         "$($k.PadRight(9)) port $($m.port)  pid $($m.pid)  $(if (Test-MockAlive $m.pid $m.file) { 'alive' } else { 'not running' })"
@@ -465,6 +485,7 @@ switch ($Command) {
         "`$env:TICKPANE_NOTION_API_BASE='http://127.0.0.1:$($s.ports.notion)'"
         "`$env:TICKPANE_GOOGLE_API_BASE='http://127.0.0.1:$($s.ports.google)'"
         if ($s.ports.microsoft) { "`$env:TICKPANE_MICROSOFT_API_BASE='http://127.0.0.1:$($s.ports.microsoft)'" } else { "# no Microsoft mock in this rig.json; run tools\rig.ps1 start" }
+        "`$env:TICKPANE_UPDATE_BASE='http://127.0.0.1:$([int]$s.ports.todoist + 8)'"
         "`$env:TICKPANE_MARKDOWN_ROOT='$vaultsDir'"
     }
 }

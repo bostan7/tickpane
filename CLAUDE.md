@@ -39,13 +39,18 @@ brief.
   registration" and "Tickpane: Microsoft refresh token". Listing entry
   *names* with `cmdkey /list` is fine.
 - **Never start a debug build without `TICKPANE_API_BASE`,
-  `TICKPANE_NOTION_API_BASE`, `TICKPANE_GOOGLE_API_BASE` and
-  `TICKPANE_MICROSOFT_API_BASE`** pointing at the
+  `TICKPANE_NOTION_API_BASE`, `TICKPANE_GOOGLE_API_BASE`,
+  `TICKPANE_MICROSOFT_API_BASE` and `TICKPANE_UPDATE_BASE`** pointing at the
   mocks, and `TICKPANE_MARKDOWN_ROOT` pointing at `.tickpane-test\vaults`.
   With only some, the sources without a mock refuse every request, and a test
   run without the Markdown root refuses every notes folder (with it, every
   folder outside it). Start test copies only with `tools\rig.ps1 start`,
-  which picks this checkout's ports and passes all five.
+  which picks this checkout's ports and passes all six.
+- **Debug and test-identity builds never contact GitHub for updates.** Update
+  tests use `tools/mock-updates.mjs` only. A throwaway updater test key lives
+  only in the git-ignored `.tickpane-test` or `.installer-test` folder and is
+  deleted afterwards. Never generate, read or store the user's real updater
+  key, and never touch `%USERPROFILE%\.tauri`.
 - **Each checkout's debug build has a test identity of its own**
   (`src-tauri/src/identity.rs`, named by `build.rs`: `main`, or the worktree's
   folder name): identifier `com.bostan7.tickpane.test-<name>`, so its own data

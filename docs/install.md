@@ -4,8 +4,10 @@
 
 ## Installing
 
-Run the setup file, `Tickpane_0.19.0_x64-setup.exe`. It installs Tickpane for
-your Windows account only and does not need administrator rights.
+Download `Tickpane_1.0.0_x64-setup.exe` from the
+[releases page](https://github.com/bostan7/tickpane/releases/latest) and run it.
+It installs Tickpane for your Windows account only and does not need
+administrator rights.
 
 1. **Welcome.** The box **Start Tickpane with Windows** decides whether Windows
    starts Tickpane when you sign in. It is ticked, except when you are updating
@@ -43,7 +45,7 @@ they are not kept in the program's folder (see
 The setup file is not signed with a code-signing certificate. When it came from
 the internet (a download, an email attachment, a chat, a cloud folder), Windows
 SmartScreen may stop it with a blue window titled "Windows protected your PC".
-Click **More info**, check that the app is `Tickpane_0.19.0_x64-setup.exe` and
+Click **More info**, check that the app is `Tickpane_1.0.0_x64-setup.exe` and
 the publisher "Unknown publisher", and click **Run anyway**. Your browser may
 also ask before it keeps the download. A setup file you built on the same PC is
 not stopped.
@@ -55,7 +57,21 @@ there first, because it may not let you switch it back on.
 
 ### Updating
 
-Run the setup file of the newer version. After the first page, Setup finds the
+**From 1.0.0 on, Tickpane updates itself.** With **Check for updates
+automatically** on in Settings → Updates (it is on to begin with), Tickpane
+looks for a newer version when it starts and about once a day, and tells you
+with one quiet notification. Nothing is installed until you click **Install and
+restart** in Settings → Updates. Then Tickpane downloads the setup file, checks
+its signature, sends any task you ticked a moment before, and runs the setup in
+passive mode: a small window with a progress bar, no questions. Tickpane
+restarts by itself when it is done. Your start with Windows choice, your
+install folder, your settings, tasks and connections stay as they were. See
+[Updates](settings.md#updates) for the details and
+[PRIVACY.md](../PRIVACY.md#the-update-check) for what is sent.
+
+**By hand.** Installing over 0.19.0 or an older version still works as it did
+before, and so does installing a newer version over any other by running its
+setup file. Run the setup file of the newer version. After the first page, Setup finds the
 installed version and offers **Uninstall before installing** (chosen) or **Do
 not uninstall**. Both close Tickpane the way **Quit Tickpane** does and keep
 your settings, tasks and connections. The first opens Tickpane's
@@ -63,7 +79,7 @@ uninstaller; leave its box **Delete the application data** unticked, as it is,
 and press **Uninstall**, then **Close**, and Setup carries on in the same
 folder: the one you chose the first time, which the folder page suggests again.
 
-Setup can also run without its pages: `Tickpane_0.19.0_x64-setup.exe /S`
+Setup can also run without its pages: `Tickpane_1.0.0_x64-setup.exe /S`
 installs into the suggested folder, or the earlier one when updating; start
 with Windows follows the same rule as the box, and it makes no desktop
 shortcut (one made earlier stays). `/D=C:\Some\Folder` (last, without quotes)

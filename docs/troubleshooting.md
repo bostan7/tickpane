@@ -167,6 +167,33 @@ sign-in page again" while the sign-in waits, which opens it. A firewall prompt
 is not expected: the sign-in listens only on your own PC (127.0.0.1 for
 Google, localhost for Microsoft).
 
+### Updates
+
+**Check now says it cannot reach GitHub.** Tickpane could not get
+`github.com`. Check your internet connection, and that a firewall or a
+network that filters traffic lets Tickpane reach it. Try again later:
+GitHub itself may be down. Behind a proxy, Tickpane uses the proxy Windows is
+set to use (Settings → Network & internet → Proxy); if that is set up
+correctly and it still fails, copy the diagnostics (see below) into an issue.
+
+**It says the update's signature did not match.** Tickpane checks every
+update against a signature, and refused this one, so nothing was installed.
+Try **Check now** again in a while; a download that was cut short can cause it.
+If it keeps happening, do not install by hand from anywhere but the
+[releases page](https://github.com/bostan7/tickpane/releases/latest), and
+report it as described in [SECURITY.md](../SECURITY.md).
+
+**It says this copy was built without the update key.** A copy you built
+from source has no key to check updates with, so it never checks. Install the
+setup file from the releases page, or update by building the newer source.
+
+**I do not want it to check.** Switch off **Check for updates automatically**
+in Settings → Updates. **Check now** still works.
+
+**The update did not restart Tickpane.** Setup restarts it when it finishes.
+If it did not, start Tickpane from the Start menu; your settings and tasks are
+kept.
+
 ## Sending a useful report
 
 When you report a problem, press **Copy diagnostics** in the settings (under

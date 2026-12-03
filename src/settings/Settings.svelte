@@ -14,6 +14,7 @@
     getLanes,
     getUiState,
     glassNote,
+    onSettingsFocus,
     onSyncStatus,
     onUiState,
     setAutostart,
@@ -24,6 +25,7 @@
     setTextSize,
     setWidth,
     settingsReady,
+    takeSettingsFocus,
     testReminder,
     type Autostart,
     type UiState,
@@ -39,6 +41,7 @@
   import SourceSection from "./SourceSection.svelte";
   import Toggle from "./Toggle.svelte";
   import Troubleshooting from "./Troubleshooting.svelte";
+  import UpdatesSection from "./UpdatesSection.svelte";
 
   let ui = $state<UiState | null>(null);
   /** Each shown source's own sync state (and tasks, unused here), so that each card tells its own. Raw: lanes are tagged in place. */
@@ -50,6 +53,24 @@
   let autostartError = $state<string | null>(null);
   /** Why the glass is a solid colour for now, when Windows is the reason. */
   let glass = $state<string | null>(null);
+
+  /** The Updates block, for scrolling to it when a notification asked for it. */
+  let updates = $state<ReturnType<typeof UpdatesSection> | undefined>();
+  /** Set when the backend said "updates"; done once the block exists. */
+  let wantUpdates = $state(false);
+  $effect(() => {
+    if (wantUpdates && updates) {
+      wantUpdates = false;
+      updates.reveal();
+    }
+  });
+  const takeFocus = () =>
+    takeSettingsFocus().then(
+      (target) => {
+        if (target === "updates") wantUpdates = true;
+      },
+      (error) => console.error("could not read what to show first", error),
+    );
 
   /** A slider's own value while it is being dragged, so that it does not wait for the round trip. */
   let dragged = $state<{ opacity?: number; width?: number }>({});
@@ -116,6 +137,8 @@
       subscription.then((stop) => (disposed ? stop() : stops.push(stop)));
 
     keep(onUiState((next) => (ui = next)));
+    keep(onSettingsFocus(() => void takeFocus()));
+    void takeFocus();
     keep(onSyncStatus((payload) => (lanes = foldLane(lanes, { event: "sync-status", payload }, untrack(() => shownKinds(ui))))));
 
     Promise.all([getUiState(), getLanes()])
@@ -327,6 +350,8 @@
           <Toggle checked={startup.on} label="Start with Windows" disabled={autostart === null} onchange={(next) => void switchAutostart(next)} />
         </div>
       </section>
+
+      <UpdatesSection bind:this={updates} />
 
       <SourceSection {ui} {lanes} />
 

@@ -53,6 +53,7 @@ settings" in the taskbar.
   copy instead**; if the old copy is gone, Tickpane corrects the entry by
   itself the next time it starts.
 - **Day at a glance**: see [below](#day-at-a-glance).
+- **Updates**: see [Updates](#updates) below.
 - **Google**: the OAuth client ID and secret (**Save client**), the sign-in, and
   the calendars for the widget. Under **Sign in for** are **Google Tasks**,
   **Google Calendar** and, under Calendar, **Add and change events on my own
@@ -159,6 +160,49 @@ had that arrangement. If the monitor it was on is gone and it has no saved
 place for the new arrangement, it moves to the main monitor, keeping its
 corner. Quick add opens on the monitor you are working on, and the settings
 window opens beside the widget, on the widget's monitor.
+
+### Updates
+
+Under "Updates" Settings shows the version you have and whether a newer one
+is waiting. From 1.0.0 on Tickpane can update itself, but only when you say so.
+
+- **Check for updates automatically** is on to begin with. On, Tickpane looks
+  for a new version about a minute after it starts, then about once a day
+  while it runs, and never more than once an hour on its own. Off, it never
+  looks by itself.
+- **Check now** looks straight away, whether the switch is on or off. The
+  answer appears in Settings only: the version you have is the newest, or a
+  newer version is ready, or a sentence says why the check failed.
+- A status line under the buttons says when Tickpane last looked, and when a
+  check or an install failed, why.
+- When a check on its own finds a version you have not heard of, Tickpane
+  shows one quiet notification, "Tickpane 1.0.1 is ready to install" (with the
+  version it found), with no sound. Clicking it opens Settings at Updates.
+  Nothing changes until you act.
+- **Install and restart** appears when a newer version is found. Tickpane
+  downloads the setup file (the status line shows how far), checks its
+  signature, sends any task you ticked a moment before, and runs Setup in
+  passive mode, which shows a small progress window and asks nothing. Tickpane
+  restarts by itself when it is done. Your start with Windows choice, install
+  folder, settings, tasks and connections are kept. If anything goes wrong on
+  the way, Tickpane stays as it is, nothing is installed, and the status line
+  says why.
+- An update is only offered when it is newer than what you have, and only
+  installed when its signature, made with a key only the maintainer holds,
+  matches the file and the version it announces.
+
+**What is sent.** The check is a plain request to GitHub for the file
+`https://github.com/bostan7/tickpane/releases/latest/download/latest.json`;
+GitHub sees your IP address and the user agent `tauri-plugin-updater/2.12.0`,
+and nothing about you, your tasks or your accounts is sent. **Install and
+restart** downloads the setup file from the same release. Nothing else is
+contacted. See [PRIVACY.md](../PRIVACY.md#the-update-check).
+
+**Copies that do not check.** A copy built from source without the update key
+says "This copy was built without Tickpane's update key, so it does not check
+for updates" and has no working button. Test copies (debug builds) never
+contact GitHub; they can only check against a mock update server. If an update
+does not work, see [Troubleshooting](troubleshooting.md#updates).
 
 ### Back up and restore
 

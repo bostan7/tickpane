@@ -2,6 +2,9 @@
 
 [← Back to the README](../README.md)
 
+A shorter version of this page, written as a privacy policy, is
+[PRIVACY.md](../PRIVACY.md).
+
 ## Where your data is kept
 
 | What | Where |
@@ -21,6 +24,7 @@
 | The focus task (its id, its name as plain text, and which source it is from) and the focus timer (its state, the lengths last used) | `%LOCALAPPDATA%\com.bostan7.tickpane\focus.json` |
 | Whether today's morning summary was shown (a date only) | `%LOCALAPPDATA%\com.bostan7.tickpane\summary.json` |
 | The done history: for the last 14 days, the name of each task you completed (as plain text), its id, its project, the source and the time; for older days, only how many you completed that day, kept for up to two years | `%LOCALAPPDATA%\com.bostan7.tickpane\done-history.json` |
+| When Tickpane last looked for an update, and the last version it told you about (no personal data) | `%LOCALAPPDATA%\com.bostan7.tickpane\updates.json` |
 | The web view's own files | `%LOCALAPPDATA%\com.bostan7.tickpane\EBWebView` |
 | Start with Windows, while it is on | Registry, `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Run`, value "Tickpane"; Task Manager's note, when you switch it off there, under `...\Explorer\StartupApproved\Run` |
 | What Setup leaves for Windows and for the next Setup | `HKEY_CURRENT_USER\Software\Microsoft\Windows\CurrentVersion\Uninstall\Tickpane` (the entry in Installed apps) and `HKEY_CURRENT_USER\Software\Antonie Bostan\Tickpane` (the folder it installed into) |
@@ -41,7 +45,7 @@ that are connected on that PC, and a backup from an earlier version never
 changes them.
 
 Setup also makes the Start menu shortcut and, if you ticked it, the desktop
-one. Tickpane itself sends nothing anywhere but to the service you chose, Todoist, Notion, Google or Microsoft (Google's sign-in, Tasks and Calendar, and Microsoft's sign-in, To Do and Outlook Calendar, when you use them).
+one. Tickpane itself sends nothing anywhere but to the service you chose, Todoist, Notion, Google or Microsoft (Google's sign-in, Tasks and Calendar, and Microsoft's sign-in, To Do and Outlook Calendar, when you use them), and to GitHub when it looks for a new version (see [The update check](#the-update-check)). Its windows are drawn by Microsoft Edge WebView2, a part of Windows; the pages load nothing from the internet, but WebView2 itself, like Edge, may contact Microsoft on its own, for example to keep itself up to date.
 
 The log never holds a token, a secret, a task name, a note, a project or
 Notion name, or your user folder, and the diagnostics report you can copy in
@@ -49,6 +53,20 @@ the settings leaves them out too. Tickpane has no telemetry: it sends no
 usage data, no crash report and no log anywhere. A backup file never holds a
 token, a sign-in, the Google client ID and secret or the Microsoft
 app registration.
+
+### The update check
+
+With **Check for updates automatically** on (Settings → Updates; it is on to
+begin with), Tickpane asks GitHub for
+`https://github.com/bostan7/tickpane/releases/latest/download/latest.json` when
+it starts and about once a day. It is a plain GET request: GitHub sees your IP
+address and the user agent `tauri-plugin-updater/2.12.0`, and nothing about you,
+your tasks or your accounts is sent. When you click **Install and restart**,
+Tickpane downloads the setup file from the same release, and nothing else is
+contacted. Switch the check off in Settings → Updates (**Check now** still
+works). A copy built without the update key never checks, and test copies
+never contact GitHub. See [Updates](settings.md#updates) and the
+[privacy policy](../PRIVACY.md).
 
 ### Microsoft To Do and Outlook Calendar
 

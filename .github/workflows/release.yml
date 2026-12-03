@@ -1,0 +1,132 @@
+# Release: on a v* tag, build the NSIS setup and its updater signature, check
+# both, and upload the setup, its .sig, latest.json and SHA-256 sums to a
+# DRAFT release. Nothing is published: the draft is published by hand.
+#
+# Only a tag pushed by someone with write access starts this, so no fork code
+# runs here. The two signing secrets reach only the bundling step, which
+# compiles nothing: the program is built first, without them.
+name: Release
+
+on:
+  push:
+    tags: ["v*"]
+
+permissions: {}
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  release:
+    name: Build and draft the release
+    if: github.repository == 'bostan7/tickpane'
+    # The same pinned image as CI (see ci.yml for why this label).
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    defaults:
+      run:
+        shell: pwsh
+    env:
+      RUSTUP_TOOLCHAIN: 1.89.0
+      CARGO_TERM_COLOR: always
+      TAG: ${{ github.ref_name }}
+    # No build cache here on purpose: a release is built from scratch, so a
+    # cache written by another run cannot end up in a signed setup.
+    steps:
+      - name: Check out the tag
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          package-manager-cache: false
+
+      - name: Install Rust 1.89.0
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          rustup toolchain install 1.89.0 --profile minimal --no-self-update
+          rustc --version
+          cargo --version
+
+      - name: Install npm packages
+        run: npm ci
+
+      - name: Check the tag, the versions, the updater key and the CHANGELOG
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          node tools/release-check.mjs "$env:TAG" --notes-out "$env:RUNNER_TEMP/release-notes.md"
+          $version = $env:TAG.Substring(1)
+          "VERSION=$version" >> $env:GITHUB_ENV
+          "SETUP=src-tauri/target/release/bundle/nsis/Tickpane_${version}_x64-setup.exe" >> $env:GITHUB_ENV
+
+      - name: Build the pages (the Rust crate embeds dist)
+        run: npm run build
+
+      - name: Page tests
+        run: npm test
+
+      - name: Svelte checks
+        run: npm run check
+
+      - name: Rust tests
+        working-directory: src-tauri
+        run: cargo test --locked
+
+      # The release program. beforeBuildCommand runs tools/remap-config.mjs,
+      # which writes the --remap-path-prefix rustflags that build.runner hands
+      # to cargo, so the runner's user folder stays out of the program. No
+      # secrets here, and no RUSTFLAGS: it would take the place of those flags.
+      - name: Build the release program
+        run: npx tauri build --ci --no-bundle
+
+      # The NSIS setup and its .sig. Bundling compiles nothing; it signs the
+      # setup with the private key, binding the signature to the version.
+      - name: Bundle the setup and sign it for the updater
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: npx tauri bundle --ci --bundles nsis --config src-tauri/tauri.release.json
+
+      # A private key that does not match plugins.updater.pubkey only gets a
+      # warning from the bundler; this makes it fail the release instead.
+      - name: Check the updater signature against the key in tauri.conf.json
+        run: node tools/verify-update-sig.mjs "$env:SETUP" "$($env:SETUP).sig" --config src-tauri/tauri.conf.json --version "$env:VERSION"
+
+      - name: Scan the program for the user folder and user name
+        run: node tools/scan-build.mjs src-tauri/target/release/tickpane.exe
+
+      - name: Write latest.json
+        env:
+          REPO: ${{ github.repository }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $assets = New-Item -ItemType Directory -Force (Join-Path $env:RUNNER_TEMP "assets")
+          node tools/latest-json.mjs --version "$env:VERSION" --tag "$env:TAG" --repo "$env:REPO" `
+            --setup "$env:SETUP" --sig "$($env:SETUP).sig" --notes-file "$env:RUNNER_TEMP/release-notes.md" `
+            --out (Join-Path $assets "latest.json")
+
+      - name: Gather the assets and their SHA-256 sums
+        run: |
+          $assets = Join-Path $env:RUNNER_TEMP "assets"
+          Copy-Item -LiteralPath $env:SETUP, "$($env:SETUP).sig" -Destination $assets
+          $lines = Get-ChildItem -LiteralPath $assets -File | Sort-Object Name | ForEach-Object {
+            "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
+          }
+          [IO.File]::WriteAllText((Join-Path $assets "SHA256SUMS.txt"), (($lines -join "`n") + "`n"))
+          Get-Content (Join-Path $assets "SHA256SUMS.txt")
+
+      - name: Create the draft release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $true
+          $files = (Get-ChildItem -LiteralPath (Join-Path $env:RUNNER_TEMP "assets") -File).FullName
+          gh release create "$env:TAG" --draft --verify-tag --title "Tickpane $env:VERSION" `
+            --notes-file "$env:RUNNER_TEMP/release-notes.md" @files

@@ -161,6 +161,10 @@ pub struct Settings {
     /// Never in a backup (backup.rs).
     #[serde(deserialize_with = "on_unless_off")]
     pub source_chosen: bool,
+    /// Look for a new version of Tickpane about once a day (updates.rs); off,
+    /// only "Check now" in Settings does. A file from before it has it on.
+    #[serde(deserialize_with = "on_unless_off")]
+    pub check_for_updates: bool,
 }
 
 impl Settings {
@@ -369,6 +373,7 @@ impl Default for Settings {
             // The defaults stand in for an unreadable file too, which is an
             // existing install's; a first run is settled by `chosen_at_start`.
             source_chosen: true,
+            check_for_updates: true,
         }
     }
 }
@@ -981,6 +986,26 @@ mod tests {
         let worse: Settings = serde_json::from_str(r#"{"locked":true,"markdown":"nonsense"}"#).unwrap();
         assert!(worse.locked);
         assert_eq!(worse.markdown, MarkdownOptions::default());
+    }
+
+    #[test]
+    fn update_checks_are_on_by_default_and_only_false_turns_them_off() {
+        let read = |text: &str| serde_json::from_str::<Settings>(text).unwrap();
+        // What 0.19.0 and earlier wrote: nothing about it.
+        assert!(read(r#"{"locked":true,"parseAddText":false}"#).check_for_updates);
+        assert!(Settings::default().check_for_updates);
+        let off = read(r#"{"checkForUpdates":false}"#);
+        assert!(!off.check_for_updates);
+        // Written like the other switches, and read back.
+        let text = serde_json::to_value(&off).unwrap();
+        assert_eq!(text["checkForUpdates"], false);
+        assert!(!serde_json::from_value::<Settings>(text).unwrap().check_for_updates);
+        assert_eq!(serde_json::to_value(Settings::default()).unwrap()["checkForUpdates"], true);
+        // Anything but false, and the rest of the file stays.
+        for odd in [r#""no""#, "0", "null", "[]", "{}"] {
+            let settings = read(&format!(r#"{{"locked":true,"checkForUpdates":{odd}}}"#));
+            assert!(settings.check_for_updates && settings.locked, "{odd}");
+        }
     }
 
     #[test]

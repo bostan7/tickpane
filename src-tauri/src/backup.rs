@@ -178,7 +178,7 @@ pub enum SourcesIn {
 /// business, and folded groups are ids of the service's projects. The
 /// Markdown notes' folder is not in the settings at all (it is the source's
 /// secret); their options are.
-const FIELDS: [(&str, &str); 19] = [
+const FIELDS: [(&str, &str); 20] = [
     ("locked", "Locked"),
     ("geometry", "Place on screen"),
     ("placements", "Places for other monitors"),
@@ -198,6 +198,7 @@ const FIELDS: [(&str, &str); 19] = [
     ("microsoft", "Outlook calendars shown"),
     ("markdown", "Markdown notes options"),
     ("parseAddText", "Reading the add text"),
+    ("checkForUpdates", "Check for updates automatically"),
 ];
 /// Keys the file may hold that are read but never restored, without a word.
 /// `sourceChosen` (whether a first start has chosen where the tasks are kept)
@@ -402,7 +403,7 @@ fn rounded(value: &Value) -> Option<f64> {
 fn field_ok(key: &str, value: &Value) -> bool {
     let within = |lowest: f64, highest: f64| rounded(value).is_some_and(|number| (lowest..=highest).contains(&number));
     match key {
-        "locked" | "compact" | "reminders" | "morningSummary" | "parseAddText" => value.is_boolean(),
+        "locked" | "compact" | "reminders" | "morningSummary" | "parseAddText" | "checkForUpdates" => value.is_boolean(),
         // Every field there is of its kind, and the whole passes the checks Settings makes.
         "markdown" => value.as_object().is_some_and(|object| {
             let texts = ["inbox", "heading", "tagFilter"].iter().all(|key| object.get(*key).is_none_or(|text| text.as_str().is_some_and(|text| text.len() <= 500)));
@@ -576,6 +577,9 @@ impl Checked {
         if has("parseAddText") {
             next.parse_add_text = patch.parse_add_text;
         }
+        if has("checkForUpdates") {
+            next.check_for_updates = patch.check_for_updates;
+        }
         if let NotionIn::Valid(mapping) = &self.notion {
             next.notion.mapping = Some(mapping.clone());
         }
@@ -627,6 +631,7 @@ pub fn preview(current: &Settings, checked: &Checked, skins_dir: &Path, file: &s
     push("Outlook calendars shown", outlook_from, outlook_to);
     push("Locked", on_off(current.locked), on_off(next.locked));
     push("Reading the add text", on_off(current.parse_add_text), on_off(next.parse_add_text));
+    push("Check for updates automatically", on_off(current.check_for_updates), on_off(next.check_for_updates));
     push("Markdown notes options", markdown_text(&current.markdown), markdown_text(&next.markdown));
     match checked.sources_in(connected) {
         SourcesIn::Unchanged => {}

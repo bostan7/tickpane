@@ -514,13 +514,15 @@ pub struct SourceInfo {
 
 /// The addresses of the stand-ins a debug build was pointed at, one per
 /// service: Google's stands in for all of Google (Tasks, Calendar, sign-in),
-/// Microsoft's for all of Microsoft (To Do, Outlook Calendar, sign-in).
+/// Microsoft's for all of Microsoft (To Do, Outlook Calendar, sign-in), and
+/// the update server's for GitHub's release downloads (updates.rs).
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct MockAddresses {
     pub todoist: Option<String>,
     pub notion: Option<String>,
     pub google: Option<String>,
     pub microsoft: Option<String>,
+    pub update: Option<String>,
 }
 
 impl MockAddresses {
@@ -538,12 +540,15 @@ impl MockAddresses {
             notion: pick(option_env!("TICKPANE_BUILT_IN_NOTION_API_BASE"), std::env::var("TICKPANE_NOTION_API_BASE").ok()),
             google: pick(option_env!("TICKPANE_BUILT_IN_GOOGLE_API_BASE"), std::env::var("TICKPANE_GOOGLE_API_BASE").ok()),
             microsoft: pick(option_env!("TICKPANE_BUILT_IN_MICROSOFT_API_BASE"), std::env::var("TICKPANE_MICROSOFT_API_BASE").ok()),
+            update: pick(option_env!("TICKPANE_BUILT_IN_UPDATE_BASE"), std::env::var("TICKPANE_UPDATE_BASE").ok()),
         }
     }
 
-    /// A test run: any service has a stand-in.
+    /// A test run: any service has a stand-in. The update server's counts
+    /// too, so that a debug build given only that one still reaches no real
+    /// task service.
     pub fn any(&self) -> bool {
-        self.todoist.is_some() || self.notion.is_some() || self.google.is_some() || self.microsoft.is_some()
+        self.todoist.is_some() || self.notion.is_some() || self.google.is_some() || self.microsoft.is_some() || self.update.is_some()
     }
 
     /// Where a source's requests go: the real service outside a test run; in
@@ -690,6 +695,7 @@ mod tests {
             notion: Some("http://127.0.0.1:2".into()),
             google: Some("http://127.0.0.1:3".into()),
             microsoft: Some("http://127.0.0.1:4".into()),
+            update: Some("http://127.0.0.1:5".into()),
         };
         assert!(all.base(markdown, "https://example.com").is_err());
     }
@@ -800,14 +806,14 @@ mod tests {
 
     #[test]
     fn a_test_run_with_only_a_notion_stand_in_keeps_todoist_off_the_real_service() {
-        let only_notion = MockAddresses { todoist: None, notion: Some("http://127.0.0.1:8788".into()), google: None, microsoft: None };
+        let only_notion = MockAddresses { notion: Some("http://127.0.0.1:8788".into()), ..MockAddresses::default() };
         assert!(only_notion.any());
         assert_eq!(only_notion.base(SourceKind::Notion, "https://api.notion.com").unwrap(), "http://127.0.0.1:8788");
         assert_eq!(
             only_notion.base(SourceKind::Todoist, "https://api.todoist.com").unwrap_err(),
             "this test run has no mock address for Todoist"
         );
-        let only_todoist = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: None, google: None, microsoft: None };
+        let only_todoist = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), ..MockAddresses::default() };
         assert_eq!(only_todoist.base(SourceKind::Notion, "https://api.notion.com").unwrap_err(), "this test run has no mock address for Notion");
         // Not a test run: the real services.
         let none = MockAddresses::default();
@@ -818,7 +824,8 @@ mod tests {
     #[test]
     fn a_test_run_without_a_google_stand_in_keeps_google_off_the_real_service() {
         // A test run that set only the Todoist and Notion stand-ins.
-        let without_google = MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: Some("http://127.0.0.1:8788".into()), google: None, microsoft: None };
+        let without_google =
+            MockAddresses { todoist: Some("http://127.0.0.1:8787".into()), notion: Some("http://127.0.0.1:8788".into()), ..MockAddresses::default() };
         assert_eq!(
             without_google.base(SourceKind::GoogleTasks, "https://tasks.googleapis.com").unwrap_err(),
             "this test run has no mock address for Google"
@@ -830,6 +837,22 @@ mod tests {
         assert_eq!(only_google.base(SourceKind::GoogleTasks, "https://tasks.googleapis.com").unwrap(), "http://127.0.0.1:8789");
         assert_eq!(only_google.base(SourceKind::Todoist, "https://api.todoist.com").unwrap_err(), "this test run has no mock address for Todoist");
         assert_eq!(only_google.base(SourceKind::Notion, "https://api.notion.com").unwrap_err(), "this test run has no mock address for Notion");
+    }
+
+    #[test]
+    fn a_test_run_with_only_the_update_stand_in_reaches_no_real_task_service() {
+        let only_updates = MockAddresses { update: Some("http://127.0.0.1:8795".into()), ..MockAddresses::default() };
+        assert!(only_updates.any());
+        for (kind, real) in [
+            (SourceKind::Todoist, "https://api.todoist.com"),
+            (SourceKind::Notion, "https://api.notion.com"),
+            (SourceKind::GoogleTasks, "https://tasks.googleapis.com"),
+            (SourceKind::MicrosoftTodo, "https://graph.microsoft.com"),
+        ] {
+            assert!(only_updates.base(kind, real).is_err(), "{kind:?}");
+        }
+        assert!(crate::google::GoogleUrls::of(&only_updates).is_err());
+        assert!(crate::microsoft::MicrosoftUrls::of(&only_updates).is_err());
     }
 
     #[test]

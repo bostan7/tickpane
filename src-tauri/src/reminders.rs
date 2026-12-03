@@ -571,6 +571,13 @@ fn run(app: AppHandle, shared: Arc<Shared>, app_id: String, started: u64, look: 
                                     Err(error) => {
                                         eprintln!("reminders: could not complete {}: {error}", entry.id);
                                         diagnostics::warn("reminders", &format!("task {} could not be completed from the notification", entry.id));
+                                        // The reminder comes back with the reason (such as an update's setup
+                                        // taking over), so that the click is not lost without a word.
+                                        if let Some(toaster) = &mut toaster {
+                                            if toaster.show(&reminder_toast(&entry, Some(&error), look)).is_ok() {
+                                                shown.insert(entry.id.clone(), Shown { entry: Some(entry) });
+                                            }
+                                        }
                                     }
                                 }
                             }

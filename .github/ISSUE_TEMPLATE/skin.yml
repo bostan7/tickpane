@@ -1,0 +1,45 @@
+name: Share a skin
+description: Share a skin you made for Tickpane.
+labels: ["skin"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        A skin is one `.tickpane-skin.json` file with colours, glass, font and spacing, and no code. How to make one is in [docs/skins.md](https://github.com/bostan7/tickpane/blob/main/docs/skins.md).
+  - type: input
+    id: name
+    attributes:
+      label: Skin name
+    validations:
+      required: true
+  - type: input
+    id: author
+    attributes:
+      label: Author
+      description: The name or GitHub account you want shown with it.
+    validations:
+      required: true
+  - type: textarea
+    id: skin
+    attributes:
+      label: The skin file
+      description: Paste the whole content of the `.tickpane-skin.json` file here.
+      render: json
+    validations:
+      required: true
+  - type: textarea
+    id: screenshot
+    attributes:
+      label: Screenshot
+      description: Drag a picture of the widget with the skin on into this box. Do not show real task names.
+    validations:
+      required: true
+  - type: checkboxes
+    id: licence
+    attributes:
+      label: Licence
+      options:
+        - label: I made this skin, or I may share it, and I agree that it can be shared under the MIT licence.
+          required: true
+        - label: The file has no tokens, secrets or private text.
+          required: true

@@ -304,3 +304,32 @@ Credential Manager entries "Tickpane: Microsoft app registration" and
   `Prefer` headers; tokens, codes and verifiers show as `***`. Every answer
   carries a `Date` header. After any change to the mock, `node
   tools/mock-microsoft-check.mjs` must pass.
+
+## 8. The update mock (1.0.0)
+
+Debug and test-identity builds never contact GitHub for updates. A debug copy
+checks only against `tools/mock-updates.mjs`, and without
+`TICKPANE_UPDATE_BASE` it never checks at all. Never run `npx tauri signer`
+against the user's key or touch `%USERPROFILE%\.tauri`.
+
+- **Start.** `tools\rig.ps1 start` runs it on the block's first port + 8
+  (`rig.ps1 status` and `env` show it), serving `.tickpane-test\updates`, and
+  gives the copy `TICKPANE_UPDATE_BASE=http://127.0.0.1:<port>`. It starts with
+  no manifest and answers `GET /latest.json` with 204 (no update). `-Proxy`
+  leaves it alone.
+- **The update key.** If `.tickpane-test\update-key\test.key.pub` exists (the
+  public half of a throwaway test key the tester made with `-w` inside
+  `.tickpane-test`; delete the pair afterwards), the rig passes its text as
+  `TICKPANE_UPDATE_PUBKEY`. The rig never makes or reads private keys. Put the
+  signed setup and its `.sig` in `.tickpane-test\updates` (or the folder given as
+  the mock's second argument).
+- **Controls** (GET unless noted, answers are JSON):
+  `release?version=1.0.1&file=<setup name>&notes=&date=` sets the manifest
+  (url = `<base>/files/<file>`, signature = the text of `<file>.sig`; options
+  `sig=<other .sig>` for a bad signature, `url=<absolute>` for an address
+  outside the mock base, `only=nsis|plain`), `manifest` (POST a raw body, for
+  malformed or hand-made manifests), `none` (back to 204),
+  `fail?mode=500|404|drop|slow&ms=&times=&what=manifest|file`, `log` (every
+  request with all its headers: what the app sent), `state`, `reset`.
+- **Check.** After any change to the mock, `node tools/mock-updates-check.mjs`
+  must pass.

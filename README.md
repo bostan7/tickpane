@@ -12,7 +12,7 @@
 </p>
 
 <p align="center">
-  <img alt="Version 0.19.0" src="https://img.shields.io/badge/version-0.19.0-2F7BFF">
+  <img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-2F7BFF">
   <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
   <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E">
   <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
@@ -122,8 +122,8 @@ internet drops.
 
 ## Install
 
-1. Download `Tickpane_0.19.0_x64-setup.exe` from
-   [Releases](https://github.com/bostan7/tickpane/releases/latest).
+1. Download `Tickpane_1.0.0_x64-setup.exe` from the
+   [latest release](https://github.com/bostan7/tickpane/releases/latest).
 2. Run it. It installs for your Windows account only, with no administrator
    rights, and can start Tickpane with Windows.
 3. Tickpane asks "Where should Tickpane keep your tasks?". Press **Keep my
@@ -139,15 +139,18 @@ internet drops.
 
 The setup file is not code-signed yet, so Windows SmartScreen may stop a
 downloaded copy. Click **More info**, check that the app is
-`Tickpane_0.19.0_x64-setup.exe` from "Unknown publisher", and click **Run
+`Tickpane_1.0.0_x64-setup.exe` from "Unknown publisher", and click **Run
 anyway**. If Smart App Control is on, Windows blocks unsigned programs entirely.
 See the [install guide](docs/install.md#windows-protected-your-pc) for details.
 
 </details>
 
-Updating is the same: run the newer setup file, and your settings, tasks and
-connections are kept. Everything about installing, updating and uninstalling is
-in the [install guide](docs/install.md).
+**Updates.** Tickpane checks for a new version about once a day and installs it
+only when you click **Install and restart** in Settings. Your settings, tasks and
+connections are kept. You can switch the check off
+([Updates in Settings](docs/settings.md#updates), [what is
+sent](PRIVACY.md#the-update-check)). Everything about installing, updating and
+uninstalling is in the [install guide](docs/install.md).
 
 ## Works with
 
@@ -213,30 +216,35 @@ Both hotkeys can be changed or switched off in Settings.
 - [Where your data is kept](docs/data-and-privacy.md)
 - [Troubleshooting](docs/troubleshooting.md)
 - [Building, testing and how the desktop pinning works](docs/development.md)
+- [Changelog](CHANGELOG.md)
+- [Contributing](CONTRIBUTING.md), [Code of Conduct](CODE_OF_CONDUCT.md)
+- [Security policy](SECURITY.md), [Privacy policy](PRIVACY.md)
 
 ## Privacy
 
 Tickpane sends nothing anywhere except to the service you chose: Todoist,
 Notion, Google or Microsoft (and the calendar events you add or change go to Google
-Calendar). With "On this PC", nothing leaves your PC (unless you keep the
+Calendar), and to GitHub when it looks for a new version (no data about you; you can
+switch it off). With "On this PC", nothing leaves your PC (unless you keep the
 folder in OneDrive or Dropbox), and no account or internet is needed. Tokens live in
 Windows Credential Manager, never in a file.
 Tickpane has no accounts of its own, no analytics and no telemetry.
-[Where everything is kept →](docs/data-and-privacy.md)
+[Where everything is kept →](docs/data-and-privacy.md) · [Privacy policy](PRIVACY.md)
 
 ## Building from source
 
-Requirements: Windows 11, Node 20+, Rust (stable, MSVC), the Microsoft C++ Build
+Requirements: Windows 11, Node 24, Rust 1.89 (MSVC), the Microsoft C++ Build
 Tools and WebView2.
 
 ```
-npm install
+npm ci
 npm run tauri dev      # run it
-npm run tauri build    # build the setup file
+npx tauri build        # build the setup file
 ```
 
 Tests, the mock services that let you try Tickpane without a real account, and
-how the pinning works are in [docs/development.md](docs/development.md).
+how the pinning works are in [docs/development.md](docs/development.md); how to
+help is in [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ## Licence
 

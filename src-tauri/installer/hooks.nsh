@@ -9,18 +9,38 @@
 ;    (src-tauri/src/autostart.rs), pointing at the installed program, so an
 ;    entry that starts a copy from somewhere else is moved here. Unticked, it
 ;    removes the entry, so that what Windows does at sign-in is what the box
-;    said.
-; 2. The desktop shortcut box on the last page starts unticked, and a silent
-;    install, which shows no box, makes no desktop shortcut.
-; 3. A running Tickpane is closed with `tickpane.exe --quit` before files are
+;    said. A silent install, which shows no page, does what the box would
+;    have started as.
+; 2. An update leaves the startup entry and Windows' note about it exactly as
+;    they are: on, switched off in Task Manager, or absent because it was
+;    switched off in Tickpane's settings. Nothing is written or removed. An
+;    update is a run with /UPDATE, which Tickpane's updater
+;    (src-tauri/src/updates.rs, through Tauri's updater plugin) always passes,
+;    together with /P (passive: only a progress window) or /S. The install
+;    folder is kept by the template itself in an update: it installs into the
+;    folder it noted at the last install (RestorePreviousInstallLocation).
+; 3. The desktop shortcut box on the last page starts unticked, and a passive
+;    or silent run, which shows no box, makes no desktop shortcut: one that
+;    was there before stays, in an update too.
+; 4. A running Tickpane is closed with `tickpane.exe --quit` before files are
 ;    replaced and before uninstalling. That is Quit in its tray menu: tasks
 ;    ticked off a moment ago are sent to the task source first. Tauri's own check,
-;    which offers to end the program by force, then finds nothing running.
-; 4. Uninstalling removes the startup entry, Windows' note about it and the
+;    which offers to end the program by force, then finds nothing running. (The
+;    updater has done that work already and ended the program before the setup
+;    starts; then nothing is running and the --quit finds nothing to close.)
+; 5. Uninstalling removes the startup entry, Windows' note about it and the
 ;    template's note of the install folder. When "Delete the application
 ;    data" is ticked (the template's box, whose label a hooks file cannot
 ;    change), the tokens of every task source are removed too, by `tickpane.exe
 ;    --remove-token`, which is the code Disconnect uses.
+;
+; What the template does in an update (/UPDATE), checked against the template
+; of Tauri CLI 2.11.5: it does not uninstall the older version first (its
+; reinstall page goes straight on), installs no WebView2, takes the folder from
+; its note under HKCU\Software\<publisher>\<product> (written by every
+; install), makes no Start menu or desktop shortcut that is not there already,
+; runs PREINSTALL and POSTINSTALL as in any install, and with /R starts the
+; installed program again when it is done.
 ;
 ; Where this file sits: Tauri's template reads it near its top, before it
 ; defines its own names (PRODUCTNAME, MAINBINARYNAME, ...) and its variables,
@@ -109,6 +129,8 @@ FunctionEnd
 ; - no entry, but Tickpane is already installed in the chosen folder: no, the
 ;   user switched it off in Tickpane's settings and an upgrade keeps that;
 ; - no entry and no earlier install: yes, the user asked for it by default.
+; It only reads. An update decides it too (this file cannot see $UpdateMode
+; outside the hooks), but POSTINSTALL does not act on it then.
 Function TickpaneDecideStartup
   ${If} $TickpaneStartup != ""
     Return
@@ -219,8 +241,12 @@ FunctionEnd
 !macroend
 
 !macro NSIS_HOOK_POSTINSTALL
-  ; The same command the settings screen writes: the program, in quotes.
-  ${If} $TickpaneStartup = 1
+  ${If} $UpdateMode = 1
+    ; An update keeps what the user set up: the entry, its text and Windows'
+    ; note about it stay exactly as they are, or stay absent.
+    DetailPrint "The update keeps whether Windows starts ${PRODUCTNAME} when you sign in."
+  ${ElseIf} $TickpaneStartup = 1
+    ; The same command the settings screen writes: the program, in quotes.
     WriteRegStr HKCU "${TICKPANE_RUN_KEY}" "${TICKPANE_RUN_VALUE}" '"$INSTDIR\${TICKPANE_EXE}"'
     ; Ticked means started, also when it was switched off in Windows' list.
     DeleteRegValue HKCU "${TICKPANE_APPROVED_KEY}" "${TICKPANE_RUN_VALUE}"
@@ -232,7 +258,8 @@ FunctionEnd
   ${EndIf}
 
   ; Tauri's template makes a desktop shortcut whenever it shows no last page,
-  ; where the box would be. Nobody ticked it, so only one that was there before stays.
+  ; where the box would be (not in an update). Nobody ticked it, so only one
+  ; that was there before stays.
   ${If} $PassiveMode = 1
   ${OrIf} ${Silent}
     ${If} $TickpaneHadDesktopShortcut != 1
