@@ -5,7 +5,7 @@
 #   tools\gifs.ps1 -CloseRunningCopy   first closes a running Tickpane the way
 #                                      Quit does; start it again from the Start
 #                                      menu afterwards
-#   tools\gifs.ps1 -Only hero,skins    records only those clips
+#   tools\gifs.ps1 -Only open-task,skins    records only those clips
 #
 # Like tools\screenshots.ps1, it covers every monitor with a plain gradient for
 # a few minutes (the glass is Windows' blur of what lies behind it) and keeps
@@ -461,22 +461,8 @@ try {
     if ($widget -eq [IntPtr]::Zero -or $tray -eq [IntPtr]::Zero) { throw "The copy's widget or tray window was not found." }
     Run-Script $pointerJs | Out-Null
 
-    Record-Clip 'hero' $widget {
-        Pointer 'Complete Review the quarterly report'
-        Page @('click:Complete Review the quarterly report') | Out-Null
-        Start-Sleep -Milliseconds 1600
-        Pointer 'Add a task'
-        Page @('click:Add a task', 'wait:500') | Out-Null
-        Page @('eval:window.__gif.park()') | Out-Null
-        Start-Sleep -Milliseconds 400
-        Type-Into 'New task' 'Call Ana about the weekend today 6pm #Personal p2'
-        Start-Sleep -Milliseconds 500
-        Page @('key:Enter') | Out-Null
-        Start-Sleep -Milliseconds 2600
-    } -tail 600
-    Page @('unhover', 'wait:5500') | Out-Null
-
-    # Its project's view, where it comes first.
+    # Its project's view, where it comes first. (The README's top picture is
+    # now the whole-screen clip of tools\desktop-demos.ps1.)
     Invoke-Backend 'set_view' "{ view: { kind: 'project', projectId: 'launch' } }"
     Page @('waitfor:This week', 'unhover', 'wait:800') | Out-Null
     Record-Clip 'open-task' $widget {
@@ -492,7 +478,7 @@ try {
     Invoke-Backend 'set_view' "{ view: { kind: 'today' } }"
     Page @('waitfor:Water the plants', 'wait:600') | Out-Null
 
-    # The count has grown by the task ticked in the first clip.
+    # The done-today count, as the demo data gives it.
     $doneLabel = ((Page @("eval:[...document.querySelectorAll('button')].map((b) => b.textContent.trim()).find((t) => /^\d+ done today$/.test(t))")) -join '').Trim('"', ' ')
     if ($doneLabel -notmatch 'done today') { throw "The done-today count was not found: $doneLabel" }
     Record-Clip 'done-today' $widget {

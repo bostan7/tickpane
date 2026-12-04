@@ -153,7 +153,7 @@ the top.
 - `gifs.ps1` records the README's animated pictures, `docs/gifs/*.gif`, the
   same way: a debug build against the four stand-ins' demo data, in front of
   the plain backdrop, every action sent through the DevTools port, with a drawn
-  pointer in the widget and no real key or mouse input. `-Only hero,skins`
+  pointer in the widget and no real key or mouse input. `-Only open-task,skins`
   records some of them; `-Exe` uses a debug build from another target folder.
   It needs ffmpeg.
 - `desktop-demos.ps1` records the README's whole-screen clips
@@ -353,7 +353,10 @@ ask for their notices to go with it. Every `npx tauri build` (release or
 
 To see the result without building, run `npm run build` and then
 `node tools/third-party-notices.mjs` (with Rust on PATH); it writes
-`src-tauri/target/notices/THIRD-PARTY-NOTICES.md`.
+`src-tauri/target/notices/THIRD-PARTY-NOTICES.md`. Do not skip
+`npm run build`: the script reads the list of the pages' npm packages that the
+last `vite build` wrote, so after an npm dependency changes, a run without a
+build first credits the old packages. (`tauri build` always builds first.)
 
 ## Cutting a release
 
