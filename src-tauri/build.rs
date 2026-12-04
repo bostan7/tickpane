@@ -17,7 +17,21 @@ fn main() {
     // build of this checkout unless TICKPANE_TEST_IDENTITY says otherwise.
     println!("cargo:rerun-if-env-changed=TICKPANE_TEST_IDENTITY");
     println!("cargo:rustc-env=TICKPANE_IDENTITY_NAME={}", test_identity());
+    make_notices_folder();
     tauri_build::build()
+}
+
+/// Setup installs what is in target/notices (bundle.resources in
+/// tauri.conf.json): the third-party notices that `tauri build` writes there
+/// first (tools/third-party-notices.mjs). tauri_build stops on a resource
+/// folder that does not exist but passes over an empty one, so builds that do
+/// not write the notices (`cargo test`, `tauri dev`) get the folder empty.
+fn make_notices_folder() {
+    let manifest = std::env::var("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let folder = Path::new(&manifest).join("target").join("notices");
+    if let Err(e) = std::fs::create_dir_all(&folder) {
+        println!("cargo:warning=could not make target/notices for the third-party notices: {e}");
+    }
 }
 
 /// The name of a debug build's test identity, as given (src/identity.rs

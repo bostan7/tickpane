@@ -1,10 +1,36 @@
 /// <reference types="vitest/config" />
-import { defineConfig } from "vite";
+import { mkdirSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { defineConfig, type Plugin } from "vite";
 import { configDefaults } from "vitest/config";
 import { svelte } from "@sveltejs/vite-plugin-svelte";
+import { jsListFile, jsListText, packagesInBundle } from "./tools/third-party-js.mjs";
+
+/**
+ * Notes which npm packages end up in the built pages, by the bundle's module
+ * ids, in src-tauri/target/third-party-js.json (names only), for the
+ * third-party notices that `tauri build` writes next
+ * (tools/third-party-notices.mjs). It only reads the bundle, so the pages are
+ * the same with it as without it.
+ */
+function thirdPartyJsList(): Plugin {
+  let root = process.cwd();
+  return {
+    name: "tickpane-third-party-js",
+    apply: "build",
+    configResolved(config) {
+      root = config.root;
+    },
+    generateBundle(_options, bundle) {
+      const file = jsListFile(root);
+      mkdirSync(path.dirname(file), { recursive: true });
+      writeFileSync(file, jsListText(packagesInBundle(bundle)));
+    },
+  };
+}
 
 export default defineConfig({
-  plugins: [svelte()],
+  plugins: [svelte(), thirdPartyJsList()],
   // Keep Rust compiler output visible when Vite starts under `tauri dev`.
   clearScreen: false,
   server: {

@@ -1,6 +1,7 @@
 # Release: on a v* tag, build the NSIS setup and its updater signature, check
-# both, and upload the setup, its .sig, latest.json and SHA-256 sums to a
-# DRAFT release. Nothing is published: the draft is published by hand.
+# both, and upload the setup, its .sig, latest.json, the third-party notices
+# and SHA-256 sums to a DRAFT release. Nothing is published: the draft is
+# published by hand.
 #
 # Only a tag pushed by someone with write access starts this, so no fork code
 # runs here. The two signing secrets reach only the bundling step, which
@@ -80,8 +81,10 @@ jobs:
 
       # The release program. beforeBuildCommand runs tools/remap-config.mjs,
       # which writes the --remap-path-prefix rustflags that build.runner hands
-      # to cargo, so the runner's user folder stays out of the program. No
-      # secrets here, and no RUSTFLAGS: it would take the place of those flags.
+      # to cargo, so the runner's user folder stays out of the program, and
+      # then tools/third-party-notices.mjs, which writes
+      # src-tauri/target/notices/THIRD-PARTY-NOTICES.md for Setup to install.
+      # No secrets here, and no RUSTFLAGS: it would take the place of those flags.
       - name: Build the release program
         run: npx tauri build --ci --no-bundle
 
@@ -98,8 +101,16 @@ jobs:
       - name: Check the updater signature against the key in tauri.conf.json
         run: node tools/verify-update-sig.mjs "$env:SETUP" "$($env:SETUP).sig" --config src-tauri/tauri.conf.json --version "$env:VERSION"
 
-      - name: Scan the program for the user folder and user name
-        run: node tools/scan-build.mjs src-tauri/target/release/tickpane.exe
+      # bundle.resources installs everything in src-tauri/target/notices, and
+      # an empty folder (as cargo test leaves it) would give a setup without
+      # the notices, so check that the setup script copies the file.
+      - name: Check that Setup installs the third-party notices
+        run: |
+          $nsi = Get-Content -Raw -LiteralPath src-tauri/target/release/nsis/x64/installer.nsi
+          if ($nsi -notmatch '"/oname=THIRD-PARTY-NOTICES\.md"') { throw "Setup does not install THIRD-PARTY-NOTICES.md." }
+
+      - name: Scan the program and the notices for the user folder and user name
+        run: node tools/scan-build.mjs src-tauri/target/release/tickpane.exe src-tauri/target/notices/THIRD-PARTY-NOTICES.md
 
       - name: Write latest.json
         env:
@@ -114,7 +125,7 @@ jobs:
       - name: Gather the assets and their SHA-256 sums
         run: |
           $assets = Join-Path $env:RUNNER_TEMP "assets"
-          Copy-Item -LiteralPath $env:SETUP, "$($env:SETUP).sig" -Destination $assets
+          Copy-Item -LiteralPath $env:SETUP, "$($env:SETUP).sig", "src-tauri/target/notices/THIRD-PARTY-NOTICES.md" -Destination $assets
           $lines = Get-ChildItem -LiteralPath $assets -File | Sort-Object Name | ForEach-Object {
             "{0}  {1}" -f (Get-FileHash -LiteralPath $_.FullName -Algorithm SHA256).Hash.ToLowerInvariant(), $_.Name
           }

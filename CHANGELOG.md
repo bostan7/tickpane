@@ -24,6 +24,11 @@ on, Tickpane can update itself.
 - Repository files for an open-source project: this changelog,
   `CONTRIBUTING.md`, `SECURITY.md`, `PRIVACY.md`, `CODE_OF_CONDUCT.md`, issue
   forms (bug, feature, share a skin) and a pull request template.
+- `THIRD-PARTY-NOTICES.md` in the install folder, and attached to each
+  release: the licences and notices of the open-source code in Tickpane,
+  written afresh at every build.
+- Dependabot pull requests for GitHub Actions, npm and cargo updates (no
+  major versions, and none for Tauri, which is held at one version).
 
 ### Changed
 

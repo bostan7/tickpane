@@ -27,7 +27,7 @@
 </p>
 
 <p align="center">
-  <img src="docs/gifs/hero.gif" width="380" alt="The widget: a task is ticked off with an Undo bar, then a new task is typed into the add box and appears in Today">
+  <img src="docs/gifs/desktop-under-windows.gif" width="860" alt="The whole Windows desktop with Tickpane at the top right: a browser window opens and is dragged over part of the widget, which stays behind it; Show desktop then clears the window and the widget is still there">
 </p>
 
 ## Why Tickpane
@@ -44,6 +44,22 @@
 - **Your tasks stay where they are.** Todoist, Notion, Google Tasks, Microsoft To Do or your
   notes remain the only place your tasks are kept. Tickpane sends every change there and keeps
   only a copy for when you are offline.
+
+## On your desktop
+
+**Add a task from any program.** <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> opens
+quick add over whatever you are doing, and the task is in your list at once.
+
+<p align="center">
+  <img src="docs/gifs/desktop-quick-add.gif" width="860" alt="The whole desktop with a browser in front: Ctrl+Alt+T opens quick add, Pick up the parcel today 10pm #Home is typed, it says Added to Home, Today 10:00 PM, and the task appears in the widget's Today list">
+</p>
+
+**Peek past your windows.** <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> brings the
+list in front of a full-screen window; tick something off, and it goes back.
+
+<p align="center">
+  <img src="docs/gifs/desktop-peek.gif" width="860" alt="A browser fills the screen; Ctrl+Alt+W brings the widget in front, Review the quarterly report is ticked off with an Undo bar, and Esc sends the widget back behind the browser">
+</p>
 
 ## Features
 
@@ -251,6 +267,10 @@ help is in [CONTRIBUTING.md](CONTRIBUTING.md).
 MIT. See [LICENSE](LICENSE). Setup is built by Tauri's bundler (MIT or
 Apache-2.0) from its NSIS template, with NSIS (zlib licence) and Tauri's
 `nsis_tauri_utils` plugin.
+
+Tickpane contains open-source code from other projects. Setup installs their
+licences and notices as `THIRD-PARTY-NOTICES.md` beside the program, and every
+release has the same file attached; it is written afresh at each build.
 
 > Tickpane is an independent project. It is not affiliated with, endorsed by, or
 > sponsored by Doist, the makers of Todoist. It is also not affiliated with or

@@ -81,3 +81,9 @@ jobs:
       - name: Rust tests
         working-directory: src-tauri
         run: cargo test --locked
+
+      # The notices Setup installs are written at build time
+      # (tools/third-party-notices.mjs); making them here too means a
+      # dependency update that confuses the script fails now, not on release day.
+      - name: Third-party notices
+        run: node tools/third-party-notices.mjs

@@ -6,7 +6,7 @@
   "build": {
     "beforeDevCommand": "node tools/remap-config.mjs dev && npm run dev",
     "devUrl": "http://localhost:1420",
-    "beforeBuildCommand": "node tools/remap-config.mjs build && npm run build",
+    "beforeBuildCommand": "node tools/remap-config.mjs build && npm run build && node tools/third-party-notices.mjs",
     "frontendDist": "../dist",
     "runner": { "cmd": "cargo", "args": ["--config", "target/tickpane-remap.toml"] }
   },
@@ -38,6 +38,7 @@
       "icons/icon.icns",
       "icons/icon.ico"
     ],
+    "resources": { "target/notices/": "./" },
     "windows": {
       "nsis": {
         "installMode": "currentUser",

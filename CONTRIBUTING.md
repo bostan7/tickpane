@@ -31,7 +31,10 @@ npx tauri build       # build the program and the setup file
 ```
 
 The setup file ends up in `src-tauri\target\release\bundle\nsis\`. Tauri is held
-at one exact version; do not update it in a pull request. A release build keeps
+at one exact version; do not update it in a pull request. After adding,
+removing or updating a dependency there is nothing to do by hand for the
+licence notices: every build writes `THIRD-PARTY-NOTICES.md` afresh from what
+is in the program and its pages. A release build keeps
 your user folder and user name out of the program by remapping paths (see
 "Release builds and path remapping" in [docs/development.md](docs/development.md));
 leave `RUSTFLAGS` unset for it, since that would turn the remapping off.

@@ -1,0 +1,58 @@
+# Dependabot: pull requests that update the dependencies, which then run CI
+# (.github/workflows/ci.yml) like any other pull request. Nothing merges by
+# itself.
+#
+# - GitHub Actions weekly. The workflows pin each action by commit SHA with
+#   its version in a comment; Dependabot updates both.
+# - npm and cargo monthly, all minor and patch updates of an ecosystem in one
+#   pull request.
+# - No semver-major updates: those are made by hand.
+# - Tauri is held at one exact version on purpose (see docs/development.md):
+#   no updates of tauri, tauri-build, tauri-plugin-* or @tauri-apps/*.
+#   tauri-plugin-updater in particular is pinned at =2.12.0, because 2.13 and
+#   later need Rust 1.90 and the project builds with Rust 1.89.
+# - Few pull requests open at a time.
+version: 2
+updates:
+  - package-ecosystem: github-actions
+    directory: /
+    schedule:
+      interval: weekly
+    open-pull-requests-limit: 2
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      npm-minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      # Tauri's JavaScript API and CLI move with the tauri crate, which is held.
+      - dependency-name: "@tauri-apps/*"
+
+  - package-ecosystem: cargo
+    directory: /src-tauri
+    schedule:
+      interval: monthly
+    open-pull-requests-limit: 2
+    groups:
+      cargo-minor-and-patch:
+        patterns: ["*"]
+        update-types: ["minor", "patch"]
+    ignore:
+      - dependency-name: "*"
+        update-types: ["version-update:semver-major"]
+      - dependency-name: "tauri"
+      - dependency-name: "tauri-build"
+      - dependency-name: "tauri-plugin-*"
+      # Pinned at =2.12.0: 2.13 and later need Rust 1.90 (the wildcard above
+      # covers it too; named here so the reason stays with it).
+      - dependency-name: "tauri-plugin-updater"

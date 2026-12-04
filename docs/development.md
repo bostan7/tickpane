@@ -156,6 +156,16 @@ the top.
   pointer in the widget and no real key or mouse input. `-Only hero,skins`
   records some of them; `-Exe` uses a debug build from another target folder.
   It needs ffmpeg.
+- `desktop-demos.ps1` records the README's whole-screen clips
+  (`docs/gifs/desktop-*.gif`): the real desktop with a debug build (no test
+  identity) pinned as usual against the stand-ins' demo data, and a throwaway
+  browser profile on Google's front page (`-StandIn browser`, the default) or
+  Calculator. It uses real keys and the real mouse, so it refuses to start
+  while any Tickpane runs or while someone used the PC in the last 20 seconds,
+  and stops if they come back. Run `-DryRun` first and `-PreviewStandIn` to see
+  the browser window; look through the frames it keeps in
+  `%TEMP%\tickpane-desktop-demos` before using a clip, since they show the
+  whole screen. `-CleanupOnly` tidies up after an interrupted run.
 - `cdp.mjs` drives the pages (widget, quick-add box, settings window) through
   the DevTools port.
 - `widget-tests.ps1` drives the widget through UI Automation and can play a
@@ -258,6 +268,15 @@ request, on a Windows runner. It installs with `npm ci`, then runs `npm test`,
 for pull requests from forks too. A pull request should be green before it is
 merged.
 
+`.github/dependabot.yml` has Dependabot open pull requests that update the
+dependencies: weekly for the GitHub Actions (pinned by commit SHA with the
+version in a comment; it updates both), monthly for npm and cargo, with each
+ecosystem's minor and patch updates in one pull request. It offers no
+semver-major updates and nothing for Tauri (`tauri`, `tauri-build`,
+`tauri-plugin-*`, `@tauri-apps/*`), which is held at one exact version;
+`tauri-plugin-updater` stays at `=2.12.0` because 2.13 needs Rust 1.90.
+Dependabot's pull requests run CI like any other and are merged by hand.
+
 ## Release builds and path remapping
 
 A release build should not carry the names of the folders it was built in, such
@@ -296,7 +315,45 @@ node tools/scan-build.mjs src-tauri\target\release\tickpane.exe
 It counts the values of the user's profile folder and Windows user name in the
 file (as UTF-8 and UTF-16, ignoring case) and prints only the counts. Both must
 be 0; any hit makes it exit with code 1. The release workflow runs the same
-check on the program it builds.
+check on the program it builds and on the third-party notices.
+
+## Third-party notices
+
+The program contains code from many open-source projects, and their licences
+ask for their notices to go with it. Every `npx tauri build` (release or
+`--debug`) writes them afresh, so a change of dependencies needs nothing by hand:
+
+1. `npm run build`: a small plugin in `vite.config.ts` lists the npm packages
+   whose code ends up in the pages, from the bundle's module ids
+   (`tools/third-party-js.mjs`), in `src-tauri/target/third-party-js.json`:
+   names only. Not in `dist`, since Tauri embeds every file of `dist` in the
+   program.
+2. `node tools/third-party-notices.mjs`, the last part of `beforeBuildCommand`,
+   reads `cargo metadata` for `x86_64-pc-windows-msvc` and walks from the
+   `tickpane` package along normal dependencies for that platform, leaving out
+   build and dev dependencies and proc-macro crates. Because `cargo metadata`
+   merges in the features that build scripts turn on, it keeps only the
+   crates that `cargo tree -e normal,no-proc-macro` also lists (that is how a
+   release build resolves features). For each crate and npm package it gives
+   the name, version, licence and repository and the texts of its
+   `LICENSE*`, `LICENCE*`, `COPYING*`, `COPYRIGHT*` and `NOTICE*` files, each
+   text once with what it covers, plus short sections on WebView2 and on Setup
+   itself. It prints the counts and the crates that have no licence file. The
+   file has no date and is sorted, so the same lock files give the same bytes,
+   and it is rewritten only when it changes. It never holds a path on your PC;
+   the script refuses to write it otherwise.
+3. `bundle.resources` in `tauri.conf.json` (`"target/notices/": "./"`) puts
+   everything in `src-tauri/target/notices` into the install folder, so Setup
+   installs `THIRD-PARTY-NOTICES.md` beside `tickpane.exe` (and the
+   uninstaller removes it). `src-tauri/build.rs` makes that folder, empty, for
+   builds that do not write the notices (`cargo test`, `tauri dev`): Tauri
+   passes over an empty resource folder. The release workflow checks that the
+   setup installs the file, scans it with `tools/scan-build.mjs`, and attaches
+   it to the draft release, with its line in `SHA256SUMS.txt`.
+
+To see the result without building, run `npm run build` and then
+`node tools/third-party-notices.mjs` (with Rust on PATH); it writes
+`src-tauri/target/notices/THIRD-PARTY-NOTICES.md`.
 
 ## Cutting a release
 
@@ -315,7 +372,8 @@ check on the program it builds.
 4. The release workflow (`.github/workflows/release.yml`) starts on the tag. It
    builds the setup file, signs the updater artifact with the update key,
    writes `latest.json`, and makes a **draft** release with the setup file, its
-   signature, `latest.json` and `SHA256SUMS.txt` attached.
+   signature, `latest.json`, `THIRD-PARTY-NOTICES.md` and `SHA256SUMS.txt`
+   attached.
 5. Open the draft on GitHub, check it (the files, the notes, the version), and
    publish it. Only a published release is "latest", so updates reach users
    only when you publish. Until then, installed copies see nothing. They also
