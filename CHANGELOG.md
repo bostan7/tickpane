@@ -7,7 +7,7 @@ numbers follow [Semantic Versioning](https://semver.org/).
 Versions 0.7.0 to 0.19.0 were installed by hand from a setup file. From 1.0.0
 on, Tickpane can update itself.
 
-## [1.0.0] - Unreleased
+## [1.0.0] - 2026-12-04
 
 ### Added
 
