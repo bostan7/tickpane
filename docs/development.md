@@ -277,6 +277,50 @@ semver-major updates and nothing for Tauri (`tauri`, `tauri-build`,
 `tauri-plugin-updater` stays at `=2.12.0` because 2.13 needs Rust 1.90.
 Dependabot's pull requests run CI like any other and are merged by hand.
 
+## The website
+
+The landing page at <https://bostan7.github.io/tickpane/> is made from the
+`site` folder: three pages (`index.html`, `privacy.html`, `404.html`), one
+stylesheet, one small script, the logo and the desktop clips. It uses no
+framework, loads no fonts or scripts from elsewhere, and has no cookies and no
+analytics.
+
+`tools/build-site.mjs` puts the site together. It copies `site`, adds the
+pictures the site shares with the README (so the repo keeps one copy of each),
+and puts `PRIVACY.md` into `privacy.html`, turned into HTML by GitHub's Markdown
+API, so the policy is written in one place. Then it checks the result: every
+file a page names is there, the sitemap lists real pages, and nothing loads
+from another site.
+
+To look at the site on your PC, build it and serve the folder above it with any
+static file server, for example Python's:
+
+```
+node tools/build-site.mjs --out .tickpane-test/site/tickpane --offline
+python -m http.server 8080 --bind 127.0.0.1 --directory .tickpane-test/site
+```
+
+Then open <http://127.0.0.1:8080/tickpane/>. The folder name `tickpane` matters:
+the "not found" page names its files from `/tickpane/`, as GitHub Pages serves
+them. `--offline` leaves a short stand-in text in the privacy page; without it,
+the script asks GitHub for the real one (no sign-in needed). The script empties
+its out folder first, but only a folder it made itself.
+
+`.github/workflows/pages.yml` publishes the site on a push to `main` that
+changes one of its files, or by hand from the Actions tab. It runs the site's
+tests first, then builds, then publishes, so a page that fails a test does not
+go live. For that, the repository's Pages source is **GitHub Actions**
+(Settings → Pages). Pull requests never publish. The tests in
+`tools/build-site.test.mjs` also run with `npm test`; they check the build
+script and the pages themselves: titles and descriptions, the sitemap, and that
+every link to a file or heading of this repository still leads somewhere.
+
+The Download button looks up the newest release in the visitor's browser
+(`site/site.js`), so a release needs no change to the site. The pictures in
+`site/img` are scaled from `docs/brand` and the clips in `site/media` are
+smaller copies of the whole-screen recordings; the logo is only ever scaled,
+never redrawn.
+
 ## Release builds and path remapping
 
 A release build should not carry the names of the folders it was built in, such

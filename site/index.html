@@ -1,0 +1,361 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Tickpane: a to-do list widget for the Windows 11 desktop</title>
+  <meta name="description" content="Free, open-source to-do widget for the Windows 11 desktop. It sits beneath your windows and shows tasks from Todoist, Notion, Google Tasks or Microsoft To Do.">
+  <link rel="canonical" href="https://bostan7.github.io/tickpane/">
+  <!-- Search Console: the google-site-verification tag goes on the next line. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; img-src 'self'; media-src 'self'; style-src 'self'; script-src 'self'; connect-src 'self' https://api.github.com; base-uri 'none'; form-action 'none'">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#ffffff" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0d1117" media="(prefers-color-scheme: dark)">
+
+  <meta property="og:type" content="website">
+  <meta property="og:site_name" content="Tickpane">
+  <meta property="og:title" content="Tickpane: your to-do list on the Windows desktop">
+  <meta property="og:description" content="Free, open-source to-do widget for the Windows 11 desktop. It sits beneath your windows and shows tasks from Todoist, Notion, Google Tasks or Microsoft To Do.">
+  <meta property="og:url" content="https://bostan7.github.io/tickpane/">
+  <meta property="og:image" content="https://bostan7.github.io/tickpane/social-preview.png">
+  <meta property="og:image:width" content="1280">
+  <meta property="og:image:height" content="640">
+  <meta property="og:image:alt" content="The Tickpane logo beside the widget showing today's tasks">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="Tickpane: your to-do list on the Windows desktop">
+  <meta name="twitter:description" content="Free, open-source to-do widget for the Windows 11 desktop. It sits beneath your windows and shows tasks from Todoist, Notion, Google Tasks or Microsoft To Do.">
+  <meta name="twitter:image" content="https://bostan7.github.io/tickpane/social-preview.png">
+  <meta name="twitter:image:alt" content="The Tickpane logo beside the widget showing today's tasks">
+
+  <link rel="icon" type="image/png" sizes="32x32" href="img/icon-32.png">
+  <link rel="icon" type="image/png" sizes="192x192" href="img/icon-192.png">
+  <link rel="apple-touch-icon" href="img/apple-touch-icon.png">
+  <link rel="preload" as="image" type="image/webp" href="media/desktop-under-windows.webp" fetchpriority="high">
+  <link rel="stylesheet" href="styles.css">
+  <script src="site.js" defer></script>
+  <script type="application/ld+json">
+  {
+    "@context": "https://schema.org",
+    "@type": "SoftwareApplication",
+    "name": "Tickpane",
+    "description": "A free, open-source to-do widget for the Windows 11 desktop. It sits beneath your windows and shows tasks from Todoist, Notion, Google Tasks, Microsoft To Do or a plain Markdown file.",
+    "url": "https://bostan7.github.io/tickpane/",
+    "image": "https://bostan7.github.io/tickpane/shots/widget.png",
+    "screenshot": "https://bostan7.github.io/tickpane/shots/widget.png",
+    "applicationCategory": "DesktopEnhancementApplication",
+    "operatingSystem": "Windows 11",
+    "downloadUrl": "https://github.com/bostan7/tickpane/releases/latest",
+    "license": "https://github.com/bostan7/tickpane/blob/main/LICENSE",
+    "isAccessibleForFree": true,
+    "offers": { "@type": "Offer", "price": "0", "priceCurrency": "USD" },
+    "sameAs": "https://github.com/bostan7/tickpane",
+    "author": { "@type": "Person", "name": "bostan7", "url": "https://github.com/bostan7" }
+  }
+  </script>
+</head>
+<body>
+  <a class="skip" href="#main">Skip to the content</a>
+
+  <header class="top sticky">
+    <nav class="wrap topnav" aria-label="On this page">
+      <a href="#why">Why Tickpane</a>
+      <a href="#works-with">Works with</a>
+      <a href="#features">Features</a>
+      <a href="#install">Install</a>
+      <a href="#questions">Questions</a>
+      <a href="https://github.com/bostan7/tickpane">GitHub</a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero">
+      <div class="wrap">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="img/lockup-dark.webp" type="image/webp">
+          <img class="lockup" src="img/lockup.webp" width="912" height="309" alt="Tickpane">
+        </picture>
+        <h1>Your to-do list on the Windows desktop</h1>
+        <p class="tagline">Beneath your windows, never over them.</p>
+        <p class="lead">Tickpane is a free, open-source to-do widget for Windows 11. It shows your tasks
+          from Todoist, Notion, Google Tasks, Microsoft To Do or a plain Markdown file on your PC, with
+          your Google or Outlook calendar beside them.</p>
+        <p class="cta">
+          <a class="button primary" id="download" href="https://github.com/bostan7/tickpane/releases/latest">Download for Windows</a>
+          <a class="button" href="https://github.com/bostan7/tickpane">View on GitHub</a>
+        </p>
+        <p class="fineprint">
+          <span id="download-note">Free and open source · Windows 11 · No account needed</span><br>
+          <a href="#smartscreen">Windows may warn about the download: what to do</a>
+        </p>
+        <video class="clip" controls muted loop playsinline preload="none" width="1280" height="720"
+          poster="media/desktop-under-windows.webp"
+          aria-label="The whole Windows desktop with Tickpane at the top right: a browser window opens and is dragged over part of the widget, which stays behind it; Show desktop then clears the window and the widget is still there">
+          <source src="media/desktop-under-windows.mp4" type="video/mp4">
+        </video>
+      </div>
+    </section>
+
+    <section id="why" class="band">
+      <div class="wrap">
+        <h2>Why Tickpane</h2>
+        <div class="grid two">
+          <article class="card">
+            <h3>It never covers your work</h3>
+            <p>The widget is pinned just above the desktop icons, behind every window. Press
+              <kbd>Win</kbd>+<kbd>D</kbd> and your list is there.</p>
+          </article>
+          <article class="card">
+            <h3>One key away</h3>
+            <p><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> adds a task from any program.
+              <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> brings the list in front for a look, and
+              puts it back when you are done.</p>
+          </article>
+          <article class="card">
+            <h3>No account needed</h3>
+            <p>At first start, “On this PC” keeps your tasks in one text file,
+              <code>Tickpane.md</code>, in a <code>Tickpane</code> folder in your Documents. Open it
+              in Notepad or any text editor.</p>
+          </article>
+          <article class="card">
+            <h3>Your tasks stay where they are</h3>
+            <p>Todoist, Notion, Google Tasks, Microsoft To Do or your notes remain the only place
+              your tasks are kept. Tickpane sends every change there and keeps only a copy for when
+              you are offline.</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="desktop">
+      <div class="wrap">
+        <h2>On your desktop</h2>
+        <div class="demo">
+          <h3>Add a task from any program</h3>
+          <p><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>T</kbd> opens quick add over whatever you are doing,
+            and the task is in your list at once.</p>
+          <video class="clip" controls muted loop playsinline preload="none" width="1280" height="720"
+            poster="media/desktop-quick-add.webp"
+            aria-label="The whole desktop with a browser in front: Ctrl+Alt+T opens quick add, Pick up the parcel today 10pm #Home is typed, it says Added to Home, Today 10:00 PM, and the task appears in the widget's Today list">
+            <source src="media/desktop-quick-add.mp4" type="video/mp4">
+          </video>
+        </div>
+        <div class="demo">
+          <h3>Peek past your windows</h3>
+          <p><kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> brings the list in front of a full-screen
+            window; tick something off, and it goes back.</p>
+          <video class="clip" controls muted loop playsinline preload="none" width="1280" height="720"
+            poster="media/desktop-peek.webp"
+            aria-label="A browser fills the screen; Ctrl+Alt+W brings the widget in front, Review the quarterly report is ticked off with an Undo bar, and Esc sends the widget back behind the browser">
+            <source src="media/desktop-peek.mp4" type="video/mp4">
+          </video>
+        </div>
+      </div>
+    </section>
+
+    <section id="works-with" class="band">
+      <div class="wrap">
+        <h2>Works with Todoist, Notion, Google Tasks and Microsoft To Do</h2>
+        <p class="intro">Or with none of them: “On this PC” needs no account. Use one source, or
+          several together in one list.</p>
+        <div class="grid three">
+          <article class="card">
+            <h3>On this PC</h3>
+            <p>The <code>- [ ]</code> tasks in a text file made for you in one click, or in any
+              folder of Markdown notes, such as an Obsidian vault.</p>
+            <p class="setup">Setup: none.
+              <a href="https://github.com/bostan7/tickpane/blob/main/docs/markdown.md#keeping-your-tasks-on-this-pc">Keeping your tasks on this PC</a></p>
+          </article>
+          <article class="card">
+            <h3>Todoist</h3>
+            <p>Everything: projects, labels, priorities, times, repeating tasks, subtasks, filters
+              and Quick Add.</p>
+            <p class="setup">Setup:
+              <a href="https://github.com/bostan7/tickpane/blob/main/docs/sources.md#connecting-your-todoist-account">paste your API token</a></p>
+          </article>
+          <article class="card">
+            <h3>Notion</h3>
+            <p>A database of your choice as a task list, mapped by its properties.</p>
+            <p class="setup">Setup:
+              <a href="https://github.com/bostan7/tickpane/blob/main/docs/sources.md#using-notion">create an integration</a></p>
+          </article>
+          <article class="card">
+            <h3>Google Tasks</h3>
+            <p>Your task lists, notes and subtasks.</p>
+            <p class="setup">Setup:
+              <a href="https://github.com/bostan7/tickpane/blob/main/docs/sources.md#using-google-tasks-and-calendar">sign in with your own Google client</a></p>
+          </article>
+          <article class="card">
+            <h3>Microsoft To Do</h3>
+            <p>Your To Do lists, due dates, Important, notes and steps.</p>
+            <p class="setup">Setup:
+              <a href="https://github.com/bostan7/tickpane/blob/main/docs/sources.md#using-microsoft-to-do-and-outlook">sign in with your own Microsoft app registration</a></p>
+          </article>
+          <article class="card">
+            <h3>Google and Outlook calendars</h3>
+            <p>Today's and the week's events beside your tasks, and on the Timeline. You can add and
+              change your own Google events if you allow it; Outlook events are read only.</p>
+            <p class="setup">Setup: the same Google or Microsoft sign-in.</p>
+          </article>
+        </div>
+        <p class="more"><a href="https://github.com/bostan7/tickpane/blob/main/docs/sources.md#what-each-source-can-do">What each source can do</a></p>
+      </div>
+    </section>
+
+    <section id="features">
+      <div class="wrap">
+        <h2>Features</h2>
+        <div class="grid three shots">
+          <figure>
+            <img src="shots/open-task.gif" width="560" height="780" loading="lazy" decoding="async"
+              alt="A task opens in place, showing its description and three subtasks, and one subtask is ticked off">
+            <figcaption><b>Open a task in place.</b> Its notes, links and subtasks unfold right
+              under it.</figcaption>
+          </figure>
+          <figure>
+            <img src="shots/done-today.gif" width="560" height="780" loading="lazy" decoding="async"
+              alt="The done today count opens the list of completed tasks, one is restored, and the widget goes back to the tasks">
+            <figcaption><b>Done today.</b> See what you finished, anywhere you finished it, and
+              restore a task ticked by mistake.</figcaption>
+          </figure>
+          <figure>
+            <img src="shots/skins.gif" width="560" height="780" loading="lazy" decoding="async"
+              alt="The widget switching through the Midnight, Paper, High contrast and Default skins">
+            <figcaption><b>Skins.</b> Four come built in. A skin is one file of colours, glass, font
+              and spacing, with no code, so anyone can
+              <a href="https://github.com/bostan7/tickpane/blob/main/docs/skins.md">make one</a>.</figcaption>
+          </figure>
+        </div>
+        <!-- role="list" here and on the install steps: with the bullets hidden in
+             CSS, Safari's screen reader would no longer say these are lists. -->
+        <ul class="ticks" role="list">
+          <li><b>Six views.</b> Today, Timeline, Upcoming, All projects, a project and a Todoist filter.</li>
+          <li><b>Reminders.</b> Windows notifications for tasks with a time, with Done and Snooze.</li>
+          <li><b>Timeline.</b> Your events and your tasks with a time on one time axis, with the free time between them.</li>
+          <li><b>Quick add.</b> Type <code>Call dentist tomorrow 9am #Personal p1</code> and the date, project and priority are read.</li>
+          <li><b>Move tasks.</b> Drag a task to another day, or move everything overdue to today in one go.</li>
+          <li><b>Search.</b> Every task, offline too.</li>
+          <li><b>Focus.</b> One focus task with a timer.</li>
+          <li><b>Offline.</b> Changes made without internet are kept and sent in order when your service is back.</li>
+          <li><b>Compact.</b> Fold the widget to one line with today's counts.</li>
+          <li><b>Keyboard.</b> Full keyboard control while peeking.</li>
+          <li><b>Several monitors.</b> The widget remembers its place for each arrangement of monitors.</li>
+          <li><b>Back up and restore.</b> One file holds your settings and skins, and never a sign-in or a token.</li>
+        </ul>
+        <p class="more"><a href="https://github.com/bostan7/tickpane/blob/main/docs/using.md">How to use Tickpane</a></p>
+      </div>
+    </section>
+
+    <section id="install" class="band">
+      <div class="wrap narrow">
+        <h2>Install Tickpane on Windows 11</h2>
+        <ol class="steps" role="list">
+          <li><b>Download the setup file</b>, <code>Tickpane_&lt;version&gt;_x64-setup.exe</code>,
+            from the <a href="https://github.com/bostan7/tickpane/releases/latest">latest release</a>.</li>
+          <li><b>Run it.</b> It installs for your Windows account only, with no administrator
+            rights, and can start Tickpane with Windows.</li>
+          <li><b>Choose where your tasks are kept.</b> Press <b>Keep my tasks on this PC</b> and you
+            are done: no account, no internet needed. Or connect
+            <a href="https://github.com/bostan7/tickpane/blob/main/docs/sources.md">Todoist, Notion, Google or Microsoft</a>.</li>
+        </ol>
+        <div class="note" id="smartscreen">
+          <h3>Windows says “Windows protected your PC”</h3>
+          <p>The setup file is not code-signed yet, so Windows SmartScreen may stop a downloaded
+            copy. Click <b>More info</b>, check that the app is
+            <code>Tickpane_&lt;version&gt;_x64-setup.exe</code> from “Unknown publisher”, and click
+            <b>Run anyway</b>. If Smart App Control is on, Windows blocks unsigned programs
+            entirely. The
+            <a href="https://github.com/bostan7/tickpane/blob/main/docs/install.md#windows-protected-your-pc">install guide</a>
+            has the details.</p>
+        </div>
+        <p>Tickpane checks for a new version about once a day and installs it only when you click
+          <b>Install and restart</b> in Settings. Your settings, tasks and connections are kept.</p>
+      </div>
+    </section>
+
+    <section id="questions">
+      <div class="wrap narrow">
+        <h2>Questions and answers</h2>
+        <details>
+          <summary>Is Tickpane free?</summary>
+          <p>Yes. Tickpane is free and open source under the MIT licence. It has no accounts of its
+            own, no analytics and no telemetry.</p>
+        </details>
+        <details>
+          <summary>Do I need a Todoist, Notion, Google or Microsoft account?</summary>
+          <p>No. Choose “On this PC” at first start and Tickpane keeps your tasks in one text file,
+            <code>Tickpane.md</code>, in a <code>Tickpane</code> folder in your Documents. You can
+            open it in Notepad or any text editor.</p>
+        </details>
+        <details>
+          <summary>How is it different from a sticky note or an always-on-top widget?</summary>
+          <p>Tickpane is pinned to the desktop itself: just above the desktop icons and behind every
+            window, so it never covers your work. When you want it in front,
+            <kbd>Ctrl</kbd>+<kbd>Alt</kbd>+<kbd>W</kbd> brings it over your windows for a look and
+            <kbd>Esc</kbd> puts it back.</p>
+        </details>
+        <details>
+          <summary>Where are my tasks kept?</summary>
+          <p>In the service you chose, or in your own text file. Tickpane sends every change there
+            and keeps only a copy on your PC for when you are offline. Tokens are kept in Windows
+            Credential Manager, never in a file.</p>
+        </details>
+        <details>
+          <summary>Does it work with Obsidian?</summary>
+          <p>Yes. Choose a folder of Markdown notes, such as an Obsidian vault, and Tickpane shows
+            the <code>- [ ]</code> tasks in it, in the Tasks plugin's format. Try it on a copy of
+            your notes first. The
+            <a href="https://github.com/bostan7/tickpane/blob/main/docs/markdown.md">Markdown notes guide</a>
+            says how it reads and writes them.</p>
+        </details>
+        <details>
+          <summary>Is Tickpane made by Todoist?</summary>
+          <p>No. Tickpane is an independent project. It is not affiliated with, endorsed by, or
+            sponsored by Doist, the makers of Todoist, nor by Notion, Google, Microsoft or the
+            makers of Obsidian.</p>
+        </details>
+      </div>
+    </section>
+
+    <section id="privacy" class="band">
+      <div class="wrap narrow">
+        <h2>Privacy</h2>
+        <p>Tickpane sends nothing anywhere except to the service you chose, and to GitHub when it
+          looks for a new version (no data about you; you can switch it off). With “On this PC”,
+          nothing leaves your PC, unless you keep the folder in OneDrive or Dropbox. Tickpane has no
+          accounts of its own, no analytics and no telemetry.</p>
+        <p class="more"><a href="privacy.html">Privacy policy</a></p>
+      </div>
+    </section>
+
+    <section class="closing">
+      <div class="wrap narrow">
+        <h2>Free and open source</h2>
+        <p>Tickpane is made in the open under the MIT licence. If it is useful to you, a star on
+          GitHub helps other people find it.</p>
+        <p class="cta">
+          <a class="button primary" href="https://github.com/bostan7/tickpane/releases/latest">Download for Windows</a>
+          <a class="button" href="https://github.com/bostan7/tickpane">Star it on GitHub</a>
+        </p>
+      </div>
+    </section>
+  </main>
+
+  <footer class="foot">
+    <div class="wrap">
+      <nav class="footnav" aria-label="More">
+        <a href="https://github.com/bostan7/tickpane">GitHub</a>
+        <a href="https://github.com/bostan7/tickpane/releases/latest">Latest release</a>
+        <a href="https://github.com/bostan7/tickpane/blob/main/CHANGELOG.md">Changelog</a>
+        <a href="https://github.com/bostan7/tickpane#documentation">Documentation</a>
+        <a href="privacy.html">Privacy policy</a>
+        <a href="https://github.com/bostan7/tickpane/blob/main/SECURITY.md">Security</a>
+        <a href="https://github.com/bostan7/tickpane/blob/main/LICENSE">MIT licence</a>
+      </nav>
+      <p class="disclaimer">Tickpane is an independent project. It is not affiliated with, endorsed
+        by, or sponsored by Doist, the makers of Todoist. It is also not affiliated with or endorsed
+        by Notion, by Google, which makes Google Tasks and Google Calendar, by Microsoft, which
+        makes Microsoft To Do and Outlook, or by the makers of Obsidian.</p>
+    </div>
+  </footer>
+</body>
+</html>

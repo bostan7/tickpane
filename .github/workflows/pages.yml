@@ -1,0 +1,118 @@
+# Website: tests the landing site, builds it from site/ and PRIVACY.md and
+# publishes it to GitHub Pages (https://bostan7.github.io/tickpane/), on a push
+# to main that changes one of its files, or by hand from the Actions tab. Pull
+# requests never start it.
+#
+# No secrets, and three jobs, each with the least it needs:
+# - test runs the site's own tests (tools/build-site.test.mjs) with the npm
+#   packages they need. Its token can only read. A page that fails a test is
+#   not published.
+# - build puts the folder to publish together with Node alone, so no npm
+#   package's code runs where the pages are made. Its token can only read; it
+#   is used to check out and to ask GitHub's Markdown API to turn PRIVACY.md
+#   into HTML, and the checkout keeps no credentials.
+# - publish alone may write to Pages, and it runs no code of this repository:
+#   it hands the folder the build job made to GitHub.
+#
+# The page finds the newest release itself, in the browser (site/site.js), so
+# a release needs no run here.
+name: Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "site/**"
+      - "PRIVACY.md"
+      # The pictures the site shares with the README (SHARED in the script).
+      - "docs/brand/social-preview.png"
+      - "docs/screenshots/widget.png"
+      - "docs/gifs/open-task.gif"
+      - "docs/gifs/done-today.gif"
+      - "docs/gifs/skins.gif"
+      - "tools/build-site.mjs"
+      - ".github/workflows/pages.yml"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  # One publication at a time; a run that has started is left to finish.
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  test:
+    name: Test the site
+    if: github.repository == 'bostan7/tickpane'
+    # The image the CI workflow runs these same tests on.
+    runs-on: windows-2025-vs2026
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+          cache: npm
+
+      - name: Install npm packages
+        run: npm ci
+
+      # The pages (titles, descriptions, links into the repository, nothing
+      # inline) and the build script. A page that fails here is not published.
+      - name: Test the pages and the build script
+        run: npx vitest run tools/build-site.test.mjs
+
+  build:
+    name: Build the site
+    needs: test
+    if: github.repository == 'bostan7/tickpane'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Check out
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Node 24
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+
+      # The script needs no npm packages. It also checks what it built: every
+      # file a page names is there, and nothing loads from another site.
+      - name: Build and check
+        run: node tools/build-site.mjs --out _site
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+
+      - name: Hand the site to the publish job
+        uses: actions/upload-pages-artifact@fc324d3547104276b827a68afc52ff2a11cc49c9 # v5.0.0
+        with:
+          path: _site
+
+  publish:
+    name: Publish to GitHub Pages
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Publish
+        id: deployment
+        uses: actions/deploy-pages@368f82528645a54fb793d4d04e342629a3f51346 # v5.0.1

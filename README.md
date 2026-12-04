@@ -1,33 +1,44 @@
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/brand/tickpane-lockup-dark.png">
-    <img src="docs/brand/tickpane-lockup.png" width="440" alt="Tickpane">
+    <img src="docs/brand/tickpane-lockup.png" width="600" alt="Tickpane, a to-do list widget for the Windows 11 desktop">
   </picture>
 </p>
 
+<h3 align="center">Your to-do list on the Windows desktop.<br>Beneath your windows, never over them.</h3>
+
 <p align="center">
-  <b>Your to-do list on the Windows desktop. Beneath your windows, never over them.</b><br>
-  Tasks from Todoist, Notion, Google Tasks, Microsoft To Do or a plain file on your PC, with your Google or Outlook calendar beside them.<br>
+  Tickpane is a free, open-source to-do widget for Windows 11. It shows your tasks from Todoist, Notion, Google Tasks, Microsoft To Do or a plain Markdown file on your PC, with your Google or Outlook calendar beside them.<br>
   <b>No account needed:</b> choose "On this PC" and Tickpane keeps your tasks in one text file.
 </p>
 
 <p align="center">
-  <img alt="Version 1.0.0" src="https://img.shields.io/badge/version-1.0.0-2F7BFF">
-  <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4?logo=windows11&logoColor=white">
-  <img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E">
-  <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
+  <a href="https://github.com/bostan7/tickpane/releases/latest"><img alt="Download Tickpane for Windows (free)" src="https://img.shields.io/badge/Download%20for%20Windows-free-1D4ED8?style=for-the-badge&labelColor=2F7BFF" width="315"></a>
 </p>
 
 <p align="center">
-  <a href="https://github.com/bostan7/tickpane/releases/latest"><b>Download</b></a> ·
-  <a href="docs/install.md">Install guide</a> ·
+  <a href="https://bostan7.github.io/tickpane/">Website</a> · <a href="docs/install.md">Install guide</a> ·
   <a href="docs/using.md">How to use it</a> ·
+  <a href="docs/sources.md">Connect your tasks</a> ·
   <a href="docs/skins.md">Make a skin</a> ·
   <a href="docs/troubleshooting.md">Troubleshooting</a>
 </p>
 
 <p align="center">
+  <a href="https://github.com/bostan7/tickpane/releases/latest"><img alt="The latest release" src="https://img.shields.io/github/v/release/bostan7/tickpane?label=release&color=2F7BFF"></a>
+  <a href="https://github.com/bostan7/tickpane/actions/workflows/ci.yml"><img alt="Tests on the main branch" src="https://img.shields.io/github/actions/workflow/status/bostan7/tickpane/ci.yml?branch=main&label=tests"></a>
+  <img alt="Windows 11" src="https://img.shields.io/badge/Windows-11-0078D4">
+  <a href="LICENSE"><img alt="Licence: MIT" src="https://img.shields.io/badge/licence-MIT-22C55E"></a>
+  <a href="PRIVACY.md"><img alt="No telemetry" src="https://img.shields.io/badge/telemetry-none-22C55E"></a>
+  <img alt="Built with Tauri 2, Rust and Svelte 5" src="https://img.shields.io/badge/Tauri%202%20·%20Rust%20·%20Svelte%205-24C8DB?logo=tauri&logoColor=white">
+</p>
+
+<p align="center">
   <img src="docs/gifs/desktop-under-windows.gif" width="860" alt="The whole Windows desktop with Tickpane at the top right: a browser window opens and is dragged over part of the widget, which stays behind it; Show desktop then clears the window and the widget is still there">
+</p>
+
+<p align="center">
+  <sub>Free and open source. If Tickpane is useful to you, a star on GitHub helps other people find it.</sub>
 </p>
 
 ## Why Tickpane
@@ -71,16 +82,15 @@ list in front of a full-screen window; tick something off, and it goes back.
       and Todoist's Quick Add reads the date, project and priority.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/gifs/open-task.gif" alt="A task opens in place, showing its description and three subtasks, and one subtask is ticked off"><br>
-      <b>Open a task in place.</b> Its notes, links and subtasks unfold right under
-      it, with <b>Open in Todoist</b> one click away.
+      <img src="docs/screenshots/compact.png" alt="The widget folded by Compact: Today, 7 tasks, 2 overdue, 3 done"><br>
+      <b>Compact.</b> Fold the widget to one line with today's counts.
     </td>
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/reminder.png" alt="A Tickpane reminder: Call the dentist for a check-up, 8:25 PM, Personal, with Done and Snooze 10 min"><br>
-      <b>Reminders.</b> Windows notifications for tasks with a time, with
-      <b>Done</b> and <b>Snooze</b>, and one calm summary after sleep.
+      <img src="docs/gifs/open-task.gif" alt="A task opens in place, showing its description and three subtasks, and one subtask is ticked off"><br>
+      <b>Open a task in place.</b> Its notes, links and subtasks unfold right under
+      it, with <b>Open in Todoist</b> one click away.
     </td>
     <td width="50%" valign="top">
       <img src="docs/gifs/done-today.gif" alt="The done today count opens the list of completed tasks, one is restored, and the widget goes back to the tasks"><br>
@@ -90,13 +100,14 @@ list in front of a full-screen window; tick something off, and it goes back.
   </tr>
   <tr>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/compact.png" alt="The widget folded by Compact: Today, 7 tasks, 2 overdue, 3 done"><br>
-      <b>Compact.</b> Fold the widget to one line with today's counts.
+      <img src="docs/screenshots/reminder.png" alt="A Tickpane reminder: Call the dentist for a check-up, 8:25 PM, Personal, with Done and Snooze 10 min"><br>
+      <b>Reminders.</b> Windows notifications for tasks with a time, with
+      <b>Done</b> and <b>Snooze</b>, and one calm summary after sleep.
     </td>
     <td width="50%" valign="top">
-      <img src="docs/screenshots/settings.png" alt="The settings window: the two hotkeys, glass opacity, width, text size, compact and the first skins"><br>
-      <b>Make it yours.</b> Glass opacity, width, text size, your own hotkeys,
-      start with Windows.
+      <img src="docs/screenshots/skins.png" alt="The widget in three skins side by side: Midnight, Paper and High contrast"><br>
+      <b>Make it yours.</b> Skins, glass opacity, width, text size, your own
+      hotkeys, start with Windows.
     </td>
   </tr>
 </table>
@@ -107,6 +118,11 @@ reschedule and edit in place, drag a task to another day, move everything
 overdue to today in one go, search every task (offline too), a focus task with
 a timer, full keyboard control while peeking, and an offline copy when the
 internet drops.
+
+<details>
+<summary><b>More: the Timeline, a morning summary, done history, calendar events, offline changes, backups, diagnostics and several monitors</b></summary>
+
+<br>
 
 - **Timeline.** Today on one time axis: your events and your tasks with a time,
   in order, with the free time between them and a line for now. All-day items
@@ -136,9 +152,11 @@ internet drops.
   monitors and comes back to it, and moves to the main monitor if its own is
   unplugged.
 
+</details>
+
 ## Install
 
-1. Download `Tickpane_1.0.0_x64-setup.exe` from the
+1. Download the setup file, `Tickpane_<version>_x64-setup.exe`, from the
    [latest release](https://github.com/bostan7/tickpane/releases/latest).
 2. Run it. It installs for your Windows account only, with no administrator
    rights, and can start Tickpane with Windows.
@@ -155,7 +173,7 @@ internet drops.
 
 The setup file is not code-signed yet, so Windows SmartScreen may stop a
 downloaded copy. Click **More info**, check that the app is
-`Tickpane_1.0.0_x64-setup.exe` from "Unknown publisher", and click **Run
+`Tickpane_<version>_x64-setup.exe` from "Unknown publisher", and click **Run
 anyway**. If Smart App Control is on, Windows blocks unsigned programs entirely.
 See the [install guide](docs/install.md#windows-protected-your-pc) for details.
 
@@ -247,6 +265,14 @@ Windows Credential Manager, never in a file.
 Tickpane has no accounts of its own, no analytics and no telemetry.
 [Where everything is kept →](docs/data-and-privacy.md) · [Privacy policy](PRIVACY.md)
 
+## Contributing
+
+Bug reports, ideas, new skins and pull requests are welcome. Start with
+[CONTRIBUTING.md](CONTRIBUTING.md). You do not need a Todoist, Notion, Google or
+Microsoft account to work on Tickpane: mock services stand in for them
+([testing without a real account](CONTRIBUTING.md#testing-without-a-real-account)).
+To report a security problem, see [SECURITY.md](SECURITY.md).
+
 ## Building from source
 
 Requirements: Windows 11, Node 24, Rust 1.89 (MSVC), the Microsoft C++ Build
@@ -274,6 +300,6 @@ release has the same file attached; it is written afresh at each build.
 
 > Tickpane is an independent project. It is not affiliated with, endorsed by, or
 > sponsored by Doist, the makers of Todoist. It is also not affiliated with or
-> endorsed by Google, which makes Google Tasks and Google Calendar, or by the
-> makers of Obsidian. It is not affiliated with or endorsed by Microsoft, which
-> makes Microsoft To Do and Outlook.
+> endorsed by Notion, by Google, which makes Google Tasks and Google Calendar,
+> by Microsoft, which makes Microsoft To Do and Outlook, or by the makers of
+> Obsidian.

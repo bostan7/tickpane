@@ -1,0 +1,679 @@
+/* Tickpane's website. One stylesheet, no fonts or pictures from elsewhere.
+   Light and dark follow the visitor's system, like the README on GitHub. */
+
+:root {
+  color-scheme: light dark;
+  --bg: #ffffff;
+  --bg-soft: #f6f8fa;
+  --card: #ffffff;
+  --text: #1f2328;
+  --muted: #59636e;
+  --line: #d1d9e0;
+  --link: #0b57d0;
+  --accent: #1d4ed8;
+  --accent-strong: #1e40af;
+  --on-accent: #ffffff;
+  --tick: #2f7bff;
+  --note: #f5c518;
+  --glow: #dbe6fa;
+  --shadow: 0 1px 2px rgba(31, 35, 40, 0.06), 0 12px 32px rgba(31, 35, 40, 0.1);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --bg: #0d1117;
+    --bg-soft: #151b23;
+    --card: #0d1117;
+    --text: #f0f6fc;
+    --muted: #9198a1;
+    --line: #3d444d;
+    --link: #6cb0ff;
+    --accent: #1f6feb;
+    --accent-strong: #1a5fd0;
+    --on-accent: #ffffff;
+    --tick: #4d94ff;
+    --note: #f5c518;
+    --glow: #14233f;
+    --shadow: 0 0 0 1px rgba(240, 246, 252, 0.04), 0 16px 40px rgba(0, 0, 0, 0.5);
+  }
+}
+
+/* Basics */
+
+*,
+*::before,
+*::after {
+  box-sizing: border-box;
+}
+
+html {
+  -webkit-text-size-adjust: 100%;
+  text-size-adjust: 100%;
+  /* Room for the bar that stays at the top of the home page. */
+  scroll-padding-top: 72px;
+}
+
+body {
+  margin: 0;
+  background: var(--bg);
+  color: var(--text);
+  font-family: -apple-system, BlinkMacSystemFont, "Segoe UI Variable Text", "Segoe UI", "Noto Sans",
+    Helvetica, Arial, sans-serif, "Apple Color Emoji", "Segoe UI Emoji";
+  font-size: 1.0625rem;
+  line-height: 1.6;
+}
+
+img,
+video {
+  max-width: 100%;
+  height: auto;
+}
+
+a {
+  color: var(--link);
+  text-underline-offset: 0.18em;
+}
+
+a:hover {
+  text-decoration-thickness: 2px;
+}
+
+:focus-visible {
+  outline: 3px solid var(--tick);
+  outline-offset: 2px;
+  border-radius: 4px;
+}
+
+h1,
+h2,
+h3 {
+  margin: 0;
+  line-height: 1.2;
+  letter-spacing: -0.01em;
+  text-wrap: balance;
+}
+
+h1 {
+  font-size: clamp(2rem, 4.6vw, 3.1rem);
+  font-weight: 700;
+}
+
+h2 {
+  margin-bottom: 32px;
+  font-size: clamp(1.5rem, 3.4vw, 2.1rem);
+  font-weight: 700;
+  text-align: center;
+}
+
+h3 {
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+p {
+  margin: 0 0 1em;
+}
+
+kbd,
+code {
+  font-family: ui-monospace, SFMono-Regular, "Cascadia Mono", "Segoe UI Mono", Consolas,
+    "Liberation Mono", Menlo, monospace;
+}
+
+kbd {
+  display: inline-block;
+  padding: 0.08em 0.45em;
+  border: 1px solid var(--line);
+  border-bottom-width: 2px;
+  border-radius: 6px;
+  background: var(--bg-soft);
+  font-size: 0.82em;
+  line-height: 1.4;
+  white-space: nowrap;
+}
+
+code {
+  padding: 0.12em 0.36em;
+  border-radius: 6px;
+  background: color-mix(in srgb, var(--muted) 16%, transparent);
+  font-size: 0.88em;
+  overflow-wrap: anywhere;
+}
+
+/* Layout */
+
+.wrap {
+  width: min(1080px, 100% - 48px);
+  margin-inline: auto;
+}
+
+.narrow {
+  width: min(760px, 100% - 48px);
+}
+
+section {
+  padding: 72px 0;
+}
+
+.band {
+  border-block: 1px solid var(--line);
+  background: var(--bg-soft);
+}
+
+.skip {
+  position: absolute;
+  top: -80px;
+  left: 12px;
+  z-index: 10;
+  padding: 10px 16px;
+  border-radius: 8px;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.skip:focus {
+  top: 12px;
+}
+
+/* The bar at the top */
+
+.top {
+  border-bottom: 1px solid var(--line);
+  background: var(--bg);
+}
+
+.top.sticky {
+  position: sticky;
+  top: 0;
+  z-index: 5;
+}
+
+.topnav {
+  display: flex;
+  gap: 4px;
+  padding: 7px 0;
+  overflow-x: auto;
+  scrollbar-width: none;
+  white-space: nowrap;
+}
+
+/* Centred with margins, so that on a narrow screen the first link can still
+   be scrolled to. */
+.topnav a:first-child {
+  margin-left: auto;
+}
+
+.topnav a:last-child {
+  margin-right: auto;
+}
+
+.topnav a {
+  padding: 7px 12px;
+  border-radius: 8px;
+  color: var(--text);
+  font-size: 0.94rem;
+  font-weight: 500;
+  text-decoration: none;
+}
+
+.topnav a:hover {
+  background: var(--bg-soft);
+}
+
+.brandbar {
+  padding: 14px 0;
+}
+
+.brand {
+  display: inline-block;
+}
+
+.brand img {
+  display: block;
+  width: 168px;
+}
+
+/* The first screen */
+
+.hero {
+  padding: 52px 0 72px;
+  background: radial-gradient(ellipse 75% 60% at 50% 0, var(--glow), transparent 72%);
+  text-align: center;
+}
+
+.lockup {
+  display: block;
+  width: min(440px, 82vw);
+  margin: 0 auto 26px;
+}
+
+.tagline {
+  margin: 0.45em 0 1em;
+  color: var(--muted);
+  font-size: clamp(1.15rem, 2.5vw, 1.45rem);
+  font-weight: 500;
+}
+
+.lead {
+  max-width: 43em;
+  margin: 0 auto 1.7em;
+  font-size: 1.08rem;
+  text-wrap: pretty;
+}
+
+.cta {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 12px;
+  margin: 0 0 14px;
+}
+
+.button {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-height: 48px;
+  padding: 10px 24px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--card);
+  color: var(--text);
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.button:hover {
+  border-color: var(--muted);
+}
+
+.button.primary {
+  border-color: var(--accent);
+  background: var(--accent);
+  box-shadow: 0 6px 18px color-mix(in srgb, var(--accent) 32%, transparent);
+  color: var(--on-accent);
+}
+
+.button.primary:hover {
+  border-color: var(--accent-strong);
+  background: var(--accent-strong);
+}
+
+.fineprint {
+  margin-bottom: 40px;
+  color: var(--muted);
+  font-size: 0.9rem;
+}
+
+/* The desktop clips */
+
+.clip {
+  display: block;
+  width: 100%;
+  max-width: 960px;
+  margin-inline: auto;
+  aspect-ratio: 16 / 9;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--bg-soft);
+  box-shadow: var(--shadow);
+}
+
+.demo {
+  text-align: center;
+}
+
+.demo + .demo {
+  margin-top: 64px;
+}
+
+.demo p {
+  max-width: 40em;
+  margin: 0.5em auto 1.5em;
+  color: var(--muted);
+}
+
+/* Cards */
+
+.intro {
+  max-width: 40em;
+  margin: -16px auto 32px;
+  color: var(--muted);
+  text-align: center;
+}
+
+.grid {
+  display: grid;
+  gap: 20px;
+}
+
+.grid.two {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 420px), 1fr));
+}
+
+.grid.three {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 290px), 1fr));
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  padding: 24px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  background: var(--card);
+}
+
+.card h3 {
+  margin-bottom: 0.5em;
+}
+
+.card p {
+  margin: 0;
+}
+
+.card .setup {
+  margin-top: auto;
+  padding-top: 14px;
+  color: var(--muted);
+  font-size: 0.93rem;
+}
+
+.more {
+  margin: 32px 0 0;
+  font-weight: 600;
+  text-align: center;
+}
+
+/* Features */
+
+.shots {
+  margin-bottom: 48px;
+}
+
+.shots figure {
+  margin: 0;
+  text-align: center;
+}
+
+.shots img {
+  display: block;
+  width: 100%;
+  max-width: 320px;
+  margin: 0 auto 14px;
+  border-radius: 12px;
+  box-shadow: var(--shadow);
+}
+
+.shots figcaption {
+  max-width: 23em;
+  margin-inline: auto;
+  color: var(--muted);
+  font-size: 0.95rem;
+}
+
+.shots figcaption b {
+  color: var(--text);
+}
+
+.ticks {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 300px), 1fr));
+  gap: 14px 36px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.ticks li {
+  position: relative;
+  padding-left: 30px;
+}
+
+/* A tick drawn from two borders. */
+.ticks li::before {
+  content: "";
+  position: absolute;
+  top: 0.32em;
+  left: 7px;
+  width: 7px;
+  height: 13px;
+  border: solid var(--tick);
+  border-width: 0 3px 3px 0;
+  transform: rotate(45deg);
+}
+
+/* Install */
+
+.steps {
+  margin: 0 0 12px;
+  padding: 0;
+  list-style: none;
+  counter-reset: step;
+}
+
+.steps li {
+  position: relative;
+  min-height: 36px;
+  margin-bottom: 20px;
+  padding-left: 52px;
+  counter-increment: step;
+}
+
+.steps li::before {
+  content: counter(step);
+  position: absolute;
+  top: -3px;
+  left: 0;
+  display: grid;
+  place-items: center;
+  width: 34px;
+  height: 34px;
+  border-radius: 50%;
+  background: var(--accent);
+  color: var(--on-accent);
+  font-weight: 700;
+}
+
+.note {
+  margin: 0 0 24px;
+  padding: 20px 22px;
+  border: 1px solid var(--line);
+  border-left: 4px solid var(--note);
+  border-radius: 10px;
+  background: var(--card);
+}
+
+.note h3 {
+  margin-bottom: 0.4em;
+  font-size: 1.05rem;
+}
+
+.note p {
+  margin: 0;
+}
+
+/* Questions */
+
+details {
+  border-bottom: 1px solid var(--line);
+}
+
+details:first-of-type {
+  border-top: 1px solid var(--line);
+}
+
+summary {
+  position: relative;
+  padding: 16px 36px 16px 0;
+  font-size: 1.05rem;
+  font-weight: 600;
+  list-style: none;
+  cursor: pointer;
+}
+
+summary::-webkit-details-marker {
+  display: none;
+}
+
+/* An arrow that turns when the answer is open. */
+summary::after {
+  content: "";
+  position: absolute;
+  top: 50%;
+  right: 8px;
+  width: 9px;
+  height: 9px;
+  margin-top: -8px;
+  border: solid var(--muted);
+  border-width: 0 2px 2px 0;
+  transform: rotate(45deg);
+}
+
+details[open] > summary::after {
+  margin-top: -2px;
+  transform: rotate(-135deg);
+}
+
+details p {
+  margin: 0 0 18px;
+}
+
+/* The end of the page */
+
+.closing {
+  text-align: center;
+}
+
+.closing h2 {
+  margin-bottom: 16px;
+}
+
+.closing .cta {
+  margin-top: 28px;
+}
+
+.foot {
+  padding: 36px 0 48px;
+  border-top: 1px solid var(--line);
+  font-size: 0.92rem;
+}
+
+.footnav {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 4px 24px;
+  margin-bottom: 20px;
+}
+
+/* A little height, so each link is easy to hit with a finger. */
+.footnav a {
+  display: inline-block;
+  padding: 4px 0;
+}
+
+.disclaimer {
+  max-width: 54em;
+  margin: 0 auto;
+  color: var(--muted);
+  font-size: 0.86rem;
+  text-align: center;
+  text-wrap: pretty;
+}
+
+/* The privacy page and the "not found" page */
+
+.doc {
+  padding: 48px 0 72px;
+}
+
+.doc h1 {
+  margin-bottom: 0.7em;
+  font-size: clamp(1.9rem, 4.6vw, 2.5rem);
+}
+
+.doc h2 {
+  margin: 1.8em 0 0.6em;
+  font-size: 1.4rem;
+  text-align: left;
+}
+
+.doc h3 {
+  margin: 1.4em 0 0.4em;
+  font-size: 1.12rem;
+}
+
+.doc ul,
+.doc ol {
+  margin: 0 0 1em;
+  padding-left: 1.3em;
+}
+
+.doc li {
+  margin-bottom: 0.4em;
+}
+
+.doc blockquote {
+  margin: 0 0 1em;
+  padding: 2px 0 2px 18px;
+  border-left: 4px solid var(--line);
+  color: var(--muted);
+}
+
+.doc table {
+  display: block;
+  margin-bottom: 1em;
+  border-collapse: collapse;
+  overflow-x: auto;
+}
+
+.doc th,
+.doc td {
+  padding: 8px 12px;
+  border: 1px solid var(--line);
+  text-align: left;
+  vertical-align: top;
+}
+
+.lost {
+  padding: 96px 0;
+  text-align: center;
+}
+
+.lost .cta {
+  margin-top: 28px;
+}
+
+/* Small screens */
+
+@media (max-width: 640px) {
+  body {
+    font-size: 1rem;
+  }
+
+  section {
+    padding: 52px 0;
+  }
+
+  .hero {
+    padding: 36px 0 52px;
+  }
+
+  .card {
+    padding: 20px;
+  }
+
+  .cta .button {
+    width: 100%;
+  }
+}
+
+/* Smooth scrolling only for visitors who have not asked for less motion. */
+@media (prefers-reduced-motion: no-preference) {
+  html {
+    scroll-behavior: smooth;
+  }
+}
