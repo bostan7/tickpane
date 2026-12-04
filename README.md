@@ -284,6 +284,11 @@ npm run tauri dev      # run it
 npx tauri build        # build the setup file
 ```
 
+`npm run tauri dev` starts a copy that talks to the real services, so an
+account you connect in it is your real one. To try Tickpane with test data
+instead, run `tools\rig.ps1 start -Build`: it starts mock services and a test
+copy wired to them.
+
 Tests, the mock services that let you try Tickpane without a real account, and
 how the pinning works are in [docs/development.md](docs/development.md); how to
 help is in [CONTRIBUTING.md](CONTRIBUTING.md).

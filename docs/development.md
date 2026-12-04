@@ -14,6 +14,11 @@ npm ci
 npm run tauri dev
 ```
 
+That copy talks to the real services: an account you connect in it is your
+real one, and a notes folder you choose in it is a real one. To try Tickpane
+with test data instead, start it with `tools\rig.ps1 start -Build` (see
+[Testing](#testing)).
+
 To build the installer:
 
 ```

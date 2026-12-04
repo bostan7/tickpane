@@ -30,6 +30,12 @@ npm run tauri dev     # run it with the dev server
 npx tauri build       # build the program and the setup file
 ```
 
+`npm run tauri dev` starts a copy that talks to the real services: an account
+you connect in it is your real one, and a notes folder you choose in it is a
+real one. To try Tickpane with test data instead, run
+`tools\rig.ps1 start -Build` (see
+[Testing without a real account](#testing-without-a-real-account)).
+
 The setup file ends up in `src-tauri\target\release\bundle\nsis\`. Tauri is held
 at one exact version; do not update it in a pull request. After adding,
 removing or updating a dependency there is nothing to do by hand for the
