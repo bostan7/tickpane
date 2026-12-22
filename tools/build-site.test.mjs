@@ -406,7 +406,9 @@ describe("build", () => {
 
 describe("the site's pages", () => {
   const read = (name) => readFileSync(path.join(root, "site", name), "utf8");
-  const pages = readdirSync(path.join(root, "site")).filter((name) => name.endsWith(".html"));
+  // Google Search Console's proof of ownership is one line of text, not a page.
+  const googleFile = "google68e72db702d9c034.html";
+  const pages = readdirSync(path.join(root, "site")).filter((name) => name.endsWith(".html") && name !== googleFile);
   const meta = (html, name) => html.match(new RegExp(`<meta (?:name|property)="${name}" content="([^"]*)"`))?.[1];
   const indexable = pages.filter((name) => meta(read(name), "robots") !== "noindex");
   const address = (name) => (name === "index.html" ? SITE_URL : SITE_URL + name);
@@ -449,6 +451,11 @@ describe("the site's pages", () => {
     const listed = [...read("sitemap.xml").matchAll(/<loc>([^<]*)<\/loc>/g)].map((loc) => loc[1]);
     expect(listed.sort()).toEqual(indexable.map(address).sort());
     expect(read("404.html")).not.toContain('rel="canonical"');
+  });
+
+  it("keeps both proofs Google Search Console looks for, which must stay on the site", () => {
+    expect(read(googleFile)).toBe(`google-site-verification: ${googleFile}`);
+    expect(meta(read("index.html"), "google-site-verification")).toMatch(/^[\w-]{43}$/);
   });
 
   it("is shared with a picture that the build puts on the site", () => {

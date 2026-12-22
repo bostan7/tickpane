@@ -288,7 +288,9 @@ The landing page at <https://bostan7.github.io/tickpane/> is made from the
 `site` folder: three pages (`index.html`, `privacy.html`, `404.html`), one
 stylesheet, one small script, the logo and the desktop clips. It uses no
 framework, loads no fonts or scripts from elsewhere, and has no cookies and no
-analytics.
+analytics. `site/google68e72db702d9c034.html` and the `google-site-verification`
+tag in `index.html` prove to Google Search Console who owns the site; both must
+stay there.
 
 `tools/build-site.mjs` puts the site together. It copies `site`, adds the
 pictures the site shares with the README (so the repo keeps one copy of each),
