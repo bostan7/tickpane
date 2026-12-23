@@ -817,8 +817,9 @@ fn get_pending(app: AppHandle) -> Vec<sync::PendingItem> {
 }
 
 /// Drops one waiting change; the tasks are sent to the page again without
-/// it. The error is a message for the user.
-#[tauri::command]
+/// it. The error is a message for the user. (Off the main thread, from which
+/// the engine must not send the status that comes with it.)
+#[tauri::command(async)]
 fn discard_pending(app: AppHandle, id: String, source: Option<SourceKind>) -> Result<(), String> {
     app.state::<SyncEngine>().discard_pending(&app, source, &id)
 }

@@ -30,6 +30,52 @@ export function focusTaskOf(focus: FocusState | null, data: TaskData, shown: Sou
   return data.tasks.find((task) => task.id === pinned.id && (task.source === undefined || task.source === pinned.source)) ?? null;
 }
 
+/** A focus task that completing it took away, kept until the completion has gone through or failed. */
+export interface ClearedFocus {
+  /** The focus as it was pinned. */
+  task: FocusTask;
+  /** The task's due moment and repetition when it was completed. */
+  due: string | null;
+  repeats: boolean;
+  /** When its completions before this one went through (`ClosedTask.at`): one that is not among them is this one's. */
+  closed: readonly number[];
+}
+
+/** Whether an entry of the focus task's id is its own: of its source, or of the only one there is. */
+const isFocused = (pinned: FocusTask, entry: { id: string; source?: SourceKind }) => entry.id === pinned.id && (entry.source === undefined || entry.source === pinned.source);
+
+/** When the focus task's completions from here went through, as far as they are kept. */
+const closedAt = (pinned: FocusTask, data: TaskData): number[] => (data.closed ?? []).filter((each) => isFocused(pinned, each)).map((each) => each.at);
+
+/** The focus `pinned`, as completing its `task` takes it away. */
+export function clearedFocus(pinned: FocusTask, task: Task, data: TaskData): ClearedFocus {
+  return { task: pinned, due: task.due?.date ?? null, repeats: task.due?.is_recurring ?? false, closed: closedAt(pinned, data) };
+}
+
+/** Whether the completion of a cleared focus task is still under way: its closing entry is there. */
+export function isClosing(cleared: ClearedFocus, data: TaskData): boolean {
+  return data.closing.some((each) => isFocused(cleared.task, each));
+}
+
+/**
+ * What becomes of a cleared focus: "wait" while its completion is under way
+ * (the Undo time, the sending, the offline queue) or has not shown yet (`seen`:
+ * its closing entry has been there). Then "forget" if it went through, which
+ * the engine says (`TaskData.closed`), or if the task is gone, or repeats and
+ * has moved on to another date (it was done elsewhere). Otherwise it failed,
+ * was refused or dropped, and the focus comes "back" with the task. The date
+ * alone does not tell: a task that repeats from the day it is done can get the
+ * one it had again.
+ */
+export function clearedFocusFate(cleared: ClearedFocus, seen: boolean, data: TaskData): "wait" | "back" | "forget" {
+  if (!seen || isClosing(cleared, data)) return "wait";
+  if (closedAt(cleared.task, data).some((at) => !cleared.closed.includes(at))) return "forget";
+  const task = data.tasks.find((each) => isFocused(cleared.task, each));
+  if (!task) return "forget";
+  const repeats = cleared.repeats || (task.due?.is_recurring ?? false);
+  return repeats && (task.due?.date ?? null) !== cleared.due ? "forget" : "back";
+}
+
 /** Milliseconds left in the timer's phase: counting down while running, held while paused. */
 export function remainingMs(timer: FocusTimer, now: number): number {
   const left = timer.endsAt !== null ? timer.endsAt - now : (timer.remaining ?? 0);

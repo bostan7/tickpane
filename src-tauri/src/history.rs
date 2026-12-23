@@ -2,10 +2,11 @@
 //!
 //! Done today (sync/done.rs) knows only the last day and a half, as the
 //! source lists it. This module keeps what it lists, so that the widget can
-//! show the week and a streak of days with something done. It listens to the
-//! app's own `done-today` emits (in Rust, `listen_any`) and folds each list
-//! into `done-history.json` in the cache folder, beside the task caches: never
-//! in a backup, never sent anywhere, and removed with the application data.
+//! show the week and a streak of days with something done. The engine hands it
+//! each list right after the pages were sent it, in the order they were sent
+//! (`SyncEngine::on_done_today`), and it folds each into `done-history.json`
+//! in the cache folder, beside the task caches: never in a backup, never sent
+//! anywhere, and removed with the application data.
 //!
 //! The rules of the fold (`fold`):
 //! - A list that is not `ready` (the source not asked yet) changes nothing.
@@ -36,16 +37,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tauri::{AppHandle, Emitter, Listener, Manager};
+use tauri::{AppHandle, Emitter, Manager};
 
 use crate::diagnostics;
 use crate::settings;
 use crate::source::SourceKind;
 use crate::summary::{format_day, local_clock, parse_day};
-use crate::sync::SyncEngine;
+use crate::sync::{DoneEntry, DoneSource, DoneToday, SyncEngine};
 
-/// The app's own event with what was completed lately (`DONE_EVENT` in sync/done.rs).
-const DONE_EVENT: &str = "done-today";
 /// Tells the pages the history has changed, with all of it (`DoneHistory`).
 const HISTORY_EVENT: &str = "done-history";
 const FILE_VERSION: u32 = 1;
@@ -114,9 +113,10 @@ impl HistoryFile {
 }
 
 // ---------------------------------------------------------------------------
-// What Done today emits. Mirrors `DoneToday` in sync/done.rs, as far as it is read here.
+// What Done today lists: `DoneToday` in sync/done.rs, as far as it is read
+// here. (The tests write their lists as JSON, in the shape the pages are sent.)
 
-#[derive(Debug, Deserialize)]
+#[derive(Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DoneList {
     #[serde(default)]
@@ -138,7 +138,7 @@ enum ListedBy {
     Widget,
 }
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct DoneItem {
     key: String,
@@ -150,6 +150,33 @@ struct DoneItem {
     completed_at: u64,
     #[serde(default)]
     repeats: bool,
+}
+
+impl From<&DoneToday> for DoneList {
+    fn from(list: &DoneToday) -> DoneList {
+        DoneList {
+            items: list.items.iter().map(DoneItem::from).collect(),
+            source: match list.source {
+                DoneSource::Source => ListedBy::Source,
+                DoneSource::Widget => ListedBy::Widget,
+            },
+            ready: list.ready,
+            source_kind: Some(list.source_kind),
+        }
+    }
+}
+
+impl From<&DoneEntry> for DoneItem {
+    fn from(entry: &DoneEntry) -> DoneItem {
+        DoneItem {
+            key: entry.key.clone(),
+            id: entry.id.clone(),
+            content: entry.content.clone(),
+            project_id: entry.project_id.clone(),
+            completed_at: entry.completed_at,
+            repeats: entry.repeats,
+        }
+    }
 }
 
 /// 1 to `MAX_ID` characters, none of them a control character.
@@ -362,12 +389,13 @@ pub struct History {
 }
 
 impl History {
-    /// Reads `done-history.json` and starts listening to Done today.
+    /// Reads `done-history.json` and has the engine hand over what Done
+    /// today lists from now on.
     pub fn start(app: &AppHandle, path: PathBuf) -> History {
         let file = load(&path);
         diagnostics::info("history", &format!("{} completions and {} counted days kept", file.entries.len(), file.counts.len()));
         let handle = app.clone();
-        app.listen_any(DONE_EVENT, move |event| take_list(&handle, event.payload()));
+        app.state::<SyncEngine>().on_done_today(move |list| take_list(&handle, list));
         History { inner: Mutex::new(Inner { file, path }) }
     }
 
@@ -417,21 +445,15 @@ impl History {
     }
 }
 
-/// A Done today list, as it was emitted: folded in for the source it was read for.
-fn take_list(app: &AppHandle, payload: &str) {
-    let list = match serde_json::from_str::<DoneList>(payload) {
-        Ok(list) => list,
-        Err(error) => {
-            eprintln!("history: a done-today list could not be read: {error}");
-            return;
-        }
-    };
+/// A Done today list, as the pages were sent it: folded in for the source it was read for.
+fn take_list(app: &AppHandle, list: &DoneToday) {
     if !list.ready {
         return;
     }
     let (Some(history), Some(engine)) = (app.try_state::<History>(), app.try_state::<SyncEngine>()) else {
         return;
     };
+    let list = DoneList::from(list);
     let (source, active) = filed_under(list.source_kind, engine.default_kind(), &engine.shown());
     history.take(app, &list, source, active, now_ms());
 }
@@ -742,6 +764,24 @@ mod tests {
         // The payload Done today emits reads as a list.
         let emitted = serde_json::json!({ "items": [], "source": "widget", "problem": "Todoist did not give its list.", "staleSince": 5, "ready": true });
         assert!(serde_json::from_value::<DoneList>(emitted).unwrap().ready);
+    }
+
+    #[test]
+    fn a_list_the_engine_hands_over_says_what_the_pages_are_sent() {
+        let entry = DoneEntry {
+            key: "r@5".into(),
+            id: "r".into(),
+            content: "Water the plants".into(),
+            project_id: Some("home".into()),
+            completed_at: 5,
+            repeats: true,
+            no_restore: Some("It repeats.".into()),
+        };
+        for (source, ready, source_kind) in [(DoneSource::Source, true, SourceKind::Notion), (DoneSource::Widget, true, SourceKind::Todoist), (DoneSource::Source, false, SourceKind::Markdown)] {
+            let handed = DoneToday { items: vec![entry.clone()], source, problem: None, stale_since: None, ready, source_kind };
+            let sent: DoneList = serde_json::from_value(serde_json::to_value(&handed).unwrap()).unwrap();
+            assert_eq!(DoneList::from(&handed), sent);
+        }
     }
 
     #[test]

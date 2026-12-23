@@ -2,15 +2,19 @@ import { describe, expect, it } from "vitest";
 import type { FocusState, FocusTimer } from "./backend";
 import {
   FOCUS_PRESETS,
+  clearedFocus,
+  clearedFocusFate,
   clock,
   focusFromTask,
   focusTaskOf,
+  isClosing,
   lengthProblem,
   parseMinutes,
   presetsFor,
   progress,
   remainingMs,
   timerLabel,
+  type ClearedFocus,
 } from "./focus";
 import type { Task, TaskData } from "./todoist";
 
@@ -20,13 +24,14 @@ function task(id: string, fields: Partial<Task> = {}): Task {
   return { id, content: "Task", description: "", project_id: "inbox", section_id: null, parent_id: null, child_order: 0, day_order: 0, priority: 1, due: null, labels: [], ...fields };
 }
 
-const data = (tasks: Task[], closing: TaskData["closing"] = []): TaskData => ({
+const data = (tasks: Task[], closing: TaskData["closing"] = [], closed?: TaskData["closed"]): TaskData => ({
   tasks,
   projects: [{ id: "inbox", name: "Inbox", color: "blue", parent_id: null, child_order: 0, inbox_project: true }],
   sections: [],
   labels: [],
   filters: [],
   closing,
+  ...(closed && { closed }),
 });
 
 const state = (part: Partial<FocusState> = {}): FocusState => ({ task: null, timer: null, workMinutes: 25, breakMinutes: 5, ...part });
@@ -174,5 +179,112 @@ describe("presetsFor", () => {
 describe("focusFromTask", () => {
   it("pins the task with its source and its name as plain text", () => {
     expect(focusFromTask(task("9", { content: "**Write** [report](https://example.com)" }), "notion")).toEqual({ source: "notion", id: "9", title: "Write report" });
+  });
+});
+
+describe("clearedFocus", () => {
+  const pinned: ClearedFocus["task"] = { source: "todoist", id: "a", title: "A" };
+
+  it("keeps the focus as it was pinned, with the task's date and whether it repeats", () => {
+    const daily = task("a", { due: { date: "2026-11-09", string: "every day", is_recurring: true } });
+    expect(clearedFocus(pinned, daily, data([daily]))).toEqual({ task: pinned, due: "2026-11-09", repeats: true, closed: [] });
+    expect(clearedFocus(pinned, task("a"), data([task("a")]))).toEqual({ task: pinned, due: null, repeats: false, closed: [] });
+  });
+
+  it("knows the completions of the task from before, and of no other", () => {
+    const closed: TaskData["closed"] = [
+      { id: "a", at: 1, source: "todoist" },
+      { id: "b", at: 2, source: "todoist" },
+      { id: "a", at: 3, source: "notion" },
+      { id: "a", at: 4, source: "todoist" },
+    ];
+    expect(clearedFocus(pinned, task("a"), data([task("a")], [], closed)).closed).toEqual([1, 4]);
+  });
+});
+
+describe("clearedFocusFate", () => {
+  const cleared = (part: Partial<ClearedFocus> = {}): ClearedFocus => ({ task: { source: "todoist", id: "a", title: "A" }, due: null, repeats: false, closed: [], ...part });
+  const on = (date: string, is_recurring = false) => ({ date, string: is_recurring ? "every day" : date, is_recurring });
+  const closing: TaskData["closing"] = [{ id: "a", undoable: true }];
+
+  it("waits while the closing entry is there, seen or not yet marked so", () => {
+    expect(isClosing(cleared(), data([task("a")], closing))).toBe(true);
+    expect(clearedFocusFate(cleared(), true, data([task("a")], closing))).toBe("wait");
+    expect(clearedFocusFate(cleared(), false, data([task("a")], closing))).toBe("wait");
+  });
+
+  it("waits for a closing entry that has not come yet", () => {
+    expect(isClosing(cleared(), data([task("a")]))).toBe(false);
+    expect(clearedFocusFate(cleared(), false, data([task("a")]))).toBe("wait");
+    expect(clearedFocusFate(cleared(), false, data([]))).toBe("wait");
+  });
+
+  it("forgets a completion that went through: the task is gone, or its source is no longer shown", () => {
+    expect(clearedFocusFate(cleared(), true, data([task("b")]))).toBe("forget");
+    // Only another source's task of the same id is left.
+    expect(clearedFocusFate(cleared(), true, data([task("a", { source: "notion" })]))).toBe("forget");
+  });
+
+  it("brings the focus back with a one-off task that was refused", () => {
+    expect(clearedFocusFate(cleared(), true, data([task("a")]))).toBe("back");
+    expect(clearedFocusFate(cleared({ due: "2026-11-09" }), true, data([task("a", { due: on("2026-11-09") })]))).toBe("back");
+    // Another date on a task that never repeated is only a change of date.
+    expect(clearedFocusFate(cleared({ due: "2026-11-09" }), true, data([task("a", { due: on("2026-11-12") })]))).toBe("back");
+  });
+
+  it("forgets a repeating task that has moved on to its next date", () => {
+    const was = cleared({ due: "2026-11-09", repeats: true });
+    expect(clearedFocusFate(was, true, data([task("a", { due: on("2026-11-10", true) })]))).toBe("forget");
+    // Repeating then but not now, and the other way round.
+    expect(clearedFocusFate(was, true, data([task("a", { due: on("2026-11-10") })]))).toBe("forget");
+    expect(clearedFocusFate(was, true, data([task("a")]))).toBe("forget");
+    expect(clearedFocusFate(cleared({ due: "2026-11-09" }), true, data([task("a", { due: on("2026-11-10", true) })]))).toBe("forget");
+  });
+
+  it("brings the focus back with a repeating task that was refused, still on its date", () => {
+    const was = cleared({ due: "2026-11-09T18:00:00", repeats: true });
+    expect(clearedFocusFate(was, true, data([task("a", { due: on("2026-11-09T18:00:00", true) })]))).toBe("back");
+  });
+
+  it("forgets a repeating task that was done although its next date is the one it had", () => {
+    // "every day when done", due tomorrow and done today: the next one is tomorrow's again.
+    const was = cleared({ due: "2026-11-10", repeats: true });
+    const again = task("a", { due: on("2026-11-10", true) });
+    expect(clearedFocusFate(was, true, data([again], [], [{ id: "a", at: 5 }]))).toBe("forget");
+    // Confirmed, but still out of sight until a sync brings its next date.
+    expect(clearedFocusFate(was, true, data([again], [{ id: "a", undoable: false }], [{ id: "a", at: 5 }]))).toBe("wait");
+  });
+
+  it("brings the focus back with a repeating task that was refused, though it was done before", () => {
+    // Its earlier completions, known when it was ticked, say nothing of this one.
+    const was = cleared({ due: "2026-11-10", repeats: true, closed: [1, 5] });
+    const still = task("a", { due: on("2026-11-10", true) });
+    const before: TaskData["closed"] = [{ id: "a", at: 1 }, { id: "a", at: 5 }];
+    expect(clearedFocusFate(was, true, data([still], [], before))).toBe("back");
+    // Nor does one that is no longer kept, nor another task's.
+    expect(clearedFocusFate(was, true, data([still], [], [{ id: "a", at: 5 }, { id: "b", at: 9 }]))).toBe("back");
+    // This one's own does.
+    expect(clearedFocusFate(was, true, data([still], [], [...before, { id: "a", at: 9 }]))).toBe("forget");
+  });
+
+  it("waits through the offline queue, however long, and comes back when that is refused", () => {
+    const queued = data([task("a")], [{ id: "a", undoable: false }]);
+    for (const payload of [data([task("a")], closing), queued, queued, { ...queued }]) {
+      expect(clearedFocusFate(cleared(), true, payload)).toBe("wait");
+    }
+    expect(clearedFocusFate(cleared(), true, data([task("a")]))).toBe("back");
+  });
+
+  it("goes by its own source where two have the same id", () => {
+    const todoist = task("a", { source: "todoist" });
+    const notion = task("a", { source: "notion" });
+    const other: TaskData["closing"] = [{ id: "a", undoable: false, source: "notion" }];
+    expect(isClosing(cleared(), data([notion, todoist], other))).toBe(false);
+    expect(clearedFocusFate(cleared(), true, data([notion, todoist], other))).toBe("back");
+    expect(clearedFocusFate(cleared(), true, data([notion, todoist], [{ id: "a", undoable: false, source: "todoist" }]))).toBe("wait");
+    expect(clearedFocusFate(cleared(), true, data([notion], other))).toBe("forget");
+    // The other source's completion is not the focus task's.
+    expect(clearedFocusFate(cleared(), true, data([notion, todoist], [], [{ id: "a", at: 5, source: "notion" }]))).toBe("back");
+    expect(clearedFocusFate(cleared(), true, data([notion, todoist], [], [{ id: "a", at: 5, source: "todoist" }]))).toBe("forget");
   });
 });

@@ -61,7 +61,6 @@
     type NewEvent,
     type PendingItem,
     type FocusState,
-    type FocusTask,
     type SourceKind,
     type SyncStatus,
     type TimerAction,
@@ -110,10 +109,10 @@
   } from "../lib/event-edits";
   import { DeferredDeletes, draggedEventKey, eventDragId, eventDropDay, stillHidden, visibleEvents, withKey, withoutKey } from "../lib/widget-events";
   import { placeCandidates, sameView, searchStatus, searchTitle } from "../lib/find";
-  import { FOCUS_PRESETS, focusFromTask, focusTaskOf, presetsFor, timerLabel } from "../lib/focus";
+  import { clearedFocus, clearedFocusFate, FOCUS_PRESETS, focusFromTask, focusTaskOf, isClosing, presetsFor, timerLabel, type ClearedFocus } from "../lib/focus";
   import { hotkeyWarning } from "../lib/hotkeys";
   import { afterCompleting, listKey, nextRow, type KeyPlace } from "../lib/keys";
-  import { dropDayOf, MOVE_UNDO_MS, moveSummary, nudgeDay, stripDays, undoMoveEdit } from "../lib/moves";
+  import { dropDayOf, isDropHover, MOVE_UNDO_MS, moveSummary, nudgeDay, stripDays, undoMoveEdit, type DropTarget } from "../lib/moves";
   import {
     addProjectId,
     addTargetFor,
@@ -309,8 +308,8 @@
   let dragging = $state.raw<{ id: string; name: string } | null>(null);
   /** The key of the event being dragged, while it is one. */
   const draggingEvent = $derived(dragging ? draggedEventKey(dragging.id) : null);
-  /** The `data-drop-day` of the drop target under the pointer while a task is dragged. */
-  let dropHover = $state<string | null>(null);
+  /** The drop target under the pointer while a task is dragged. */
+  let dropHover = $state.raw<DropTarget | null>(null);
   /** Where the label that follows the pointer is. */
   let ghostAt = $state.raw({ x: 0, y: 0 });
 
@@ -322,9 +321,9 @@
   let undoAction = $state.raw<{ text: string; serial: number; run: () => void } | null>(null);
   let undoSerial = 0;
   let undoTimer: ReturnType<typeof setTimeout> | undefined;
-  /** The focus task that completing it took away, to put back if the completion is undone. */
-  let focusCleared = $state.raw<FocusTask | null>(null);
-  /** Its closing entry has been seen, so once that is gone there is nothing left to undo. */
+  /** The focus task that completing it took away, to put back if the completion is undone or fails. */
+  let focusCleared = $state.raw<ClearedFocus | null>(null);
+  /** Its closing entry has been seen, so once that is gone the completion has gone through or failed. */
   let focusClearedSeen = false;
 
   /** The last thing the user did was press a key, not the pointer: a move made then is followed by the keyboard. */
@@ -995,35 +994,44 @@
   // The backend hides the task at once and tells Todoist a few seconds later,
   // which is what makes Undo possible. `row` is the row the keyboard left it
   // from, which takes part in the list again if the task stays. Completing the
-  // focus task takes the focus away at once; Undo puts it back.
+  // focus task takes the focus away at once; Undo, or a failure, puts it back.
   function complete(task: Task, row?: HTMLElement) {
     if (open?.id === task.id) open = null;
     const pinned = focusTask?.id === task.id ? (focus?.task ?? null) : null;
-    if (pinned) {
-      focusCleared = pinned;
+    const cleared = pinned ? clearedFocus(pinned, task, data) : null;
+    if (cleared) {
+      focusCleared = cleared;
       focusClearedSeen = false;
       setFocus(null).then(applyFocus, sayFailure);
     }
     completeTask(task.id, task.source).catch((reason) => {
       if (row) delete row.dataset.leaving;
-      if (pinned && focusCleared === pinned) putFocusBack();
+      if (cleared && focusCleared === cleared) putFocusBack();
       say(messageOf(reason));
     });
   }
 
-  // A focus task taken away by completing it is kept for Undo until its
-  // completion can no longer be undone: once its closing entry has come and gone.
+  // A focus task taken away by completing it is kept until its completion has
+  // gone through or failed, which may be long after, from the offline queue
+  // (src/lib/focus.ts). A task that comes back brings its focus with it,
+  // unless another has been pinned meanwhile.
   $effect(() => {
     const cleared = focusCleared;
     if (cleared === null) return;
-    if (data.closing.some((each) => each.id === cleared.id)) focusClearedSeen = true;
-    else if (focusClearedSeen) focusCleared = null;
+    if (isClosing(cleared, data)) focusClearedSeen = true;
+    const fate = clearedFocusFate(cleared, focusClearedSeen, data);
+    if (fate === "wait") return;
+    // Until the backend has answered, the pinned task can still be the cleared one itself.
+    const pinned = untrack(() => focus?.task);
+    const another = !!pinned && (pinned.id !== cleared.task.id || pinned.source !== cleared.task.source);
+    if (fate === "back" && !another) putFocusBack();
+    else focusCleared = null;
   });
 
   function putFocusBack() {
     const cleared = focusCleared;
     focusCleared = null;
-    if (cleared) setFocus(cleared).then(applyFocus, sayFailure);
+    if (cleared) setFocus(cleared.task).then(applyFocus, sayFailure);
   }
 
   /**
@@ -1040,7 +1048,7 @@
     }
     if (!undoText) return;
     const cleared = focusCleared;
-    if (cleared && data.closing.some((each) => each.id === cleared.id && each.undoable)) putFocusBack();
+    if (cleared && data.closing.some((each) => each.id === cleared.task.id && each.undoable)) putFocusBack();
     void undoComplete();
   }
 
@@ -1478,7 +1486,7 @@
       },
       move: (x, y, target) => {
         ghostAt = { x, y };
-        if (target !== dropHover) dropHover = target;
+        if (target?.day !== dropHover?.day || target?.strip !== dropHover?.strip) dropHover = target;
       },
       drop: (id, target) => {
         const eventKey = draggedEventKey(id);
@@ -1853,7 +1861,7 @@
               <button
                 class="group-head"
                 class:drop-target={target !== null}
-                class:drop-hover={target !== null && dropHover === target}
+                class:drop-hover={isDropHover(dropHover, target, false)}
                 class:roomy={target !== null && group.count === 0 && group.events.length === 0}
                 data-drop-day={target ?? undefined}
                 type="button"
@@ -1873,7 +1881,7 @@
                 class="group-head"
                 class:with-action={group.id === OVERDUE_GROUP}
                 class:drop-target={target !== null}
-                class:drop-hover={target !== null && dropHover === target}
+                class:drop-hover={isDropHover(dropHover, target, false)}
                 class:roomy={target !== null && group.count === 0 && group.events.length === 0}
                 data-drop-day={target ?? undefined}
               >

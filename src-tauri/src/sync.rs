@@ -17,6 +17,14 @@
 //! Changes that cannot reach the source wait in its queue (`queue`), on disk,
 //! and show at once laid over the snapshot; they are sent after the next
 //! successful sync.
+//!
+//! The pages hear of a lane's state from several threads. What the filter
+//! found, what was completed and how the syncing goes are therefore read when
+//! they are sent, one sender at a time for each (`Lane::publish_filter`,
+//! `publish_done`, `emit_status`), and never sent from the main thread (why:
+//! `Lane::emitting_filter`), so that an older state never comes after a newer
+//! one. The tasks, which can be large, carry a number instead
+//! (`TaskData::seq`), and the page keeps the newest.
 
 mod actions;
 mod done;
@@ -28,7 +36,7 @@ mod tests;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
@@ -36,9 +44,9 @@ use tauri::{AppHandle, Emitter, Manager, Runtime};
 use tokio::sync::Notify;
 
 pub use self::actions::{TaskEdit, Unchanged};
-use self::actions::{ClosingTask, Closings, Preview};
-pub use self::done::DoneToday;
-use self::done::{Done, DONE_EVENT};
+use self::actions::{ClosedTask, ClosingTask, Closings, Preview};
+use self::done::Done;
+pub use self::done::{DoneEntry, DoneSource, DoneToday};
 pub use self::hub::{start, SyncEngine};
 pub use self::queue::{PendingItem, PendingMark};
 use self::queue::Queued;
@@ -166,6 +174,12 @@ pub struct TaskData {
     /// Tasks the user ticked off that the source has not confirmed as done yet.
     /// They are still in the snapshot; the page leaves them out.
     pub closing: Vec<ClosingTask>,
+    /// The completions made here that the source has confirmed, in the last
+    /// two days (`Snapshot::closed_here`). By these the page can tell a task
+    /// that was done from one that is back (refused, dropped or undone) once
+    /// it has left `closing`. Its date does not say: a repeating task that
+    /// counts from the day it is done can get the date it had.
+    pub closed: Vec<ClosedTask>,
     /// The tasks (and temporary tasks) with a change waiting to be sent.
     pub pending: Vec<PendingMark>,
     /// Counts up with each reading of the tasks, in the order the engine
@@ -209,6 +223,9 @@ struct Session {
     generation: u64,
 }
 
+/// Told of each done list (`SyncEngine::on_done_today`).
+type DoneListener = Arc<dyn Fn(&DoneToday) + Send + Sync>;
+
 /// One source's engine. Its source is fixed when it is made; the hub shows
 /// and hides it.
 pub struct Lane {
@@ -239,6 +256,23 @@ pub struct Lane {
     /// neither read nor kept aside when it was loaded: it is not written over
     /// until it can be kept aside.
     queue_file: Mutex<bool>,
+    /// Held while the pages are told what the filter found, what was
+    /// completed or how the syncing goes, so that they hear in order: whoever
+    /// has the turn reads the state as it is by then, and sends it before the
+    /// next one reads. One for each, so that a done list on its way into the
+    /// history's file holds up neither of the others. Never waited for with
+    /// the lane's own lock held, which is let go before anything is sent.
+    ///
+    /// None of the three may be sent from the main thread. What that thread
+    /// sends reaches a web view at once; what any other sends is posted to
+    /// the event loop, and reaches it when the main thread comes to it. So a
+    /// newer state sent from there would go past an older one still on its
+    /// way, and the page would end with the older, whoever had the turn.
+    emitting_filter: Mutex<()>,
+    emitting_done: Mutex<()>,
+    emitting_status: Mutex<()>,
+    /// Told of each done list right after the pages (`publish_done`). Set once.
+    done_listener: OnceLock<DoneListener>,
 }
 
 /// What a step taken together with a sync response changed.
@@ -270,6 +304,15 @@ struct Inner {
     /// Query of the filter view, while that view is showing.
     filter_query: Option<String>,
     filter: Option<FilterResult>,
+    /// Counts the changes of `filter` that the pages are to hear of (`filter_changed`).
+    filter_revision: u64,
+    /// The last of them they were sent (`Lane::publish_filter`).
+    filter_sent: u64,
+    /// The number of the last request that ran the filter (`Lane::fetch_filter`).
+    filter_asked: u64,
+    /// The request whose answer was the last one taken: the answer to an
+    /// earlier one, should it still come, is out of date.
+    filter_answered: u64,
     filter_fetched: Option<Instant>,
     /// Re-run the filter on the next cycle even if nothing changed (manual refresh).
     filter_forced: bool,
@@ -312,6 +355,10 @@ impl Inner {
             snapshot,
             filter_query,
             filter: None,
+            filter_revision: 0,
+            filter_sent: 0,
+            filter_asked: 0,
+            filter_answered: 0,
             filter_fetched: None,
             filter_forced: false,
             failures: 0,
@@ -362,6 +409,18 @@ impl Inner {
         self.filter_query.is_some() || self.filter.is_some()
     }
 
+    /// Puts another answer of the filter in place, or none, for
+    /// `Lane::publish_filter` to send.
+    fn set_filter(&mut self, filter: Option<FilterResult>) {
+        self.filter = filter;
+        self.filter_changed();
+    }
+
+    /// The filter's answer has changed, and the pages are to hear of it.
+    fn filter_changed(&mut self) {
+        self.filter_revision += 1;
+    }
+
     /// Whether the tasks on show are still the ones `session` asked for.
     fn holds(&self, session: &Session) -> bool {
         self.source == session.kind && self.generation == session.generation && self.token.as_deref() == Some(session.token.as_str())
@@ -370,7 +429,8 @@ impl Inner {
     /// Puts other tasks and another queue of this source in place of the
     /// ones it holds: when it is shown (from its cache), hidden (none), or
     /// given another Notion database. Ticked tasks, the done list and the
-    /// filter belong to the ones that leave.
+    /// filter belong to the ones that leave. Whether the pages are to hear
+    /// that the filter's answer is gone is for the caller (`filter_changed`).
     fn install(&mut self, token: Option<String>, snapshot: Snapshot, queue: Vec<Queued>) {
         self.generation += 1;
         self.auth = if token.is_some() { Auth::Ok } else { Auth::Missing };
@@ -450,6 +510,10 @@ impl Lane {
             accounts: tokio::sync::Mutex::new(()),
             flush_gate: tokio::sync::Mutex::new(()),
             queue_file: Mutex::new(stuck),
+            emitting_filter: Mutex::new(()),
+            emitting_done: Mutex::new(()),
+            emitting_status: Mutex::new(()),
+            done_listener: OnceLock::new(),
         }
     }
 
@@ -571,25 +635,29 @@ impl Lane {
         self.wake.notify_one();
     }
 
-    /// Tells the lane which filter the page is showing, or `None` for the other views.
+    /// Tells the lane which filter the page is showing, or `None` for the
+    /// other views. Called on the main thread, so the page hears that the
+    /// last answer is gone from a task (`emitting_filter`).
     pub fn set_filter_query<R: Runtime>(&self, app: &AppHandle<R>, query: Option<String>) {
+        let run = query.is_some();
         {
             let mut inner = self.lock();
             if inner.filter_query == query {
                 return;
             }
-            inner.filter_query = query.clone();
-            inner.filter = None;
+            inner.filter_query = query;
+            inner.set_filter(None);
             inner.filter_fetched = None;
         }
-        emit(app, FILTER_EVENT, Option::<FilterResult>::None);
-        if query.is_some() {
-            // Run it straight away rather than waiting for the next sync cycle.
-            let (app, kind) = (app.clone(), self.kind);
-            tauri::async_runtime::spawn(async move {
-                app.state::<SyncEngine>().lane(kind).fetch_filter(&app).await;
-            });
-        }
+        let (app, kind) = (app.clone(), self.kind);
+        tauri::async_runtime::spawn(async move {
+            let lane = app.state::<SyncEngine>().lane(kind).clone();
+            lane.publish_filter(&app);
+            if run {
+                // Run it straight away rather than waiting for the next sync cycle.
+                lane.fetch_filter(&app).await;
+            }
+        });
     }
 
     /// Checks this source's secret and, if the source accepts it, saves it.
@@ -647,9 +715,13 @@ impl Lane {
             return;
         }
 
-        let (snapshot, data, held_filter) = {
+        let (snapshot, data) = {
             let mut inner = self.lock();
-            let held_filter = inner.holds_filter();
+            // The filter, if this source runs it, runs again in the next cycle
+            // (its query stays); a source without one has no answer to clear.
+            if inner.holds_filter() {
+                inner.set_filter(None);
+            }
             inner.token = Some(token);
             inner.generation += 1;
             inner.snapshot = fresh;
@@ -658,7 +730,6 @@ impl Lane {
             inner.error = None;
             inner.setup = None;
             inner.failures = 0;
-            inner.filter = None;
             inner.filter_fetched = None;
             inner.cache_saved_ms = now;
             // Tasks ticked off under the previous account are not this account's to complete.
@@ -669,16 +740,12 @@ impl Lane {
             // before it is sent, once a sync has read them.
             inner.queue_blocked = true;
             inner.done = Done::for_source(self.kind);
-            (inner.snapshot.clone(), task_data(&inner), held_filter)
+            (inner.snapshot.clone(), task_data(&inner))
         };
         self.keep_cache(&snapshot);
         emit(app, DATA_EVENT, data);
-        // The filter, if this source runs it, runs again in the next cycle
-        // (its query stays); a source without one has no answer to clear.
-        if held_filter {
-            emit(app, FILTER_EVENT, Option::<FilterResult>::None);
-        }
-        emit(app, DONE_EVENT, self.done_today());
+        self.publish_filter(app);
+        self.publish_done(app);
         self.emit_status(app);
         self.want_done(app);
         // The loop may be parked waiting for a token; get it going again.
@@ -711,12 +778,14 @@ impl Lane {
             let mut inner = self.lock();
             inner.connected = token.is_some();
             inner.install(token, snapshot, waiting);
+            // Whatever source it is: none has an answer of its filter yet.
+            inner.filter_changed();
             inner.shown = true;
             task_data(&inner)
         };
-        emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+        self.publish_filter(app);
         emit(app, DATA_EVENT, data);
-        emit(app, DONE_EVENT, self.done_today());
+        self.publish_done(app);
         self.emit_status(app);
         self.want_done(app);
         self.wake.notify_one();
@@ -861,7 +930,7 @@ impl Lane {
             inner.error = None;
             inner.setup = None;
             inner.snapshot = Snapshot::default();
-            inner.filter = None;
+            inner.set_filter(None);
             inner.filter_fetched = None;
             inner.filter_forced = false;
             inner.failures = 0;
@@ -881,9 +950,9 @@ impl Lane {
         let dropped = self.forget_queue(waiting);
         let note = joined(joined(joined(unsent, dropped), ended), self.forget_cache());
 
-        emit(app, FILTER_EVENT, Option::<FilterResult>::None);
+        self.publish_filter(app);
         emit(app, DATA_EVENT, data);
-        emit(app, DONE_EVENT, self.done_today());
+        self.publish_done(app);
         self.emit_status(app);
         Ok((note, true))
     }
@@ -919,23 +988,24 @@ impl Lane {
             // What waits, and what was ticked, is about the pages of the
             // database in use: sent first, or the change waits. The other
             // database is put in use in the same step as its tasks leave.
-            let ((data, held_filter), gate) = self
+            let (data, gate) = self
                 .when_all_sent(app, |inner| {
                     notion.set_mapping(Some(mapping));
                     let held_filter = inner.holds_filter();
                     let token = inner.token.take();
                     // Nothing waits and nothing ticked is unconfirmed (`when_all_sent`).
                     inner.install(token, Snapshot::default(), Vec::new());
-                    (task_data(inner), held_filter)
+                    // Notion runs no filter, so this says nothing to the page
+                    // about the filter answer of the source that runs one.
+                    if held_filter {
+                        inner.filter_changed();
+                    }
+                    task_data(inner)
                 })
                 .await?;
-            // Notion runs no filter, so this says nothing to the page
-            // about the filter answer of the source that runs one.
-            if held_filter {
-                emit(app, FILTER_EVENT, Option::<FilterResult>::None);
-            }
+            self.publish_filter(app);
             emit(app, DATA_EVENT, data);
-            emit(app, DONE_EVENT, self.done_today());
+            self.publish_done(app);
             drop(gate);
         } else {
             notion.set_mapping(Some(mapping));
@@ -1042,7 +1112,7 @@ impl Lane {
         also: impl FnOnce(&mut Inner) -> Touched,
     ) -> Option<bool> {
         let now = now_ms();
-        let (data, filter, to_save, run_filter, read_done) = {
+        let (data, filter_touched, to_save, run_filter, read_done) = {
             let mut inner = self.lock();
             if !inner.holds(session) {
                 return None;
@@ -1062,6 +1132,14 @@ impl Lane {
             changed |= inner.closing.release_confirmed();
             let touched = also(&mut inner);
             changed |= touched.data;
+            if touched.filter {
+                // As good as the answer to a request made just now: that of
+                // one still on its way may be from before the ticked tasks
+                // were done, and would bring them back.
+                inner.filter_asked += 1;
+                inner.filter_answered = inner.filter_asked;
+                inner.filter_changed();
+            }
             inner.auth = Auth::Ok;
             inner.phase = Phase::Idle;
             inner.error = None;
@@ -1077,7 +1155,7 @@ impl Lane {
             let filter_stale = inner.filter_fetched.is_none_or(|at| at.elapsed() >= FILTER_MAX_AGE);
             let run_filter = inner.filter_query.is_some() && (changed || filter_stale || inner.filter_forced);
             inner.filter_forced = false;
-            (changed.then(|| task_data(&inner)), touched.filter.then(|| inner.filter.clone()), to_save, run_filter, read_done)
+            (changed.then(|| task_data(&inner)), touched.filter, to_save, run_filter, read_done)
         };
 
         if let Some(snapshot) = to_save {
@@ -1085,8 +1163,8 @@ impl Lane {
         }
         // The filter result goes first: a task taken out of both lists must not
         // show for a moment from the filter's copy of it.
-        if let Some(filter) = filter {
-            emit(app, FILTER_EVENT, filter);
+        if filter_touched {
+            self.publish_filter(app);
         }
         if let Some(data) = data {
             emit(app, DATA_EVENT, data);
@@ -1128,7 +1206,7 @@ impl Lane {
 
     fn finish_err<R: Runtime>(&self, app: &AppHandle<R>, session: &Session, cursor: &str, error: ApiError) -> Duration {
         let name = session.kind.name();
-        let (delay, filter_notice) = {
+        let (delay, noticed) = {
             let mut inner = self.lock();
             if !inner.holds(session) {
                 return MIN_GAP;
@@ -1147,8 +1225,9 @@ impl Lane {
                 }),
                 _ => None,
             };
-            if filter_notice.is_some() {
-                inner.filter = filter_notice.clone();
+            let noticed = filter_notice.is_some();
+            if noticed {
+                inner.set_filter(filter_notice);
             }
 
             let backoff = Duration::from_secs(RETRY_DELAYS[(inner.failures as usize - 1).min(RETRY_DELAYS.len() - 1)]);
@@ -1190,23 +1269,28 @@ impl Lane {
                     backoff.max(Duration::from_secs(60))
                 }
             };
-            (delay, filter_notice)
+            (delay, noticed)
         };
-        if let Some(notice) = filter_notice {
-            emit(app, FILTER_EVENT, Some(notice));
+        if noticed {
+            self.publish_filter(app);
         }
         self.emit_status(app);
         delay
     }
 
-    /// Runs the filter on show and publishes the result if that filter is still the one on show.
+    /// Runs the filter on show and publishes the result if that filter is
+    /// still the one on show. Two runs can be out at once (the one that
+    /// choosing a filter starts, and a cycle's or a change's), and may be
+    /// answered in either order: they are numbered as they start, and an
+    /// answer never takes the place of a later request's.
     async fn fetch_filter<R: Runtime>(&self, app: &AppHandle<R>) {
-        let (session, query) = {
-            let inner = self.lock();
-            match (inner.session(), &inner.filter_query) {
-                (Some(session), Some(query)) => (session, query.clone()),
-                _ => return,
-            }
+        let (session, query, number) = {
+            let mut inner = self.lock();
+            let (Some(session), Some(query)) = (inner.session(), inner.filter_query.clone()) else {
+                return;
+            };
+            inner.filter_asked += 1;
+            (session, query, inner.filter_asked)
         };
         let source = self.sources.get(session.kind);
         let result = match source.filter(&session.token, &query).await {
@@ -1218,31 +1302,53 @@ impl Lane {
                 // Connection trouble: keep showing an earlier result for this query if there is one.
                 let mut inner = self.lock();
                 let has_earlier = inner.filter.as_ref().is_some_and(|earlier| earlier.query == query && earlier.tasks.is_some());
-                if has_earlier || inner.filter_query.as_deref() != Some(query.as_str()) || !inner.holds(&session) {
+                if has_earlier || number < inner.filter_answered || inner.filter_query.as_deref() != Some(query.as_str()) || !inner.holds(&session) {
                     return;
                 }
-                let result = FilterResult { source: session.kind, query, tasks: None, error: Some(sentence(&error.describe(session.kind))) };
-                inner.filter = Some(result.clone());
+                // No answer, so it does not count as one: that of an earlier
+                // request still on its way is taken when it comes.
+                let error = Some(sentence(&error.describe(session.kind)));
+                inner.set_filter(Some(FilterResult { source: session.kind, query, tasks: None, error }));
                 drop(inner);
-                emit(app, FILTER_EVENT, Some(result));
+                self.publish_filter(app);
                 return;
             }
         };
 
-        let publish = {
+        let changed = {
             let mut inner = self.lock();
-            // Another filter is showing by now, or the account was disconnected meanwhile.
-            if inner.filter_query.as_deref() != Some(query.as_str()) || !inner.holds(&session) {
+            // Another filter is showing by now, the account was disconnected
+            // meanwhile, or a later request has been answered already.
+            if inner.filter_query.as_deref() != Some(query.as_str()) || !inner.holds(&session) || number < inner.filter_answered {
                 return;
             }
+            inner.filter_answered = number;
             inner.filter_fetched = Some(Instant::now());
             let changed = inner.filter.as_ref() != Some(&result);
-            inner.filter = Some(result.clone());
+            if changed {
+                inner.set_filter(Some(result));
+            }
             changed
         };
-        if publish {
-            emit(app, FILTER_EVENT, Some(result));
+        if changed {
+            self.publish_filter(app);
         }
+    }
+
+    /// Tells the pages what the filter on show has found, unless they have
+    /// heard: each change is sent once, and one overtaken by another while it
+    /// waited for its turn not at all. Nothing is said of a source hidden meanwhile.
+    fn publish_filter<R: Runtime>(&self, app: &AppHandle<R>) {
+        let _order = self.emitting_filter.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let filter = {
+            let mut inner = self.lock();
+            if !inner.shown || inner.filter_sent == inner.filter_revision {
+                return;
+            }
+            inner.filter_sent = inner.filter_revision;
+            inner.filter.clone()
+        };
+        emit(app, FILTER_EVENT, filter);
     }
 
     fn cache_path(&self) -> PathBuf {
@@ -1303,6 +1409,7 @@ impl Lane {
     /// Tells the page how this source's syncing goes, while it is shown: a
     /// request of a source hidden while it was on its way says nothing.
     fn emit_status<R: Runtime>(&self, app: &AppHandle<R>) {
+        let _order = self.emitting_status.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let status = {
             let inner = self.lock();
             if !inner.shown {
@@ -1323,8 +1430,9 @@ impl Lane {
 /// `seq` follows the order of the lane's own changes.
 fn task_data(inner: &Inner) -> TaskData {
     let seq = DATA_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+    let closed = inner.snapshot.closed_here.iter().map(|each| ClosedTask { id: each.task.id.clone(), at: each.at }).collect();
     if inner.queue.is_empty() {
-        return TaskData { source: inner.source, snapshot: inner.snapshot.view(), closing: inner.closing.view(), pending: Vec::new(), seq };
+        return TaskData { source: inner.source, snapshot: inner.snapshot.view(), closing: inner.closing.view(), closed, pending: Vec::new(), seq };
     }
     let shown = queue::overlay(&inner.snapshot.tasks, &inner.snapshot.projects, &inner.queue);
     let mut closing = inner.closing.view();
@@ -1333,7 +1441,7 @@ fn task_data(inner: &Inner) -> TaskData {
             closing.push(ClosingTask { id, undoable: false });
         }
     }
-    TaskData { source: inner.source, snapshot: inner.snapshot.view_over(&shown.tasks), closing, pending: shown.marks, seq }
+    TaskData { source: inner.source, snapshot: inner.snapshot.view_over(&shown.tasks), closing, closed, pending: shown.marks, seq }
 }
 
 fn status_of(inner: &Inner) -> SyncStatus {
@@ -1351,9 +1459,11 @@ fn status_of(inner: &Inner) -> SyncStatus {
 }
 
 fn emit<R: Runtime, S: Serialize + Clone>(app: &AppHandle<R>, event: &str, payload: S) {
-    if let Err(error) = app.emit(event, payload) {
+    if let Err(error) = app.emit(event, &payload) {
         eprintln!("could not send {event} to the widget: {error}");
     }
+    #[cfg(test)]
+    tests::record(app, event, &payload);
 }
 
 /// "1 ticked task", "2 ticked tasks".

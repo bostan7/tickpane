@@ -5,13 +5,15 @@ use std::collections::{HashSet, VecDeque};
 use std::fs;
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread;
 use std::time::Duration;
 
 use serde_json::{json, Value};
 use tauri::test::{mock_app, MockRuntime};
 use tauri::{App, AppHandle, Listener, Manager, State};
 
+use super::done::DONE_EVENT;
 use super::*;
 use crate::credentials::MemoryStore;
 use crate::google::GoogleAuth;
@@ -25,6 +27,39 @@ const GOOGLE_SECRET: &str = "google-secret";
 const MARKDOWN_SECRET: &str = r"D:\Notes\Stand-in";
 const NOTICE_EVENT: &str = "task-notice";
 
+/// Every event the engine of an app has sent, in order, with what it said:
+/// what the pages hear. Kept in the app's managed state; `emit` writes each
+/// down itself (`record`), in the thread that sends it.
+///
+/// Not heard through Tauri's `listen_any`. While one thread is in the middle
+/// of sending an event, any event, what another thread sends is put aside for
+/// the listeners on this side. It reaches them late, after newer ones: right
+/// after the event being sent if that one has a listener too, else only after
+/// a later event that has one, or never. The pages are not told that way (an
+/// event goes to the web views before it comes to these listeners), so a test
+/// that listened so would see faults that are not there.
+#[derive(Default)]
+struct Sent(Mutex<Vec<(String, Value)>>);
+
+/// Writes an event down once it has been sent, for an app that keeps a record.
+pub(super) fn record<R: Runtime>(app: &AppHandle<R>, event: &str, payload: &impl Serialize) {
+    if let Some(sent) = app.try_state::<Sent>() {
+        sent.0.lock().unwrap().push((event.to_string(), serde_json::to_value(payload).unwrap()));
+    }
+}
+
+/// What the events of this name have said so far, in the order they were sent.
+fn sent(app: &AppHandle<MockRuntime>, name: &str) -> Vec<Value> {
+    app.state::<Sent>().0.lock().unwrap().iter().filter(|(each, _)| each == name).map(|(_, payload)| payload.clone()).collect()
+}
+
+/// Waits until the pages have been sent an event of this name that `says` so.
+/// To wait for what the engine holds is not enough before events are counted
+/// or forgotten: an event is sent after what it tells of is in place.
+async fn heard(app: &AppHandle<MockRuntime>, what: &str, name: &str, says: impl Fn(&Value) -> bool) {
+    until(what, || sent(app, name).iter().any(&says)).await;
+}
+
 struct Rig {
     app: App<MockRuntime>,
     todoist: Arc<FakeSource>,
@@ -36,7 +71,6 @@ struct Rig {
     /// The config folder's file of secrets that are none (`LocalStore`), in memory.
     local: Arc<MemoryStore>,
     dir: PathBuf,
-    events: Arc<Mutex<Vec<(String, Value)>>>,
 }
 
 impl Drop for Rig {
@@ -107,15 +141,8 @@ fn shown_rig(name: &str, shown: &[SourceKind], default: SourceKind, saved: &[Sou
 
     let app = mock_app();
     app.manage(engine);
-    let events: Arc<Mutex<Vec<(String, Value)>>> = Arc::default();
-    for name in [DATA_EVENT, STATUS_EVENT, FILTER_EVENT, DONE_EVENT, NOTICE_EVENT] {
-        let events = events.clone();
-        app.listen_any(name, move |event| {
-            let payload = serde_json::from_str(event.payload()).unwrap_or(Value::Null);
-            events.lock().unwrap().push((name.to_string(), payload));
-        });
-    }
-    Rig { app, todoist, notion, google, markdown, microsoft, secrets, local, dir, events }
+    app.manage(Sent::default());
+    Rig { app, todoist, notion, google, markdown, microsoft, secrets, local, dir }
 }
 
 /// An engine connected to `kind`, whose service holds `tasks`, and synced once.
@@ -182,11 +209,27 @@ impl Rig {
     }
 
     fn events(&self, name: &str) -> Vec<Value> {
-        self.events.lock().unwrap().iter().filter(|(each, _)| each == name).map(|(_, payload)| payload.clone()).collect()
+        sent(self.handle(), name)
     }
 
     fn forget_events(&self) {
-        self.events.lock().unwrap().clear();
+        self.app.state::<Sent>().0.lock().unwrap().clear();
+    }
+
+    async fn heard(&self, what: &str, name: &str, says: impl Fn(&Value) -> bool) {
+        heard(self.handle(), what, name, says).await;
+    }
+
+    /// Waits until the page has been sent a done list read since `id` was
+    /// completed, and returns the completion's key in it. Until that list has
+    /// been read, a task completed here is listed with the time noted here,
+    /// which may be a moment later than the service's: the key changes.
+    async fn listed(&self, kind: SourceKind, id: &str) -> String {
+        until("the task to be completed", || self.fake(kind).completed_at(id).is_some()).await;
+        let key = format!("{id}@{}", self.fake(kind).completed_at(id).unwrap());
+        let lists = |done: &Value| done["items"].as_array().is_some_and(|items| items.iter().any(|item| item["key"] == key.as_str()));
+        self.heard("the completion to be listed", DONE_EVENT, lists).await;
+        key
     }
 }
 
@@ -331,10 +374,11 @@ fn a_tick_goes_out_after_the_undo_window_and_after_a_network_error_waits_in_the_
         assert_eq!(rig.shown(), ["Buy milk"]);
         assert!(rig.todoist.sent_changes().is_empty());
 
-        // In the queue, and then in its file a moment later.
-        until("the close to join the queue", || engine.bundle().status.pending == 1 && rig.queue(SourceKind::Todoist).exists()).await;
+        // In the queue, then in its file, and then the page is told.
+        rig.heard("the close to join the queue", STATUS_EVENT, |status| status["pending"] == 1).await;
         // Still out of sight, past its Undo, written down, and not tried again before a sync.
         assert_eq!(engine.bundle().data.closing, [ClosingTask { id: "1".into(), undoable: false }]);
+        assert!(engine.bundle().data.closed.is_empty(), "nothing has gone through yet");
         assert_eq!(engine.bundle().data.pending[0].kind, queue::PendingKind::Close);
         assert_eq!(rig.shown(), ["Buy milk"]);
         assert!(rig.queue(SourceKind::Todoist).exists());
@@ -357,9 +401,10 @@ fn a_tick_goes_out_after_the_undo_window_and_after_a_network_error_waits_in_the_
         assert_eq!(rig.shown(), ["Buy milk"]);
         assert!(rig.todoist.open_task("1").is_none());
         assert!(!rig.queue(SourceKind::Todoist).exists());
-        // Remembered for "done today".
+        // Remembered for "done today", and the page hears that it went through.
         let remembered: Vec<String> = engine.lock().snapshot.closed_here.iter().map(|each| each.task.content.clone()).collect();
         assert_eq!(remembered, ["Call dentist"]);
+        assert_eq!(engine.bundle().data.closed.iter().map(|each| each.id.as_str()).collect::<Vec<_>>(), ["1"]);
         assert!(rig.events(NOTICE_EVENT).is_empty());
     });
 }
@@ -391,7 +436,8 @@ fn a_close_the_source_refuses_brings_the_task_back_with_a_notice() {
         until("the notice", || !rig.events(NOTICE_EVENT).is_empty()).await;
         assert_eq!(rig.events(NOTICE_EVENT), [json!({ "tasks": ["Call dentist"], "reason": "Item not found." })]);
         assert_eq!(rig.shown(), ["Buy milk", "Call dentist"]);
-        assert!(engine.bundle().data.closing.is_empty());
+        let data = engine.bundle().data;
+        assert!(data.closing.is_empty() && data.closed.is_empty(), "back, and not as one that was done");
         assert!(engine.lock().snapshot.closed_here.is_empty());
     });
 }
@@ -498,7 +544,8 @@ fn done_today_merges_the_source_s_list_with_what_was_completed_here_and_a_comple
         rig.todoist.complete_elsewhere("a", now_ms() - 60 * 60 * 1000);
         engine.complete(app, None, "b".into()).unwrap();
         until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
-        until("both completions to be listed", || engine.default_done().items.len() == 2).await;
+        // The page is told once Todoist's list has been read again.
+        let key = rig.listed(SourceKind::Todoist, "b").await;
 
         let done = engine.default_done();
         let ids: Vec<&str> = done.items.iter().map(|each| each.id.as_str()).collect();
@@ -507,10 +554,9 @@ fn done_today_merges_the_source_s_list_with_what_was_completed_here_and_a_comple
         assert_eq!(done.source, done::DoneSource::Source);
         assert!(done.ready && done.problem.is_none());
         assert!(done.items.iter().all(|each| each.no_restore.is_none()));
-        assert!(!rig.events(DONE_EVENT).is_empty());
+        assert_eq!(done.items[0].key, key);
 
         // Taking "b" back: it shows again at once and the source is told.
-        let key = done.items[0].key.clone();
         engine.restore(app, None, key).await.unwrap();
         assert_eq!(rig.shown(), ["Done here", "Still open"]);
         assert!(rig.todoist.open_task("b").is_some());
@@ -531,6 +577,8 @@ fn switching_sends_the_ticks_and_leaves_the_other_source_alone_and_back_again_sh
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         engine.cycle(app).await;
+        // Todoist's done list, read in the background, is asked for no more after this.
+        rig.heard("the done list to be read", DONE_EVENT, |done| done["ready"] == true).await;
         assert_eq!(rig.shown(), ["Ticked just now", "Todoist task"]);
         let infos = engine.source_infos();
         assert_eq!(
@@ -855,8 +903,6 @@ fn a_switch_waits_until_the_ticked_tasks_have_reached_the_source_in_use() {
         engine.complete(app, None, "t2".into()).unwrap();
         engine.complete(app, None, "t3".into()).unwrap();
         rig.todoist.fail(Op::Send, ApiError::Network("no connection".into()));
-        // An event sent while another is being handled on another thread arrives a moment later.
-        pause(100).await;
         rig.forget_events();
 
         let refused = engine.set_source(app, SourceKind::Notion).await.unwrap_err();
@@ -1024,7 +1070,6 @@ fn choosing_the_source_already_in_use_changes_nothing() {
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         let asked = requests(&rig.todoist).len();
-        pause(100).await;
         rig.forget_events();
         assert!(!engine.set_source(app, SourceKind::Todoist).await.unwrap());
         // Not a switch: the pages are told nothing and the source is asked nothing.
@@ -1573,7 +1618,6 @@ fn a_waiting_change_can_be_discarded_and_nothing_of_it_is_sent() {
         // The request may have arrived: the page asks before it is discarded.
         assert!(items[0].uncertain && !items[1].uncertain);
 
-        pause(100).await;
         rig.forget_events();
         engine.discard_pending(app, None, &items[0].id).unwrap();
         assert_eq!(rig.shown(), ["Call the dentist"]);
@@ -1624,7 +1668,6 @@ fn a_waiting_change_that_is_refused_or_was_overtaken_elsewhere_is_dropped_with_a
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
         engine.update(app, edit(json!({ "id": "3", "content": "Renew it" }))).await.unwrap();
         rig.todoist.fail(Op::Apply, ApiError::Rejected { status: 400, message: "Invalid request".into() });
-        pause(100).await;
         rig.forget_events();
         engine.cycle(app).await;
         assert_eq!(rig.events(NOTICE_EVENT), [json!({ "tasks": ["Renew the passport"], "reason": "Invalid request." })]);
@@ -1845,8 +1888,7 @@ fn a_restore_that_cannot_be_sent_waits_in_the_queue_and_shows_the_task_meanwhile
     run(async {
         engine.complete(app, None, "a".into()).unwrap();
         until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
-        until("the completion to be listed", || engine.default_done().items.len() == 1).await;
-        let key = engine.default_done().items[0].key.clone();
+        let key = rig.listed(SourceKind::Todoist, "a").await;
 
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
         engine.restore(app, None, key).await.unwrap();
@@ -1987,8 +2029,7 @@ fn a_waiting_restore_that_is_discarded_puts_the_completion_back_in_done_today_to
     run(async {
         engine.complete(app, None, "a".into()).unwrap();
         until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
-        until("the completion to be listed", || engine.default_done().items.len() == 1).await;
-        let key = engine.default_done().items[0].key.clone();
+        let key = rig.listed(SourceKind::Todoist, "a").await;
 
         rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
         engine.restore(app, None, key.clone()).await.unwrap();
@@ -2138,6 +2179,7 @@ fn notes_rig(name: &str, notes: &[(&str, &str)]) -> NotesRig {
     let sources = Sources::with_markdown(todoist, notion, google, markdown);
     let app = mock_app();
     app.manage(SyncEngine::with_parts(sources, secrets.clone(), local.clone(), true, cache, &[SourceKind::Markdown], SourceKind::Markdown, None, quick()));
+    app.manage(Sent::default());
     NotesRig { app, dir, secrets, local }
 }
 
@@ -2171,8 +2213,13 @@ fn the_engine_reads_ticks_switches_and_disconnects_a_notes_folder() {
 
         // Ticked: written to the note once the Undo window has passed.
         let plumber = rig.id_of("Call the plumber");
+        let ticking = std::time::Instant::now();
         engine.complete(app, None, plumber.clone()).unwrap();
-        assert_eq!(rig.text("Tasks.md"), "# Today\n- [ ] Call the plumber\n- [ ] Buy bread\n");
+        let meanwhile = rig.text("Tasks.md");
+        // (On a busy PC the window may be over by the time the note is read.)
+        if ticking.elapsed() < quick().undo_window {
+            assert_eq!(meanwhile, "# Today\n- [ ] Call the plumber\n- [ ] Buy bread\n");
+        }
         until("the tick to reach the note", || rig.text("Tasks.md").contains("- [x] Call the plumber ✅ ")).await;
         until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
         assert_eq!(rig.shown(), ["Buy bread"]);
@@ -2215,6 +2262,7 @@ fn a_repeating_task_with_only_a_start_date_is_listed_done_today_and_can_be_resto
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        heard(app, "the notes to be read for what was done", DONE_EVENT, |done| done["ready"] == true).await;
         let plants = rig.id_of("Water the plants");
         // Its date is the start date, as a repeating task's.
         let shown = engine.bundle().data.snapshot.tasks.iter().find(|task| task.id == plants).and_then(|task| task.due.clone()).unwrap();
@@ -2223,13 +2271,97 @@ fn a_repeating_task_with_only_a_start_date_is_listed_done_today_and_can_be_resto
         until("the tick to reach the note", || rig.text("Home.md").contains('✅')).await;
         until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
         engine.refresh_done(app);
-        until("the completion to be listed", || engine.default_done().items.len() == 1).await;
+        // Sent once the notes have been read again: the list from here gives
+        // it the time noted here, and its key changes when the notes' comes.
+        heard(app, "the completion to be listed", DONE_EVENT, |done| done["items"][0]["id"] == plants.as_str()).await;
         let done = engine.default_done().items[0].clone();
         assert_eq!(done.id, plants);
         assert!(done.repeats && done.no_restore.is_none(), "{done:?}");
         // Restored: the added line goes and the ticked one opens again, as it was.
         engine.restore(app, None, done.key).await.unwrap();
         until("the restore to reach the note", || rig.text("Home.md") == original).await;
+    });
+}
+
+#[test]
+fn a_repeating_note_task_done_early_that_gets_the_date_it_had_comes_with_its_completion() {
+    let today = crate::markdown::clock::today();
+    let tomorrow = today.add_days(1);
+    let line = |date| format!("- [ ] Stretch 🔁 every day when done 📅 {date}\n");
+    let rig = notes_rig("engine-notes-same-date", &[("Home.md", line(tomorrow).as_str())]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        let stretch = rig.id_of("Stretch");
+        let due = |data: &Value| data["tasks"].as_array().unwrap().iter().find(|task| task["id"] == stretch.as_str()).map(|task| task["due"]["date"].clone());
+        engine.complete(app, None, stretch.clone()).unwrap();
+        heard(app, "the completion to go through", DATA_EVENT, |data| data["closed"][0]["id"] == stretch.as_str()).await;
+        // The next one counts from today, so it is tomorrow's again.
+        assert_eq!(rig.text("Home.md"), line(tomorrow) + &format!("- [x] Stretch 🔁 every day when done 📅 {tomorrow} ✅ {today}\n"));
+
+        // From the tick to its end the page is told that it is under way, and in the very event in
+        // which that is over, that it went through. The date it is given with is the one it had.
+        let told = sent(app, DATA_EVENT);
+        let ticked = told.iter().position(|data| data["closing"][0]["id"] == stretch.as_str()).unwrap();
+        let settled = told[ticked..].iter().position(|data| data["closing"].as_array().unwrap().is_empty()).unwrap() + ticked;
+        assert!(told[..settled].iter().all(|data| data["closed"].as_array().unwrap().is_empty()));
+        assert_eq!(told[settled]["closed"].as_array().unwrap().len(), 1);
+        assert_eq!(told[settled]["closed"][0]["id"], stretch.as_str());
+        assert!(told[settled]["closed"][0]["at"].as_u64().is_some_and(|at| at > 0));
+        assert_eq!((due(&told[ticked]), due(&told[settled])), (Some(json!(tomorrow.to_string())), Some(json!(tomorrow.to_string()))));
+    });
+}
+
+#[test]
+fn a_repeating_note_task_renamed_in_obsidian_after_it_was_done_here_is_listed_done_today_once() {
+    let today = crate::markdown::clock::today();
+    let rig = notes_rig("engine-notes-renamed", &[("Home.md", &format!("- [ ] Water the plants 🔁 every week 📅 {today}\n"))]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        let plants = rig.id_of("Water the plants");
+        engine.complete(app, None, plants.clone()).unwrap();
+        until("the tick to reach the note", || rig.text("Home.md").contains('✅')).await;
+        until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
+        // In Obsidian the open line, the first, gets another name, and another task is ticked.
+        let edited = rig.text("Home.md").replacen("Water the plants", "Water the plants and the herbs", 1) + &format!("- [x] Feed the cat ✅ {today}\n");
+        fs::write(rig.note("Home.md"), &edited).unwrap();
+        engine.cycle(app).await;
+        engine.refresh_done(app);
+        // A list that has the cat was read after the rename.
+        let has_cat = |done: &Value| done["items"].as_array().is_some_and(|items| items.iter().any(|item| item["content"] == "Feed the cat"));
+        heard(app, "the note to be read for what was done", DONE_EVENT, has_cat).await;
+        let done = engine.default_done();
+        let mut names: Vec<&str> = done.items.iter().map(|each| each.content.as_str()).collect();
+        names.sort();
+        assert_eq!(names, ["Feed the cat", "Water the plants"]);
+        // It cannot be taken back any more, which is said, and the note stays as the user left it.
+        let watered = done.items.iter().find(|each| each.id == plants).unwrap();
+        assert_eq!(
+            engine.restore(app, None, watered.key.clone()).await.unwrap_err(),
+            "Not restored. This completion cannot be taken back from here: the lines in “Home.md” are not as Tickpane left them. Take it back in Obsidian."
+        );
+        assert_eq!(rig.text("Home.md"), edited);
+        assert_eq!(rig.shown(), ["Water the plants and the herbs"]);
+    });
+}
+
+#[test]
+fn a_repeating_note_task_ticked_in_obsidian_twice_in_a_day_has_two_rows_of_its_own_in_done_today() {
+    let today = crate::markdown::clock::today();
+    let (yesterday, tomorrow) = (today.add_days(-1), today.add_days(1));
+    let done = |due: String| format!("- [x] Water the plants 🔁 every day 📅 {due} ✅ {today}\n");
+    let note = format!("- [ ] Water the plants 🔁 every day 📅 {tomorrow}\n") + &done(today.to_string()) + &done(yesterday.to_string());
+    let rig = notes_rig("engine-notes-twice", &[("Home.md", note.as_str())]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        heard(app, "both to be listed", DONE_EVENT, |done| done["items"].as_array().is_some_and(|items| items.len() == 2)).await;
+        let plants = rig.id_of("Water the plants");
+        let items = engine.default_done().items;
+        assert!(items.iter().all(|each| each.id == plants && each.repeats), "{items:?}");
+        // The page has a row for each by its key, and two rows cannot share one.
+        assert_ne!(items[0].key, items[1].key);
     });
 }
 
@@ -2478,7 +2610,6 @@ fn a_source_whose_ticks_or_queue_cannot_be_sent_is_not_hidden_and_nothing_change
     run(async {
         engine.complete(app, Some(SourceKind::Notion), "n1".into()).unwrap();
         rig.notion.fail(Op::Send, ApiError::Network("no connection".into()));
-        pause(100).await;
         rig.forget_events();
         let refused = engine.set_shown(app, vec![SourceKind::Todoist], SourceKind::Todoist).await.unwrap_err();
         assert_eq!(refused, "1 ticked task could not be sent to Notion yet. Try again when Notion can be reached.");
@@ -2610,13 +2741,12 @@ fn disconnecting_one_of_two_shown_sources_stops_showing_it_and_moves_the_default
 
 #[test]
 fn from_two_shown_sources_to_one_the_other_leaves_as_a_switch_did_and_the_one_staying_is_left_alone() {
-    let rig = both_rig("both-to-one", &[("t1", "Todoist task"), ("t2", "Ticked just now")], &[("n1", "Notion page")], quick());
+    // The tick must not go out by itself meanwhile, which sends the tasks again.
+    let rig = both_rig("both-to-one", &[("t1", "Todoist task"), ("t2", "Ticked just now")], &[("n1", "Notion page")], patient());
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         engine.complete(app, Some(SourceKind::Todoist), "t2".into()).unwrap();
         let notion_asked = requests(&rig.notion).len();
-        // An event sent while another is being handled on another thread arrives a moment later.
-        pause(100).await;
         rig.forget_events();
         assert!(engine.set_source(app, SourceKind::Notion).await.unwrap());
         assert_eq!((engine.shown(), engine.default_kind()), (vec![SourceKind::Notion], SourceKind::Notion));
@@ -2661,16 +2791,30 @@ fn at_exit_the_shown_sources_send_their_ticks_at_once_within_one_exit_timeout() 
     let engine = rig.engine();
     engine.complete(rig.handle(), Some(SourceKind::Todoist), "t1".into()).unwrap();
     engine.complete(rig.handle(), Some(SourceKind::Notion), "n1".into()).unwrap();
-    // Each source takes longer than the exit timeout to answer.
+    // Each source takes longer than the exit timeout to answer, and begins to
+    // only once it hears that the other has been asked too. One after the
+    // other, the first would wait for that in vain. (How long both take
+    // together does not tell: on a busy PC they are late either way.)
     let slow = Duration::from_millis(1200);
-    rig.todoist.on_send(move || std::thread::sleep(slow));
-    rig.notion.on_send(move || std::thread::sleep(slow));
+    let together: Arc<Mutex<Vec<bool>>> = Arc::default();
+    let answering = |say: mpsc::Sender<()>, hear: mpsc::Receiver<()>| {
+        let together = together.clone();
+        move || {
+            let _ = say.send(());
+            let heard = hear.recv_timeout(Duration::from_secs(10)).is_ok();
+            together.lock().unwrap().push(heard);
+            thread::sleep(slow);
+        }
+    };
+    let (todoist_says, from_todoist) = mpsc::channel();
+    let (notion_says, from_notion) = mpsc::channel();
+    rig.todoist.on_send(answering(todoist_says, from_notion));
+    rig.notion.on_send(answering(notion_says, from_todoist));
 
     let began = std::time::Instant::now();
     engine.finish_closes();
-    let took = began.elapsed();
-    // One after the other would take twice as long.
-    assert!(took >= slow && took < 2 * timings.exit_timeout, "{took:?}");
+    assert!(began.elapsed() >= slow, "both answers were waited for");
+    assert_eq!(*together.lock().unwrap(), [true, true], "both were asked at once");
     let sent = |fake: &FakeSource| -> Vec<String> {
         fake.calls()
             .into_iter()
@@ -2741,7 +2885,7 @@ fn a_filter_view_runs_with_the_source_that_has_filters_and_with_none_shown_goes_
     run(async {
         assert_eq!(engine.filter_source(), Some(SourceKind::Todoist));
         engine.set_filter_query(app, Some("today".into()));
-        until("the filter result", || engine.lane(SourceKind::Todoist).bundle().filter.is_some()).await;
+        rig.heard("the filter's answer", FILTER_EVENT, |event| !event.is_null()).await;
         assert_eq!(engine.lane(SourceKind::Todoist).bundle().filter.unwrap().source, SourceKind::Todoist);
         assert!(engine.lane(SourceKind::Notion).bundle().filter.is_none());
         assert!(!rig.notion.calls().iter().any(|call| matches!(call, Call::Filter(_))));
@@ -2766,7 +2910,7 @@ fn another_sources_new_secret_leaves_the_filter_answer_of_the_source_that_runs_t
     let (engine, app) = (rig.engine(), rig.handle());
     run(async {
         engine.set_filter_query(app, Some("today".into()));
-        until("the filter result", || engine.lane(SourceKind::Todoist).bundle().filter.is_some()).await;
+        rig.heard("the filter's answer", FILTER_EVENT, |event| !event.is_null()).await;
         rig.forget_events();
         // Notion's token checked again in Settings, then a sign-in saved again:
         // Notion starts over, but it runs no filter, so the page hears nothing
@@ -2830,23 +2974,19 @@ fn another_notion_database_leaves_the_filter_answer_of_the_source_that_runs_the_
 
     let app = mock_app();
     app.manage(SyncEngine::with_parts(sources, secrets, Arc::new(MemoryStore::default()), true, dir.clone(), &BOTH, SourceKind::Todoist, None, quick()));
-    let filters: Arc<Mutex<Vec<Value>>> = Arc::default();
-    {
-        let filters = filters.clone();
-        app.listen_any(FILTER_EVENT, move |event| filters.lock().unwrap().push(serde_json::from_str(event.payload()).unwrap_or(Value::Null)));
-    }
+    app.manage(Sent::default());
     let (engine, handle) = (app.state::<SyncEngine>(), app.handle());
     run(async {
         engine.lane(SourceKind::Todoist).cycle(handle).await;
         engine.set_filter_query(handle, Some("today".into()));
-        until("the filter result", || engine.lane(SourceKind::Todoist).bundle().filter.is_some()).await;
-        filters.lock().unwrap().clear();
+        heard(handle, "the filter's answer", FILTER_EVENT, |event| !event.is_null()).await;
+        let before = sent(handle, FILTER_EVENT);
 
         engine.set_notion_mapping(handle, mapping("ds2")).await.unwrap();
         assert_eq!(notion.mapping(), Some(mapping("ds2")));
         // Notion starts over with the other database; the page hears nothing
         // about a filter, and Todoist's answer stays.
-        assert!(filters.lock().unwrap().is_empty(), "{:?}", filters.lock().unwrap());
+        assert_eq!(sent(handle, FILTER_EVENT), before);
         assert!(engine.lane(SourceKind::Todoist).bundle().filter.is_some());
     });
     let _ = fs::remove_dir_all(&dir);
@@ -2952,7 +3092,9 @@ fn sends(fake: &FakeSource) -> Vec<Vec<Change>> {
 
 #[test]
 fn a_change_that_joins_the_queue_while_a_hide_settles_holds_the_hide_back_and_stays_in_memory_and_in_its_file() {
-    let rig = rig("hide-queued-meanwhile", SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::Notion]);
+    // The switch waits long enough for the answer, and for what it sends, on a busy PC too.
+    let timings = Timings { settle_wait: Duration::from_secs(20), exit_timeout: Duration::from_secs(20), ..quick() };
+    let rig = rig_with("hide-queued-meanwhile", SourceKind::Todoist, &[SourceKind::Todoist, SourceKind::Notion], timings);
     rig.todoist.put(fake::task("1", "Call dentist"));
     rig.notion.put(fake::task("n1", "Notion page"));
     let (engine, app) = (rig.engine(), rig.handle());
@@ -3224,4 +3366,276 @@ fn a_task_ticked_while_another_notion_database_is_put_in_use_goes_to_the_one_in_
         assert!(!cache.exists());
     });
     let _ = fs::remove_dir_all(&dir);
+}
+
+// ----------------------------------- what the pages hear, from several threads
+
+/// A run of the filter on show beside whatever else goes on, as a cycle or a
+/// change makes one. On a thread of its own, so that one that has to wait for
+/// its turn holds up no other task.
+fn spawn_filter(app: &AppHandle<MockRuntime>) -> thread::JoinHandle<()> {
+    let app = app.clone();
+    thread::spawn(move || run(app.state::<SyncEngine>().lane(SourceKind::Todoist).fetch_filter(&app)))
+}
+
+/// As `until`, for a test that keeps someone waiting meanwhile. That may be a
+/// thread of the runtime, and on a PC with few of them its timers, which
+/// `until` goes by, would stand still.
+fn watch(what: &str, done: impl Fn() -> bool) {
+    for _ in 0..1000 {
+        if done() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(5));
+    }
+    panic!("waited in vain for {what}");
+}
+
+/// Another filter chosen in the app, on its main thread: done at once,
+/// whoever is telling the pages something just then.
+fn choose_filter(app: &AppHandle<MockRuntime>, query: &str) {
+    let (app, query) = (app.clone(), query.to_string());
+    let choosing = thread::spawn(move || app.state::<SyncEngine>().set_filter_query(&app, Some(query)));
+    watch("the filter to be chosen", || choosing.is_finished());
+    choosing.join().unwrap();
+}
+
+/// Whoever sends an event of this name whose payload is `stopped` stays in
+/// the middle of sending it: the first of the two says that someone does, and
+/// the second lets them go on (as does dropping it, when the test fails).
+/// To be called before anything is sent: a listener that comes while an event
+/// is being sent is put aside too.
+fn stop_at(app: &App<MockRuntime>, name: &str, stopped: impl Fn(&str) -> bool + Send + 'static) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (entering, entered) = mpsc::channel();
+    let (let_go, wait) = mpsc::channel();
+    app.listen_any(name, move |event| {
+        if stopped(event.payload()) {
+            let _ = entering.send(());
+            let _ = wait.recv();
+        }
+    });
+    (entered, let_go)
+}
+
+/// What the page has been told of the filter, in order: each time the names
+/// of the tasks it found, or why it found none, or "none yet".
+fn filters_told(rig: &Rig) -> Vec<String> {
+    let words = |event: &Value| match (event["tasks"].as_array(), event["error"].as_str()) {
+        (Some(tasks), _) => tasks.iter().filter_map(|task| task["content"].as_str()).collect::<Vec<_>>().join(", "),
+        (None, Some(error)) => error.to_string(),
+        (None, None) => "none yet".to_string(),
+    };
+    rig.events(FILTER_EVENT).iter().map(words).collect()
+}
+
+#[test]
+fn a_filter_request_answered_after_a_later_one_does_not_replace_its_answer() {
+    let rig = connected("filter-overtaken", SourceKind::Todoist, &[("1", "Pay the rent today")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.set_filter_query(app, Some("today".into()));
+        rig.heard("the filter's answer", FILTER_EVENT, |event| !event.is_null()).await;
+        // It runs again, and this answer is slow to arrive.
+        let go_on = rig.todoist.hold(Op::Filter);
+        let earlier = spawn_filter(app);
+        until("the answer to be on its way", || rig.todoist.holding() == 1).await;
+        // Meanwhile a sync brings a task added on the phone, and the filter
+        // runs once more, with an answer at once.
+        rig.todoist.put(fake::task("2", "Call mum today"));
+        engine.cycle(app).await;
+        // The answer from before the task was added comes last: out of date.
+        go_on.notify_one();
+        earlier.join().unwrap();
+        assert_eq!(filters_told(&rig), ["none yet", "Pay the rent today", "Pay the rent today, Call mum today"]);
+        assert_eq!(engine.bundle().filter.unwrap().tasks.unwrap().len(), 2);
+    });
+}
+
+#[test]
+fn a_filter_request_that_did_not_get_through_shuts_out_no_answer_and_replaces_no_later_one() {
+    let rig = connected("filter-failed", SourceKind::Todoist, &[("1", "Pay the rent today")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    let offline = || ApiError::Network("no connection".into());
+    run(async {
+        // The first answer is slow to arrive, and the connection drops under the next request.
+        let go_on = rig.todoist.hold(Op::Filter);
+        engine.set_filter_query(app, Some("today".into()));
+        until("the answer to be on its way", || rig.todoist.holding() == 1).await;
+        rig.todoist.fail(Op::Filter, offline());
+        spawn_filter(app).join().unwrap();
+        // That was no answer, so the first is taken when it comes.
+        go_on.notify_one();
+        rig.heard("the filter's answer", FILTER_EVENT, |event| event["tasks"].is_array()).await;
+        assert_eq!(filters_told(&rig), ["none yet", "Could not reach Todoist: no connection.", "Pay the rent today"]);
+
+        // The other way round: a request fails once a later one has been told that the filter is wrong.
+        rig.todoist.fail(Op::Filter, offline());
+        let go_on = rig.todoist.hold(Op::Filter);
+        let earlier = spawn_filter(app);
+        until("the failure to be on its way", || rig.todoist.holding() == 1).await;
+        rig.todoist.fail(Op::Filter, ApiError::Rejected { status: 400, message: "Invalid filter".into() });
+        spawn_filter(app).join().unwrap();
+        go_on.notify_one();
+        earlier.join().unwrap();
+        assert_eq!(filters_told(&rig)[3..], ["Invalid filter."]);
+        assert_eq!(engine.bundle().filter.unwrap().error.as_deref(), Some("Invalid filter."));
+    });
+}
+
+#[test]
+fn a_filter_answer_asked_for_before_a_ticked_task_was_done_does_not_bring_it_back() {
+    let rig = connected("filter-ticked", SourceKind::Todoist, &[("1", "Pay the rent today"), ("2", "Call mum today")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.set_filter_query(app, Some("today".into()));
+        rig.heard("the filter's answer", FILTER_EVENT, |event| !event.is_null()).await;
+        // The filter runs again (after an earlier tick, say), and its answer, with both tasks, is on its way...
+        let go_on = rig.todoist.hold(Op::Filter);
+        let earlier = spawn_filter(app);
+        until("the answer to be on its way", || rig.todoist.holding() == 1).await;
+        // ...as one of them is done: it leaves the answer the page has, and
+        // the filter runs once more, which takes its time too.
+        let go_on_too = rig.todoist.hold(Op::Filter);
+        engine.complete(app, None, "1".into()).unwrap();
+        until("the filter to run once more", || rig.todoist.holding() == 2).await;
+        // The task does not come back for the moment between the two answers.
+        go_on.notify_one();
+        earlier.join().unwrap();
+        assert_eq!(filters_told(&rig), ["none yet", "Pay the rent today, Call mum today", "Call mum today"]);
+        assert_eq!(engine.bundle().filter.unwrap().tasks.unwrap().len(), 1);
+        go_on_too.notify_one();
+    });
+}
+
+#[test]
+fn a_change_of_the_filter_that_waits_for_its_turn_is_sent_as_it_is_by_then_and_once() {
+    let rig = connected("filter-turn", SourceKind::Todoist, &[("1", "Pay the rent today")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    let lane = engine.lane(SourceKind::Todoist);
+    // Another thread is telling the pages something of the filter just now.
+    let turn = lane.emitting_filter.lock().unwrap();
+    choose_filter(app, "today");
+    // The answer is there before the page has heard that the last one is gone.
+    let running = spawn_filter(app);
+    watch("the filter's answer", || lane.lock().filter.is_some());
+    assert!(filters_told(&rig).is_empty());
+
+    drop(turn);
+    running.join().unwrap();
+    // Two changes waited; the page is told what they came to. (The choice's
+    // own run of the filter comes after it has had its turn.)
+    let runs = || rig.todoist.calls().iter().filter(|call| matches!(call, Call::Filter(_))).count();
+    run(until("both to have had their turn", || runs() == 2));
+    assert_eq!(filters_told(&rig), ["Pay the rent today"]);
+}
+
+#[test]
+fn a_filter_chosen_while_an_earlier_answer_is_being_sent_has_the_last_word() {
+    let rig = rig("filter-chosen-meanwhile", SourceKind::Todoist, &[SourceKind::Todoist]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    let (entered, let_go) = stop_at(&rig.app, FILTER_EVENT, |payload| payload.contains("Call mum"));
+    rig.todoist.put(fake::task("1", "Pay the rent today"));
+    rig.todoist.put(fake::task("2", "Plan the week"));
+    run(async {
+        engine.cycle(app).await;
+        engine.set_filter_query(app, Some("today".into()));
+        rig.heard("the filter's answer", FILTER_EVENT, |event| !event.is_null()).await;
+        // Nothing else may be on its way to the page any more: `stop_at`
+        // listens through Tauri, and would not hear the answer beside it.
+        rig.heard("the done list to be read", DONE_EVENT, |done| done["ready"] == true).await;
+        // Another answer is half way to the page when another filter is chosen.
+        rig.todoist.put(fake::task("3", "Call mum today"));
+        let sending = spawn_filter(app);
+        entered.recv_timeout(Duration::from_secs(30)).expect("the next answer to be sent");
+        choose_filter(app, "week");
+        // Nothing of it goes past the answer being sent, given the time to
+        // (an event is written down once it has been sent, that answer too).
+        thread::sleep(Duration::from_millis(50));
+        assert_eq!(filters_told(&rig), ["none yet", "Pay the rent today"]);
+
+        let_go.send(()).unwrap();
+        sending.join().unwrap();
+        rig.heard("the other filter's answer", FILTER_EVENT, |event| event["query"] == "week").await;
+        assert_eq!(filters_told(&rig)[2..], ["Pay the rent today, Call mum today", "none yet", "Plan the week"]);
+    });
+}
+
+#[test]
+fn a_filter_answer_that_waits_for_its_turn_as_its_source_is_hidden_is_not_sent() {
+    let rig = both_rig("filter-hidden", &[("t1", "Pay the rent today")], &[("n1", "Notion page")], quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    let lane = engine.lane(SourceKind::Todoist);
+    engine.set_filter_query(app, Some("today".into()));
+    run(rig.heard("the filter's answer", FILTER_EVENT, |event| !event.is_null()));
+
+    let turn = lane.emitting_filter.lock().unwrap();
+    rig.todoist.put(fake::task("t2", "Call mum today"));
+    let running = spawn_filter(app);
+    let answers = || lane.lock().filter.as_ref().and_then(|filter| filter.tasks.as_ref()).map(Vec::len);
+    watch("the next answer", || answers() == Some(2));
+    assert!(run(engine.set_shown(app, vec![SourceKind::Notion], SourceKind::Notion)).unwrap());
+    drop(turn);
+    running.join().unwrap();
+    assert_eq!(filters_told(&rig), ["none yet", "Pay the rent today"]);
+    // Shown again, it says that there is none yet, once.
+    assert!(run(engine.set_shown(app, BOTH.to_vec(), SourceKind::Notion)).unwrap());
+    assert_eq!(filters_told(&rig)[2..], ["none yet"]);
+}
+
+#[test]
+fn a_status_that_waits_for_its_turn_says_how_things_are_by_then() {
+    let rig = connected("status-turn", SourceKind::Todoist, &[("1", "Call dentist")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    let lane = engine.lane(SourceKind::Todoist);
+    rig.forget_events();
+    let turn = lane.emitting_status.lock().unwrap();
+    // A sync begins, and is over before the page could be told.
+    let telling = {
+        let app = app.clone();
+        thread::spawn(move || {
+            let engine = app.state::<SyncEngine>();
+            engine.lock().phase = Phase::Syncing;
+            engine.lane(SourceKind::Todoist).emit_status(&app);
+        })
+    };
+    watch("the sync to begin", || lane.lock().phase == Phase::Syncing);
+    lane.lock().phase = Phase::Idle;
+    drop(turn);
+    telling.join().unwrap();
+    let phases: Vec<Value> = rig.events(STATUS_EVENT).iter().map(|status| status["phase"].clone()).collect();
+    assert_eq!(phases, ["idle"]);
+}
+
+#[test]
+fn a_done_list_reaches_the_history_at_once_and_in_order_while_another_thread_is_sending_an_event() {
+    let rig = shown_rig("done-listener", &BOTH, SourceKind::Todoist, &BOTH, quick());
+    let (engine, app) = (rig.engine(), rig.handle());
+    // Another thread is in the middle of sending an event, whichever it is:
+    // a listener of Tauri's would hear nothing of what is sent meanwhile.
+    let (entered, let_go) = stop_at(&rig.app, "another-event", |_| true);
+    let sending = {
+        let app = app.clone();
+        thread::spawn(move || app.emit("another-event", ()).unwrap())
+    };
+    entered.recv_timeout(Duration::from_secs(5)).expect("the other event to be sent");
+
+    // The history, as far as the engine sees it (`History::start`).
+    let taken: Arc<Mutex<Vec<(SourceKind, Vec<String>)>>> = Arc::default();
+    {
+        let taken = taken.clone();
+        engine.on_done_today(move |list| taken.lock().unwrap().push((list.source_kind, list.items.iter().map(|each| each.id.clone()).collect())));
+    }
+    let now = now_ms();
+    for (kind, id, at) in [(SourceKind::Todoist, "a", now - 3_000), (SourceKind::Notion, "n", now - 2_000), (SourceKind::Todoist, "b", now - 1_000)] {
+        let lane = engine.lane(kind);
+        lane.lock().snapshot.record_close(fake::task(id, "Done here"), at);
+        lane.publish_done(app);
+        // Handed over by the time it has been sent, with nothing to wait for.
+        assert!(taken.lock().unwrap().last().is_some_and(|(source, ids)| *source == kind && ids[0] == id), "{id}");
+    }
+    let ids: Vec<String> = taken.lock().unwrap().iter().map(|(_, ids)| ids.join(" ")).collect();
+    assert_eq!(ids, ["a", "n", "b a"]);
+
+    let_go.send(()).unwrap();
+    sending.join().unwrap();
 }

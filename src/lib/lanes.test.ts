@@ -387,6 +387,20 @@ describe("merging several sources' tasks", () => {
     expect(merged.pending).toEqual([{ id: "b", kind: "edit", queueId: "q1", source: "notion" }]);
   });
 
+  it("merges the completions that went through, each with its source, also where two have the same id", () => {
+    const todoist = lane("todoist", { data: { ...data([task({ id: "a" })]), closed: [{ id: "a", at: 1 }, { id: "a", at: 2 }] } });
+    const notion = lane("notion", { data: { ...data([task({ id: "a" })]), closed: [{ id: "a", at: 3 }] } });
+    // A payload without the list, as an older one, adds none.
+    const google = lane("googletasks", { data: data([task({ id: "b" })]) });
+    expect(mergeData([todoist, notion, google]).closed).toEqual([
+      { id: "a", at: 1, source: "todoist" },
+      { id: "a", at: 2, source: "todoist" },
+      { id: "a", at: 3, source: "notion" },
+    ]);
+    // One lane: its own, tagged as well.
+    expect(mergeData([todoist]).closed?.map((each) => each.source)).toEqual(["todoist", "todoist"]);
+  });
+
   it("keeps to the shown sources when told them", () => {
     const merged = mergeData([lane("todoist"), lane("notion"), lane("markdown")], ["notion", "markdown"]);
     expect(merged.tasks.map((each) => each.source)).toEqual(["notion", "markdown"]);

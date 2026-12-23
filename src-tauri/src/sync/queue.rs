@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use super::actions::{connected, find_task, why, Notice, BATCH, NOTICE_EVENT};
-use super::done::{restored_here, DONE_EVENT};
+use super::done::restored_here;
 use super::{emit, now_ms, sentence, task_data, FilterResult, Inner, Lane, Session, SyncEngine, Touched, DATA_EVENT};
 use crate::diagnostics;
 use crate::source::model::{moment_of, ApiError, Due, DueInput, Project, Refusals, Task};
@@ -1134,7 +1134,7 @@ impl Lane {
 
     /// Drops one waiting change; the page is sent the tasks again without it.
     /// An add that may have reached the source already can be dropped too:
-    /// the page asks first.
+    /// the page asks first. Not for the main thread (`Lane::emitting_status`).
     pub fn discard_pending<R: Runtime>(&self, app: &AppHandle<R>, id: &str) -> Result<(), String> {
         let (data, restore) = {
             let mut inner = self.lock();
@@ -1151,7 +1151,7 @@ impl Lane {
         self.emit_status(app);
         if restore {
             // The completion it was to take back is listed again, and can be restored again.
-            emit(app, DONE_EVENT, self.done_today());
+            self.publish_done(app);
         }
         Ok(())
     }
@@ -1238,7 +1238,7 @@ impl Lane {
         let empty = self.flush_steps(app, force).await;
         if waiting_restores(&self.lock().queue).len() != restores {
             // A restore went out or was dropped: "done today" changes with it.
-            emit(app, DONE_EVENT, self.done_today());
+            self.publish_done(app);
         }
         empty
     }

@@ -1,10 +1,13 @@
 import { afterAll, describe, expect, it } from "vitest";
+import { createHash } from "node:crypto";
 import { mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
+import { cargoLockVersion } from "./release-check.mjs";
 import {
   cell,
+  CHECKOUT,
   compareVersions,
   evalCfg,
   fenceFor,
@@ -30,6 +33,8 @@ import {
   targetApplies,
   unexpectedEntries,
   walkShippedCrates,
+  WEBVIEW2_LOADER,
+  webviewLoader,
   webviewMode,
   webviewText,
   wrap,
@@ -435,6 +440,45 @@ describe("webviewMode, webviewText and installerText", () => {
     expect(t).toMatch(/zlib\/libpng licence/);
     expect(t).toMatch(/Common Public License 1\.0/);
     expect(t).toMatch(/nsis_tauri_utils/);
+  });
+});
+
+describe("webviewLoader", () => {
+  const licence = normalizeText(readFileSync(WEBVIEW2_LOADER.licenceFile, "utf8"));
+  const sys = (version = "0.38.2") => component("crate", "webview2-com-sys", version, []);
+  const notices = (crates, loaderLicence) =>
+    renderNotices({ productName: "Tickpane", version: "1.0.0", crates, packages: [], webviewMode: "downloadBootstrapper", loaderLicence, cli: null });
+
+  it("writes no notices without the SDK's licence while webview2-com-sys is among the crates", () => {
+    for (const missing of [undefined, null, "", "\r\n", MIT_A]) {
+      expect(() => notices([sys()], missing)).toThrow(/webview2-com-sys links Microsoft's WebView2 loader .*webview2-sdk\.txt\) is missing/);
+    }
+    // Without the crate the program holds no loader, and the notices say nothing of one.
+    expect(notices([component("crate", "other", "1.0.0", [])], null)).not.toMatch(/loader/i);
+  });
+  it("names the loader and gives its licence word for word, once, in the WebView2 section", () => {
+    const text = notices([sys()], `\uFEFF${licence.replace(/\n/g, "\r\n")}\r\n`);
+    const section = text.slice(text.indexOf("## Microsoft Edge WebView2"), text.indexOf("## Setup"));
+    expect(section.replace(/\s+/g, " ")).toContain(
+      "tickpane.exe contains Microsoft's WebView2 loader (WebView2LoaderStatic.lib), the part of the WebView2 SDK 1.0.3650.58 " +
+        "(https://www.nuget.org/packages/Microsoft.Web.WebView2) that finds WebView2 on the PC. It comes with the crate " +
+        "webview2-com-sys 0.38.2 and is under the SDK's own licence:",
+    );
+    expect(section).toContain(`\n\n\`\`\`text\n${licence}\n\`\`\`\n`);
+    expect(text.split("Copyright (C) Microsoft Corporation")).toHaveLength(2);
+    expect(text).not.toContain("\r");
+  });
+  it("leaves the SDK's version out for a version of the crate nobody has looked at", () => {
+    expect(webviewLoader([sys("9.9.9")], licence).text).toContain("the part of the WebView2 SDK (https://");
+  });
+  it("keeps the licence whole, as NuGet gives it for the SDK", () => {
+    // The SHA-256 of https://www.nuget.org/packages/Microsoft.Web.WebView2/1.0.3650.58/License, without spaces at line ends.
+    expect(createHash("sha256").update(licence).digest("hex")).toBe("2b39e78c5ea2ac66e1351236372b7d676ceca22b432fd9275f10b77f64abc3ef");
+  });
+  it("knows the SDK of the crate in Cargo.lock", () => {
+    const locked = cargoLockVersion(readFileSync(path.join(CHECKOUT, "src-tauri", "Cargo.lock"), "utf8"), WEBVIEW2_LOADER.crate);
+    // After an update of the crate: compare the licence with its SDK's, then add the version to WEBVIEW2_LOADER.sdks.
+    if (locked !== null) expect(Object.keys(WEBVIEW2_LOADER.sdks)).toContain(locked);
   });
 });
 

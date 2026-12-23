@@ -95,6 +95,14 @@ export interface ClosingTask {
   source?: SourceKind;
 }
 
+/** A completion made here that the service has confirmed. */
+export interface ClosedTask {
+  id: string;
+  /** When, in Unix ms: a repeating task has one for each time it was done. */
+  at: number;
+  source?: SourceKind;
+}
+
 /** The open tasks and everything needed to show them. */
 export interface TaskData {
   tasks: Task[];
@@ -104,6 +112,8 @@ export interface TaskData {
   filters: SavedFilter[];
   /** Still in `tasks`, but on their way out: the lists leave them out. */
   closing: ClosingTask[];
+  /** Completions made here that went through, in the last two days; absent from an older payload. */
+  closed?: ClosedTask[];
   /** Changes made while the service could not be reached, already laid over `tasks`; absent from an older payload. */
   pending?: PendingMark[];
   /** Counts up with each reading the engine makes; absent from an older payload. */

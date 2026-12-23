@@ -402,7 +402,9 @@ PC was asleep, or Tickpane was not running, more than two minutes before
 Tickpane noticed it, is not announced; the timer just moves on.
 
 Completing the focus task clears the focus at once, and the timer keeps going.
-The **Undo** bar brings the focus task back, as Undo does for a completion.
+The **Undo** bar brings the focus task back, as Undo does for a completion. It
+also comes back if the completion does not go through, even later, after
+waiting to be sent.
 
 The focus and the timer are kept on this PC only, in a file described in
 [Where your data is kept](data-and-privacy.md). They are never sent to Todoist,

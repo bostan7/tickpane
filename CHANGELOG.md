@@ -7,6 +7,34 @@ numbers follow [Semantic Versioning](https://semver.org/).
 Versions 0.7.0 to 0.19.0 were installed by hand from a setup file. From 1.0.0
 on, Tickpane can update itself.
 
+## [1.0.1] - 2026-12-23
+
+### Fixed
+
+- A filter view could keep an older answer, or stay on "Running filter…", when
+  two answers crossed, for example when a task was completed and another filter
+  chosen at the same moment. The newest answer now always arrives last and stays.
+- The done history (the week strip and the streak) could miss a completion, or
+  lose today's newest ones, until Done today was read again.
+- When completing the focus task fails later, because the service refuses it or
+  after it waited offline, the focus now comes back with the task.
+- Dragging a task over **Tomorrow** at the top of the list no longer lights
+  Upcoming's Tomorrow heading too, nor the other way round.
+- Markdown notes: a repeating task completed in Tickpane no longer shows twice in
+  Done today when its next line is renamed in Obsidian the same day.
+- Markdown notes: Done today did not open when the same repeating task had been
+  ticked more than once in Obsidian on one day. Each completion is now listed.
+- Markdown notes: clearer words when a completion cannot be restored from the
+  widget, and when Windows does not let Tickpane open a note to change it.
+- `THIRD-PARTY-NOTICES.md` now carries the licence of Microsoft's WebView2
+  loader, which is part of the program.
+
+### Changed
+
+- Updated the libraries Tickpane is made with: `uuid` 1.29.3, `cookie` 0.18.3 (a
+  security fix in its encrypted cookies, which Tickpane does not use), Svelte
+  5.59.2, Vite 8.4.0 and their tools.
+
 ## [1.0.0] - 2026-12-04
 
 ### Added
@@ -195,4 +223,5 @@ appear in the history either: that milestone was merged as 0.15.0.
   and compact mode.
 - **6.** A peek hotkey, keys in the list, and tasks that open in place.
 
+[1.0.1]: https://github.com/bostan7/tickpane/releases/tag/v1.0.1
 [1.0.0]: https://github.com/bostan7/tickpane/releases/tag/v1.0.0

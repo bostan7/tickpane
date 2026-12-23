@@ -2,7 +2,7 @@
   // While a task is dragged: Today and Tomorrow at the top of the list, in
   // every view, to drop it on. The drag itself is followed in drag.ts; the
   // widget says which target is under the pointer.
-  import type { StripDay } from "../lib/moves";
+  import { isDropHover, type DropTarget, type StripDay } from "../lib/moves";
 
   let {
     days,
@@ -10,8 +10,8 @@
     name,
   }: {
     days: StripDay[];
-    /** The `data-drop-day` of the target under the pointer, if any. */
-    hover: string | null;
+    /** The drop target under the pointer, if any: one here, or one in the list. */
+    hover: DropTarget | null;
     /** The name of the task being dragged, for screen readers. */
     name: string;
   } = $props();
@@ -23,7 +23,7 @@
 <div class="strip" data-drop-strip>
   <p class="spoken" aria-live="assertive">Drop on a day to move “{name}”</p>
   {#each days as each (each.day)}
-    <div class="target" class:hover={hover === each.day} data-drop-day={each.day}>
+    <div class="target" class:hover={isDropHover(hover, each.day, true)} data-drop-day={each.day}>
       <span class="label">{each.label}</span>
       <span class="date">{dateFormat.format(dateOf(each.day))}</span>
     </div>

@@ -552,6 +552,7 @@ impl Note {
     /// The open task of the repeating series a done line belongs to: the
     /// plugin puts each next occurrence above the one it completes, so the
     /// open one is right above the run of done lines with the same text and rule.
+    /// `Vault::done_for` uses it for a line Tickpane does not remember completing.
     pub fn series_head(&self, index: usize) -> Option<usize> {
         let done = &self.tasks[index].task;
         done.recurrence.as_ref()?;
@@ -668,6 +669,11 @@ pub struct Vault {
     pub applied: VecDeque<String>,
     /// When Tickpane completed a line, by its id (Unix ms).
     pub completed_at: HashMap<String, u64>,
+    /// The id of the task Tickpane completed such a line for, by the line's
+    /// id, when they are not the same: the done line of a repeating task has
+    /// an id of its own, and its open line keeps the task's. Kept as long as
+    /// the line's `completed_at`.
+    pub completed_for: HashMap<String, String>,
     pub stats: ReadStats,
     /// Something changed since the index file was last written.
     pub unsaved: bool,
@@ -704,6 +710,7 @@ impl Vault {
             dirty: HashSet::new(),
             applied: VecDeque::new(),
             completed_at: HashMap::new(),
+            completed_for: HashMap::new(),
             stats: ReadStats::default(),
             unsaved: false,
             read_tag: None,
@@ -715,6 +722,22 @@ impl Vault {
         let key = self.ids.get(id)?;
         let index = self.notes.get(key)?.note.position(id)?;
         Some((key.clone(), index))
+    }
+
+    /// The id of the task that the done line at `index` of `note` was done
+    /// for, when that is not the line's own: the one remembered from when
+    /// Tickpane completed it, whatever became of the task's open line since,
+    /// else that of the open line right above its run (`Note::series_head`).
+    ///
+    /// What is remembered counts only while the line itself repeats. With its
+    /// rule or its dates taken out since, it is a task done for good, and the
+    /// engine reopens such a one by the id it is listed under: with another
+    /// line's id, that would reopen the other line.
+    pub fn done_for<'a>(&'a self, note: &'a Note, index: usize) -> Option<&'a str> {
+        let line = &note.tasks[index];
+        let repeats = due_of(&line.task).is_some_and(|due| due.is_recurring);
+        let remembered = self.completed_for.get(&line.id).filter(|_| repeats);
+        remembered.or_else(|| note.series_head(index).map(|head| &note.tasks[head].id)).map(String::as_str)
     }
 
     pub fn note_of_project(&self, project_id: &str) -> Option<&NoteFile> {
@@ -1176,6 +1199,7 @@ impl Vault {
                 .collect(),
             applied: self.applied.iter().cloned().collect(),
             completed_at: self.completed_at.iter().map(|(id, at)| (id.clone(), *at)).collect(),
+            completed_for: self.completed_for.iter().map(|(line, task)| (line.clone(), task.clone())).collect(),
         }
     }
 
@@ -1210,6 +1234,7 @@ impl Vault {
         }
         vault.applied = saved.applied.into_iter().collect();
         vault.completed_at = saved.completed_at.into_iter().collect();
+        vault.completed_for = saved.completed_for.into_iter().collect();
         vault.unsaved = false;
         vault
     }
@@ -1242,6 +1267,9 @@ pub struct SavedVault {
     pub applied: Vec<String>,
     #[serde(default)]
     pub completed_at: BTreeMap<String, u64>,
+    /// New in 1.0.1. 1.0.0 passes over it, and a file of 1.0.0 has none.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub completed_for: BTreeMap<String, String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -1410,13 +1438,42 @@ mod tests {
         vault.index_text("Daily/A.md", "# H\n- [ ] a\n  - [ ] b\n", 22, 5, 0, &rules, &HashMap::new(), None);
         vault.remember_applied("change-1");
         vault.completed_at.insert("md-1".into(), 7);
+        vault.completed_for.insert("md-1".into(), "md-2".into());
         let saved = serde_json::to_string(&vault.saved()).unwrap();
         let back = Vault::from_saved(PathBuf::from(r"D:\Vault"), serde_json::from_str(&saved).unwrap());
         assert_eq!(back.notes["daily/a.md"].note, vault.notes["daily/a.md"].note);
         assert_eq!((back.notes["daily/a.md"].size, back.notes["daily/a.md"].modified), (22, 5));
         assert!(back.was_applied("change-1"));
         assert_eq!(back.completed_at.get("md-1"), Some(&7));
+        assert_eq!(back.completed_for.get("md-1").map(String::as_str), Some("md-2"));
         assert_eq!(back.locate(&vault.notes["daily/a.md"].note.tasks[1].id).map(|(_, at)| at), Some(1));
         assert_eq!(folder_key(Path::new(r"D:\Vault\")), folder_key(Path::new("d:/vault")));
+    }
+
+    #[test]
+    fn what_1_0_0_saved_reads_as_it_did_and_1_0_0_can_read_what_is_saved_now() {
+        /// `SavedVault` as 1.0.0 has it.
+        #[derive(Deserialize)]
+        #[serde(rename_all = "camelCase")]
+        struct Before {
+            #[serde(default)]
+            notes: Vec<SavedNote>,
+            #[serde(default)]
+            applied: Vec<String>,
+            #[serde(default)]
+            completed_at: BTreeMap<String, u64>,
+        }
+        let theirs = r#"{"notes":[{"path":"A.md","size":29,"modified":5,"recheck":false,"tasks":[{"id":"md-1","line":0,"text":"- [x] a ✅ 2026-11-14"}],"headings":[]}],"applied":["change-1"],"completedAt":{"md-1":7}}"#;
+        let mut vault = Vault::from_saved(PathBuf::from(r"D:\Vault"), serde_json::from_str(theirs).unwrap());
+        assert_eq!((vault.notes.len(), vault.was_applied("change-1"), vault.completed_at.get("md-1")), (1, true, Some(&7)));
+        assert!(vault.completed_for.is_empty());
+        // With nothing to add, what is saved is what 1.0.0 saved, to the byte.
+        assert_eq!(serde_json::to_string(&vault.saved()).unwrap(), theirs);
+        // With something, 1.0.0 passes over it and reads the rest.
+        vault.completed_for.insert("md-1".into(), "md-2".into());
+        let ours = serde_json::to_string(&vault.saved()).unwrap();
+        assert!(ours.contains(r#""completedFor":{"md-1":"md-2"}"#), "{ours}");
+        let read: Before = serde_json::from_str(&ours).unwrap();
+        assert_eq!((read.notes.len(), read.applied.len(), read.completed_at.get("md-1")), (1, 1, Some(&7)));
     }
 }

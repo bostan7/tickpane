@@ -136,7 +136,9 @@ impl FakeSource {
 
     /// The next request of this kind waits, once received, until the
     /// `Notify` returned is told to go on (`notify_one`): a request on its
-    /// way while the test does something else.
+    /// way while the test does something else. An `Apply` waits before it is
+    /// carried out; a `Filter` with its answer (or its failure) worked out,
+    /// so that it brings what held when it was asked. No other kind waits.
     pub fn hold(&self, op: Op) -> Arc<Notify> {
         let go_on = Arc::new(Notify::new());
         self.held().holds.push((op, go_on.clone()));
@@ -240,6 +242,11 @@ impl FakeSource {
     /// The secrets the engine handed `forget_account`, in order.
     pub fn forgotten(&self) -> Vec<Option<String>> {
         self.held().forgotten.clone()
+    }
+
+    /// When a task was completed (Unix ms), as the service lists it.
+    pub fn completed_at(&self, id: &str) -> Option<u64> {
+        self.held().completed.iter().rev().find(|each| each.task.id == id).and_then(|each| each.completed_at)
     }
 
     /// The changes of every request that made changes, in order.
@@ -494,8 +501,12 @@ impl Source for FakeSource {
 
     fn filter<'a>(&'a self, secret: &'a str, query: &'a str) -> Fut<'a, Result<Vec<Task>, ApiError>> {
         Box::pin(async move {
-            let state = self.begin(Call::Filter(query.to_string()), Op::Filter, secret)?;
-            Ok(state.open.values().filter(|task| task.content.contains(query)).cloned().collect())
+            let answer = self
+                .begin(Call::Filter(query.to_string()), Op::Filter, secret)
+                .map(|state| state.open.values().filter(|task| task.content.contains(query)).cloned().collect());
+            // On its way back.
+            self.wait_if_held(Op::Filter).await;
+            answer
         })
     }
 

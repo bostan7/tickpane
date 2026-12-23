@@ -199,6 +199,14 @@ pub struct ClosingTask {
     pub undoable: bool,
 }
 
+/// A completion made here that the source has confirmed, as the page sees it.
+#[derive(Clone, Debug, PartialEq, Serialize)]
+pub struct ClosedTask {
+    pub id: String,
+    /// When, in Unix ms: a repeating task has one for each time it was done.
+    pub at: u64,
+}
+
 /// Tells the page that tasks it had hidden as done are back, or that a
 /// change waiting to be sent was not made, and why.
 #[derive(Clone, Serialize)]

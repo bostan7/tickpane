@@ -82,6 +82,7 @@ export function tagData(data: TaskData, source: SourceKind): TaskData {
   tagAll(data.labels, source);
   tagAll(data.filters, source);
   tagAll(data.closing, source);
+  tagAll(data.closed, source);
   tagAll(data.pending, source);
   data.source = source;
   tagged.set(data, source);
@@ -265,6 +266,7 @@ export function mergeData(lanes: readonly Lane[], shown?: readonly SourceKind[])
     labels: concat(parts.map((part) => part.labels)),
     filters: concat(parts.map((part) => part.filters)),
     closing: concat(parts.map((part) => part.closing)),
+    closed: concat(parts.map((part) => part.closed ?? [])),
     pending: concat(parts.map((part) => part.pending ?? [])),
   };
   lastParts = parts;

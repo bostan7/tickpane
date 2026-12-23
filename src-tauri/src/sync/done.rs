@@ -137,13 +137,7 @@ struct Listed {
     restore: Option<Restore>,
 }
 
-/// Why a repeating task completed elsewhere cannot be restored from here.
-fn repeats_elsewhere(source: SourceKind) -> String {
-    format!(
-        "It repeats, and it was completed outside this widget, so the date that was done is not known here. Restore it in {}.",
-        source.name()
-    )
-}
+/// Why an earlier completion of a repeating task cannot be restored from here.
 const REPEATS_AGAIN: &str = "It was completed again after this. Only its latest completion can be taken back here.";
 
 /// What the list holds now: the source's, with the completions from here that
@@ -208,7 +202,7 @@ fn listing(done: &Done, closed_here: &[ClosedHere], open: &HashMap<String, Task>
             (true, Some(each)) => Some(Restore::BackTo(each.task.clone())),
             (true, None) => None,
         };
-        let no_restore = restore.is_none().then(|| repeats_elsewhere(done.source));
+        let no_restore = restore.is_none().then(|| done.source.repeats_elsewhere());
         let entry = DoneEntry { key, id: task.id.clone(), content: task.content.clone(), project_id: task.project_id.clone(), completed_at: at, repeats, no_restore };
         listed.push(Listed { entry, restore });
     }
@@ -275,6 +269,24 @@ impl Lane {
         self.want_done(app);
     }
 
+    /// Tells the pages what was completed lately and then, in the same turn,
+    /// the done history (`SyncEngine::on_done_today`), so that both hear the
+    /// lists in order and each as it is when its turn comes.
+    ///
+    /// The locks, in the order they are taken: the turn; the lane's own, let
+    /// go before anything is sent; and in the listener the hub's shown set,
+    /// let go at once, and the history's. Whoever holds the history's only
+    /// writes its file and tells the pages, and asks for none of the others,
+    /// so no two of them can wait for each other.
+    pub(super) fn publish_done<R: Runtime>(&self, app: &AppHandle<R>) {
+        let _order = self.emitting_done.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+        let list = self.done_today();
+        emit(app, DONE_EVENT, &list);
+        if let Some(listener) = self.done_listener.get() {
+            listener(&list);
+        }
+    }
+
     pub(super) fn want_done<R: Runtime>(&self, app: &AppHandle<R>) {
         let gap = self.timings.done_gap;
         let wait = {
@@ -321,7 +333,7 @@ impl Lane {
         let answer = source.completed_between(&session.token, now.saturating_sub(LOOK_BACK_MS), now + LOOK_AHEAD_MS).await;
 
         let rejected = matches!(answer, Err(ApiError::Unauthorized));
-        let (view, again) = {
+        let again = {
             let mut inner = self.lock();
             // Another account or source by now: what was asked is not this one's,
             // and its own `Done` has its own bookkeeping.
@@ -345,12 +357,12 @@ impl Lane {
                 }
             }
             inner.done.restored.retain(|(_, at)| now.saturating_sub(*at) < LOOK_BACK_MS);
-            (view_of(&inner, now), std::mem::take(&mut inner.done.again))
+            std::mem::take(&mut inner.done.again)
         };
         if rejected {
             self.token_rejected(app, &session);
         }
-        emit(app, DONE_EVENT, view);
+        self.publish_done(app);
         if again {
             self.want_done(app);
         }
@@ -364,13 +376,13 @@ impl Lane {
     /// shown as restored meanwhile.
     pub async fn restore<R: Runtime>(&self, app: &AppHandle<R>, key: String) -> Result<(), String> {
         let now = now_ms();
-        let (session, change, base, show, id, completed_at, seq, data, view) = {
+        let (session, change, base, show, id, completed_at, seq, data) = {
             let mut inner = self.lock();
             let session = super::actions::connected(&inner)?;
             let (_, listed) = listed_now(&inner, now);
             let found = listed.into_iter().find(|each| each.entry.key == key).ok_or("That task is no longer among the ones completed lately.")?;
             let Some(restore) = found.restore else {
-                return Err(found.entry.no_restore.unwrap_or_else(|| repeats_elsewhere(session.kind)));
+                return Err(found.entry.no_restore.unwrap_or_else(|| session.kind.repeats_elsewhere()));
             };
             // Behind changes already waiting, it waits too; the queue shows it.
             let waiting = !inner.queue.is_empty();
@@ -403,17 +415,17 @@ impl Lane {
                 // Out of the list while it waits: the queue says which completion it takes back.
                 let item = Queued::change(change, base, show, now).ordered(seq).restoring(completed_at);
                 Lane::enqueue(&mut inner, vec![item], None);
-                let (data, view) = (task_data(&inner), view_of(&inner, now));
+                let data = task_data(&inner);
                 drop(inner);
-                emit(app, DONE_EVENT, view);
+                self.publish_done(app);
                 self.queued(app, data);
                 return Ok(());
             }
             inner.done.restoring.insert(key.clone());
-            (session, change, base, show, id, completed_at, seq, task_data(&inner), view_of(&inner, now))
+            (session, change, base, show, id, completed_at, seq, task_data(&inner))
         };
         emit(app, DATA_EVENT, data);
-        emit(app, DONE_EVENT, view);
+        self.publish_done(app);
 
         let settle = |inner: &mut Inner, refused: &Refusals, mentioned: &HashSet<String>| {
             let mut touched = Touched::default();
@@ -469,7 +481,7 @@ impl Lane {
                 Err(format!("Not restored. {}", self.why_for(&session, &error)))
             }
         };
-        emit(app, DONE_EVENT, self.done_today());
+        self.publish_done(app);
         if result.is_ok() {
             self.want_done(app);
         }
@@ -594,7 +606,7 @@ mod tests {
         assert!(matches!(&by_id("here").restore, Some(Restore::BackTo(task)) if task.due.as_ref().unwrap().date == "2026-11-11"));
         assert!(by_id("here").entry.repeats);
         assert_eq!(by_id("phone").restore, None);
-        assert_eq!(by_id("phone").entry.no_restore.as_deref(), Some(repeats_elsewhere(SourceKind::Todoist).as_str()));
+        assert_eq!(by_id("phone").entry.no_restore.as_deref(), Some(SourceKind::Todoist.repeats_elsewhere().as_str()));
         assert_eq!(view.items.len(), 2);
     }
 
@@ -674,10 +686,14 @@ mod tests {
     #[test]
     fn the_texts_name_the_source_and_todoist_s_are_as_they_were() {
         assert_eq!(
-            repeats_elsewhere(SourceKind::Todoist),
+            SourceKind::Todoist.repeats_elsewhere(),
             "It repeats, and it was completed outside this widget, so the date that was done is not known here. Restore it in Todoist."
         );
-        assert!(repeats_elsewhere(SourceKind::Notion).ends_with("Restore it in Notion."));
+        for (source, name) in [(SourceKind::Notion, "Notion"), (SourceKind::GoogleTasks, "Google Tasks"), (SourceKind::MicrosoftTodo, "Microsoft To Do")] {
+            assert_eq!(source.repeats_elsewhere(), SourceKind::Todoist.repeats_elsewhere().replace("Todoist", name));
+        }
+        // Notes are no app, and the widget may have completed it itself, before another folder was chosen.
+        assert_eq!(SourceKind::Markdown.repeats_elsewhere(), "It repeats, and which date was done is not known here. Take it back in the note itself.");
         assert_eq!(
             refusal(SourceKind::Todoist, 403, "Forbidden."),
             "Todoist did not give its list of completed tasks (Forbidden, 403). Some Todoist plans do not include it."
@@ -688,11 +704,12 @@ mod tests {
         // The page reads "source" for a list the service gave.
         assert_eq!(serde_json::to_value(DoneSource::Source).unwrap(), "source");
         assert_eq!(serde_json::to_value(DoneSource::Widget).unwrap(), "widget");
-        // A done list of another source names it.
-        let done = Done::for_source(SourceKind::Notion);
+        // A done list of another source names it, or says it in the source's own words.
         let every_day = json!({ "due": { "date": "2026-11-12", "string": "every day", "is_recurring": true } });
-        let elsewhere = Done { listed: Some((vec![completed("r", NOW - HOUR, every_day)], NOW)), ..done };
-        let view = listed(&elsewhere, &[], &[]);
-        assert!(view.items[0].no_restore.as_deref().unwrap().ends_with("Restore it in Notion."));
+        for (source, ending) in [(SourceKind::Notion, "Restore it in Notion."), (SourceKind::Markdown, "Take it back in the note itself.")] {
+            let elsewhere = Done { listed: Some((vec![completed("r", NOW - HOUR, every_day.clone())], NOW)), ..Done::for_source(source) };
+            let view = listed(&elsewhere, &[], &[]);
+            assert!(view.items[0].no_restore.as_deref().unwrap().ends_with(ending));
+        }
     }
 }

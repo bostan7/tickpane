@@ -18,35 +18,44 @@
 # only), with the public half of a throwaway test key
 # (TICKPANE_BUILT_IN_UPDATE_PUBKEY). -Build makes that key pair in
 # .installer-test\update-key (git-ignored) with a random password kept only in
-# memory, signs the second setup and a small decoy file with it, and deletes
-# the private key as soon as the builds are done (and on failure; -Cleanup
-# deletes it too if a stopped run left it). It keeps the public key, the
-# setups, the second setup's .sig and the decoy's .sig in .installer-test\setup.
+# memory, signs both setups and a small decoy file with it, and deletes the
+# private key as soon as the builds are done (and on failure; -Cleanup deletes
+# it too if a stopped run left it). It keeps the public key, the setups with
+# their .sig files and the decoy's .sig in .installer-test\setup.
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 1.0.0 and
-#                                        1.0.1 (the second signed for the
-#                                        updater, as a release is), a minute or
-#                                        two each
+# -BuildPrevious builds the same address and that public key into the version
+# the user has installed, so that it takes the setups -Build signed and can be
+# seen updating itself. -Build therefore comes first; and as every -Build makes
+# a new key pair, -BuildPrevious has to run again after one, or that version's
+# update of itself is SKIPPED (the other tests of it do not need the key).
+#
+#   tools\installer-tests.ps1 -Build     builds the test installers 1.0.1 and
+#                                        1.0.2, both signed for the updater as a
+#                                        release is, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
+#                                        after -Build, whose test key it needs:
 #                                        builds the test installer of the version
-#                                        the user has installed (0.19.0, commit
-#                                        89e6afc) in a detached git worktree with
-#                                        a target folder of its own (a first
-#                                        build takes several minutes), keeps the
-#                                        setup file in .installer-test\setup and
-#                                        removes the worktree and its target
+#                                        the user has installed (1.0.0, from the
+#                                        commit it was released from, 0f0101b) in
+#                                        a detached git worktree with a target
+#                                        folder of its own (a first build takes
+#                                        several minutes), keeps the setup file in
+#                                        .installer-test\setup and removes the
+#                                        worktree and its target
 #   tools\installer-tests.ps1            the silent tests: a truly fresh install (it
 #                                        shows the first-start chooser), a first
 #                                        install over a copy run from a build
 #                                        folder, an upgrade,
 #                                        the startup entry in each state,
-#                                        --remove-token, uninstall, once
-#                                        -BuildPrevious has run an update over
+#                                        --remove-token, uninstall; once
+#                                        -BuildPrevious has run, an update over
 #                                        the version the user has installed, and
+#                                        that version updating itself through the
+#                                        app, 1.0.0 -> 1.0.1; and
 #                                        the updates: refused ones (a signature
 #                                        of another file, a signature for another
 #                                        version, a download outside the mock, a
-#                                        downgrade), an update 1.0.0 -> 1.0.1
+#                                        downgrade), an update 1.0.1 -> 1.0.2
 #                                        through the app (Settings' "Install and
 #                                        restart": a passive setup with /UPDATE
 #                                        and /R), and the setup run with /UPDATE
@@ -87,18 +96,29 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '1.0.0',
-    [string]$Second = '1.0.1',
-    # The version the user has installed, built from its commit, which $First
-    # must update without losing the setup.
-    [string]$Previous = '0.19.0',
-    [string]$PreviousCommit = '89e6afc',
+    [string]$First = '1.0.1',
+    [string]$Second = '1.0.2',
+    # A version nobody builds, newer than both: announced with $Second's setup,
+    # whose signature is for $Second, it must be refused.
+    [string]$Unbuilt = '1.0.3',
+    # The version the user has installed, built from the commit it was released
+    # from, which $First must update without losing the setup. It has to be
+    # 1.0.0 or later, the first that can update itself: that is tested too.
+    [string]$Previous = '1.0.0',
+    [string]$PreviousCommit = '0f0101b',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222
 )
 
 $ErrorActionPreference = 'Stop'
+
+# The update tests rely on this order, so a release that moves the versions on
+# has to move all four: with $Unbuilt left behind, the update that must be
+# refused would be a good one.
+if (-not ([version]$Previous -lt [version]$First -and [version]$First -lt [version]$Second -and [version]$Second -lt [version]$Unbuilt)) {
+    throw "The versions have to go up from -Previous ($Previous) over -First ($First) and -Second ($Second) to -Unbuilt ($Unbuilt)."
+}
 
 # Only one checkout may run installer tests at a time: they share the installer
 # test identity and the real Desktop. The mutex is released at the end, and
@@ -166,11 +186,9 @@ $publicKeyFile = Join-Path $setupDir 'test.key.pub'
 # file only (the bad-signature test).
 $decoyDir = Join-Path $setupDir 'decoy'
 $decoyFile = Join-Path $decoyDir 'decoy.bin'
-# What the mock update server serves: the second setup and its signature under
-# a plain name (the app downloads only plain file names), and the decoy's
-# signature.
+# What the mock update server serves: one version's setup and its signature
+# (Get-UpdateSetupName), and the decoy's signature.
 $updatesDir = Join-Path $work 'updates'
-$updateSetupName = "TickpaneInstallerTest_$($Second)_x64-setup.exe"
 
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
 $approvedKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run'
@@ -192,6 +210,8 @@ $microsoftCacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\cache-micros
 $outlookCacheFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\calendar-outlook.json"
 # What the reminders have announced, so that a restart does not repeat it (since 0.8.0).
 $remindersFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\reminders.json"
+# When the last update check got an answer, and the last version announced (since 1.0.0).
+$updateRecordFile = Join-Path $env:LOCALAPPDATA "$identifier\mock\updates.json"
 # Installed skins live beside the settings (since 0.9.0); the example skin installs as forest.tickpane-skin.json.
 $skinsDir = Join-Path $env:APPDATA "$identifier\mock\skins"
 $exampleSkin = Join-Path $root 'docs\skins\example.tickpane-skin.json'
@@ -409,8 +429,14 @@ function Test-MockBuiltIn([string]$file) {
     $text.Contains($mockBase) -and $text.Contains($identifier)
 }
 
-# The mock update server's address and the test key's public half, built into
-# a program of this tree (since 1.0.0).
+# The mock update server's address, built into a program that can check for
+# updates (since 1.0.0): a debug build asks nobody else.
+function Test-UpdateBaseBuiltIn([string]$file) {
+    [IO.File]::ReadAllText($file, [Text.Encoding]::Latin1).Contains($updateBase)
+}
+
+# That address and the test key's public half: the program takes a setup signed
+# with this test key, and no other.
 function Test-UpdateBuiltIn([string]$file, [string]$publicKey) {
     $text = [IO.File]::ReadAllText($file, [Text.Encoding]::Latin1)
     $text.Contains($updateBase) -and $publicKey.Length -gt 40 -and $text.Contains($publicKey)
@@ -492,9 +518,9 @@ function Invoke-Backend([string]$command, [string]$arguments = '{}') {
     Invoke-Page "window.__TAURI_INTERNALS__.invoke('$command', $arguments)"
 }
 
-# The data and sync status of a copy of this tree's version (0.19.0 has no
-# get_data): the bundle of the first shown source, which with one source
-# shown is the bundle get_data gave.
+# The data and sync status of a running copy, of this tree's version or of
+# $Previous: the bundle of the first shown source, the only one while one
+# source is shown.
 function Get-ShownBundle {
     Invoke-Page "window.__TAURI_INTERNALS__.invoke('get_lanes', {}).then((lanes) => lanes[0] ?? null)"
 }
@@ -668,8 +694,12 @@ function Assert-TestBuild([string]$version, [string]$folder = $version) {
         "with the test hooks, which write and remove only `"$runValue`" and close or wait for only $exeName" = ($hooksUsed -and $hooksText.Contains("!define TICKPANE_RUN_VALUE `"$runValue`"") -and $hooksText.Contains("!define TICKPANE_EXE `"$exeName`""))
         "the program in it has $mockBase and $identifier built in, so it reads `"$tokenEntry`" whichever way it starts" = (Test-MockBuiltIn $built)
     }
-    if (-not $earlier) {
-        # Since 1.0.0: the updates of the test build go to the mock update server only.
+    # Since 1.0.0 a copy checks for updates: a test build's go to the mock update server only.
+    if ($earlier) {
+        # Which test key it has decides only whether it can be seen updating
+        # itself, which is looked at before the tests.
+        $facts["and $updateBase (the mock update server) built in, so it checks for updates there and nowhere else"] = (Test-UpdateBaseBuiltIn $built)
+    } else {
         $publicKey = if (Test-Path -LiteralPath $publicKeyFile) { (Get-Content -LiteralPath $publicKeyFile -Raw).Trim() } else { '' }
         $facts["and $updateBase (the mock update server) and the test key's public half ($publicKeyFile) built in, so it checks for updates there and nowhere else"] = (Test-UpdateBuiltIn $built $publicKey)
     }
@@ -1082,26 +1112,35 @@ function Restart-Mock {
     Start-Mock
 }
 
-# tools/mock-updates.mjs on the address built into the test build, serving the
-# second setup, its signature and the decoy's signature.
-function Start-UpdateMock {
+# The name a version's setup has on the mock update server: a plain one, as
+# the app downloads no other.
+function Get-UpdateSetupName([string]$version) { "TickpaneInstallerTest_$($version)_x64-setup.exe" }
+
+# tools/mock-updates.mjs on the address built into the test builds, serving
+# $version's setup, its signature and the decoy's signature.
+function Start-UpdateMock([string]$version) {
     $port = ([uri]$updateBase).Port
     if (-not (Test-PortFree $port)) { throw "Port $port, which the test build has built in for the mock update server, is taken. Free it first." }
     New-Item -ItemType Directory -Force -Path $updatesDir | Out-Null
-    Copy-Item -LiteralPath (Join-Path $setupDir "$Second\setup.exe") -Destination (Join-Path $updatesDir $updateSetupName) -Force
-    Copy-Item -LiteralPath (Join-Path $setupDir "$Second\setup.exe.sig") -Destination (Join-Path $updatesDir "$updateSetupName.sig") -Force
+    $served = Join-Path $updatesDir (Get-UpdateSetupName $version)
+    Copy-Item -LiteralPath (Join-Path $setupDir "$version\setup.exe") -Destination $served -Force
+    Copy-Item -LiteralPath (Join-Path $setupDir "$version\setup.exe.sig") -Destination "$served.sig" -Force
     Copy-Item -LiteralPath "$decoyFile.sig" -Destination (Join-Path $updatesDir 'decoy.bin.sig') -Force
-    $script:updateMockOut = Join-Path $logDir 'mock-updates.out.txt'
+    $script:updateMockOut = Join-Path $logDir "mock-updates-$version.out.txt"
     $script:updateMock = Start-Process -FilePath node -NoNewWindow -PassThru `
         -ArgumentList @("`"$(Join-Path $PSScriptRoot 'mock-updates.mjs')`"", $port, "`"$updatesDir`"") `
-        -RedirectStandardOutput $script:updateMockOut -RedirectStandardError (Join-Path $logDir 'mock-updates.err.txt')
+        -RedirectStandardOutput $script:updateMockOut -RedirectStandardError (Join-Path $logDir "mock-updates-$version.err.txt")
     $up = Wait-Until { try { Invoke-RestMethod "$updateBase/control/state" -TimeoutSec 2 | Out-Null; $true } catch { $false } } 15
     if (-not $up) { throw 'The mock update server did not start.' }
-    Note "the mock update server answers at $updateBase, serving $updatesDir"
+    Note "the mock update server answers at $updateBase, serving the $version setup from $updatesDir"
 }
 
 function Stop-UpdateMock {
-    if ($script:updateMock -and -not $script:updateMock.HasExited) { Stop-Process -Id $script:updateMock.Id -Force }
+    if ($script:updateMock -and -not $script:updateMock.HasExited) {
+        Stop-Process -Id $script:updateMock.Id -Force
+        # The next one needs its port, and its folder goes below.
+        [void]$script:updateMock.WaitForExit(5000)
+    }
     $script:updateMock = $null
     Remove-Item -LiteralPath $updatesDir -Recurse -Force -ErrorAction SilentlyContinue
 }
@@ -1156,8 +1195,197 @@ function Check-NotInstalled([string]$label, [int]$copyId) {
     $fileVersion = (Get-Item -LiteralPath $customProgram).VersionInfo.ProductVersion
     $entry = Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue
     $state = Invoke-Backend 'get_update_state'
-    $setups = @([System.Diagnostics.Process]::GetProcessesByName("$product-$Second-installer")).Count + @([System.Diagnostics.Process]::GetProcessesByName("$product-1.0.2-installer")).Count
+    # Named after the version announced, whichever that was.
+    $setups = @(Get-Process -Name "$product-*-installer" -ErrorAction SilentlyContinue).Count
     Check "$label the copy still runs (the same process) and is idle again, $First is still installed, and no setup was started" ($copies.Count -eq 1 -and $copies[0].ProcessId -eq $copyId -and "$fileVersion" -like "$First*" -and $entry.DisplayVersion -eq $First -and $state.phase -eq 'idle' -and $setups -eq 0) "copies $($copies.Count), program $fileVersion, listed $($entry.DisplayVersion), phase $($state.phase), setups $setups"
+}
+
+# When the updater last had an answer, and the version it announced last
+# (updates.json, which it keeps for itself).
+function Get-UpdateRecord {
+    if (-not (Test-Path -LiteralPath $updateRecordFile)) { return 'none' }
+    $record = Get-Content -LiteralPath $updateRecordFile -Raw | ConvertFrom-Json
+    "last check $($record.lastCheckedMs), announced $($record.announcedVersion)"
+}
+
+# A copy as a user has it, about to update itself to $to: $version's setup (the
+# one in $folder) installed into the folder with spaces, told it with /D=; the
+# startup entry starting it, on or switched off as the first byte of Windows'
+# note, $noteByte, says (see Set-Note); connected to the mock Todoist, with the
+# opacity changed. The mock update server serves $to's setup by then; the caller
+# stops it. Returns the copy's process and what its update must leave as it is,
+# for Update-ThroughApp.
+function Start-CopyToUpdate([string]$version, [string]$folder, [string]$to, [byte]$noteByte, [int]$opacity, [string]$log) {
+    Remove-TestTraces
+    # A fresh mock Todoist, so that the task ticked below is open.
+    Restart-Mock
+    $code = Invoke-Setup $folder "/S /D=$customDir"
+    Check "the $version installer finishes, told the folder with /D=" ($code -eq 0) "exit code $code"
+    Test-Installed $version $customDir
+    Check "the installed program has the mock update server's address and the test key built in" (Test-UpdateBuiltIn $customProgram $script:publicKey)
+    Check "the installer noted the folder for the next install" ((Get-Value $locationKey '(default)') -eq $customDir) (Get-Value $locationKey '(default)')
+    # As a user who switched it off in Task Manager has it, the entry is there
+    # and Windows' note says off; as one who did not, the note says on.
+    $wanted = if ($noteByte % 2 -eq 1) {
+        @{ Note = 'switched off (an odd first byte)'; State = 'disabled'; Says = "Windows' list has the entry switched off" }
+    } else {
+        @{ Note = 'on (an even first byte)'; State = 'on'; Says = 'Windows starts this copy at sign-in' }
+    }
+    Set-Entry $customProgram
+    Set-Note $noteByte
+    $startup = Get-StartupState
+    foreach ($item in $startup.GetEnumerator()) { Note "before: $($item.Key): $($item.Value)" }
+    Check "before: the entry starts the installed copy, and Windows' note says it is $($wanted.Note)" ($startup[0] -eq "`"$customProgram`"" -and $startup[1] -like "$noteByte,*") "$($startup[0]); $($startup[1])"
+    Check 'before: no desktop shortcut' (-not (Test-Path -LiteralPath $desktopShortcut))
+
+    Start-UpdateMock $to
+    Start-Copy $customProgram $log -Cdp
+    Wait-Page
+    $copyId = @(Get-TestCopies | Where-Object { $_.ExecutablePath -eq $customProgram })[0].ProcessId
+    # No automatic check: the steps below decide what is announced and when.
+    $state = Invoke-Backend 'set_check_for_updates' '{ on: false }'
+    Check "the copy checks for updates against the mock update server only, as version $version" ($state.canCheck -and $state.mock -and $state.currentVersion -eq $version -and -not $state.automatic) "canCheck $($state.canCheck), mock $($state.mock), $($state.currentVersion), automatic $($state.automatic), $($state.cannotCheckReason)"
+    $ui = Invoke-Backend 'get_ui_state'
+    Check 'the copy uses the mock API and its token entry, with none saved' ($ui.mockApi -and $ui.tokenEntry -eq $tokenEntry -and -not ((Get-CredentialNames) -contains $tokenEntry)) "mockApi $($ui.mockApi), $($ui.tokenEntry)"
+    $answer = Invoke-Page "window.__TAURI_INTERNALS__.invoke('connect_todoist', { token: 'test-token' }).then(() => 'connected', (error) => 'refused: ' + error)"
+    Check 'connecting it to the mock Todoist works' ($answer -eq 'connected') $answer
+    [void](Invoke-Backend 'set_opacity' "{ opacity: $opacity, keep: true }")
+    $autostart = Invoke-Backend 'get_autostart'
+    Check "its settings screen says $($wanted.Says)" ($autostart.state -eq $wanted.State -and $autostart.entry -eq $runValue) "$($autostart.state), $($autostart.entry)"
+    Check 'it has cached its tasks' (Wait-Until { Test-Path -LiteralPath $cacheFile } 20)
+    [pscustomobject]@{
+        Version = $version
+        Id = $copyId
+        Log = $log
+        Startup = $startup
+        Autostart = $wanted
+        Opacity = $opacity
+        TokenWritten = [InstallerTests]::CredentialWritten($tokenEntry)
+    }
+}
+
+# The update itself, by the copy Start-CopyToUpdate returned: Check now finds
+# $to, a task is ticked off, and "Install and restart" goes through the app.
+# Then what that must have done, and what it must have left as it was. Returns
+# whether it ran: while the PC is in use it is SKIPPED, and the copy closed.
+function Update-ThroughApp($copy, [string]$to) {
+    $from = $copy.Version
+    Section "The update from $from to $to through the app: Check now, then Install and restart"
+    if (-not (Wait-Idle "the update from $from to $to through the app")) {
+        Stop-Copy $customProgram
+        return $false
+    }
+    Set-Release "release?version=$to&file=$(Get-UpdateSetupName $to)&notes=$([uri]::EscapeDataString('Installer test release.'))"
+    $state = Invoke-Backend 'check_for_update'
+    Check "Check now finds $to, with its notes" ($state.update.version -eq $to -and $state.update.notes -eq 'Installer test release.' -and $null -eq $state.lastError) "$($state.update.version), $($state.update.notes), $($state.lastError)"
+    $record = Get-UpdateRecord
+    $ticked = Tick 'Renew passport'
+    Start-Install
+    # The copy downloads the setup, has it checked, does its exit work,
+    # starts the setup (passive) and ends; the setup installs and starts
+    # the updated copy (/R).
+    $setupProcess = "$product-$to-installer"
+    $setup = $null
+    $copyGone = $null
+    $syncs = 0
+    $end = (Get-Date).AddMinutes(3)
+    while ((Get-Date) -lt $end) {
+        if (-not $copyGone -and -not (Get-Process -Id $copy.Id -ErrorAction SilentlyContinue)) {
+            $copyGone = Get-Date
+            $syncs = Get-MockSyncCount
+        }
+        $running = @([System.Diagnostics.Process]::GetProcessesByName($setupProcess))
+        if ($running.Count -gt 0 -and $null -eq $setup) {
+            $setup = Get-CimInstance Win32_Process -Filter "ProcessId=$($running[0].Id)" -ErrorAction SilentlyContinue
+        }
+        $listed = (Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion
+        $restarted = @(Get-TestCopies | Where-Object { $_.ExecutablePath -eq $customProgram -and $_.ProcessId -ne $copy.Id })
+        if ($copyGone -and $running.Count -eq 0 -and $listed -eq $to -and $restarted.Count -gt 0) { break }
+        Start-Sleep -Milliseconds 100
+    }
+    # A copy that is still there refused the update, and says why.
+    $refusal = if ($null -eq $copyGone) { Get-InstallAnswer 5 } else { $null }
+    Check 'the copy ended by itself once the setup was started' ($null -ne $copyGone) $refusal
+    if ($null -ne $setup) {
+        Note "the setup: $($setup.ExecutablePath)"
+        Note "started as: $($setup.CommandLine)"
+        $arguments = " $($setup.CommandLine) "
+        Check 'the setup was started passive, in update mode, to start Tickpane again (/P /UPDATE /R)' ($arguments -match '\s/P\s' -and $arguments -match '\s/UPDATE\s' -and $arguments -match '\s/R\s') $setup.CommandLine
+    } else {
+        Note 'the setup ran too briefly to be seen; what it did is checked below'
+    }
+    Check "the setup finished and Windows lists $to" ((Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion -eq $to)
+    Test-Installed $to $customDir
+    Check "the update went into the same folder, which it was not told: nothing in the installer's default folder or in $appDir" (-not (Test-Path -LiteralPath $defaultDir) -and -not (Test-Path -LiteralPath $program))
+    Check 'the note of the folder still names it' ((Get-Value $locationKey '(default)') -eq $customDir) (Get-Value $locationKey '(default)')
+    $restarted = @(Get-TestCopies | Where-Object { $_.ExecutablePath -eq $customProgram -and $_.ProcessId -ne $copy.Id })
+    Check "the setup started the updated copy again (/R), from $customDir" ($restarted.Count -eq 1) "$($restarted.Count) copies"
+    if ($restarted.Count -gt 0) {
+        $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($restarted[0].ParentProcessId)" -ErrorAction SilentlyContinue
+        Note "it was started by $(if ($parent) { $parent.Name } else { 'a program that has ended' })"
+    }
+    # A ticked task waits five seconds for Undo before it is sent; the
+    # mock's own log says when it came.
+    $closed = Get-CloseTime 't1'
+    if ($null -eq $closed) {
+        Check 'the task ticked a moment before the install was sent to the mock Todoist' $false
+    } else {
+        $seconds = ($closed - $ticked).TotalSeconds
+        Check ("the task ticked a moment before the install reached the mock {0:N1} s after the tick, before its 5 s for Undo were up: the exit work sent it on the way out" -f $seconds) ($seconds -lt 4.5) ("{0:N1} s" -f $seconds)
+        if ($null -ne $setup) {
+            Check ("and before the setup started ({0:N1} s later): the exit work ran first" -f ($setup.CreationDate - $closed).TotalSeconds) ($closed -lt $setup.CreationDate) ("sent {0:HH:mm:ss.fff}, setup started {1:HH:mm:ss.fff}" -f $closed, $setup.CreationDate)
+        }
+    }
+    Check-StartupKept $copy.Startup 'the update through the app'
+    Check 'no desktop shortcut was made (none was there)' (-not (Test-Path -LiteralPath $desktopShortcut))
+    $settings = if (Test-Path -LiteralPath $settingsFile) { Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json } else { $null }
+    Check "the settings are kept (opacity $($copy.Opacity), automatic update checks off)" ($null -ne $settings -and $settings.opacity -eq $copy.Opacity -and $settings.checkForUpdates -eq $false) "$($settings.opacity), $($settings.checkForUpdates)"
+    Check 'the cached tasks are kept' (Test-Path -LiteralPath $cacheFile)
+    $recordNow = Get-UpdateRecord
+    Check "the updater's own record is kept (updates.json: $record)" ($record -ne 'none' -and $recordNow -eq $record) $recordNow
+    Check 'the token entry was not rewritten' ([InstallerTests]::CredentialWritten($tokenEntry) -eq $copy.TokenWritten)
+    Check 'the updated copy talks to the mock API by itself' (Wait-Until { (Get-MockSyncCount) -gt $syncs } 40)
+    $page = Wait-Until { try { @(Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2 | Where-Object { $_.type -eq 'page' -and $_.url -notmatch 'quick-add|settings' }).Count -gt 0 } catch { $false } } 15
+    if (-not $page) {
+        Note 'no DevTools port of the updated copy answers, so it is started once more with one, for its page to be asked'
+        Stop-Copy $customProgram
+        Start-Copy $customProgram "$($copy.Log)-updated" -Cdp
+    }
+    Wait-Page
+    $state = Invoke-Backend 'get_update_state'
+    Check "the updated copy is version $to and has nothing more to install" ($state.currentVersion -eq $to -and $null -eq $state.update -and $state.phase -eq 'idle') "$($state.currentVersion), $($state.update.version), $($state.phase)"
+    $ui = Invoke-Backend 'get_ui_state'
+    Check 'it runs with the settings kept and still connected to the mock Todoist' ($ui.opacity -eq $copy.Opacity -and $ui.mockApi -and $ui.source.connected) "opacity $($ui.opacity), connected $($ui.source.connected)"
+    $data = Get-ShownBundle
+    Check 'and shows its tasks, the token still accepted' ($data.status.auth -eq 'ok' -and $data.status.hasSnapshot -and @($data.data.tasks).Count -gt 0) "$($data.status.auth), snapshot $($data.status.hasSnapshot), $(@($data.data.tasks).Count) tasks"
+    $autostart = Invoke-Backend 'get_autostart'
+    Check "its settings screen still says $($copy.Autostart.Says)" ($autostart.state -eq $copy.Autostart.State) $autostart.state
+    Stop-Copy $customProgram
+    $left = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter "$product-*-updater-*" -ErrorAction SilentlyContinue)
+    Note "the updater left the setup it started in $(@($left | ForEach-Object { $_.FullName }) -join ', '); the clean-up removes it"
+    $true
+}
+
+# What the app asked the mock update server since that was started: nothing but
+# latest.json and $to's setup, the setup $fetches times ($why), and nothing about
+# the user in the headers.
+function Check-UpdateRequests([string]$to, [int]$fetches, [string]$why) {
+    Section 'What the app asked the mock update server, over all of this'
+    $file = "/files/$(Get-UpdateSetupName $to)"
+    $requests = @(Get-UpdateRequests)
+    foreach ($request in $requests) {
+        $headers = @($request.headers.PSObject.Properties | ForEach-Object { "$($_.Name): $($_.Value)" }) -join '; '
+        Note ("{0:HH:mm:ss.fff} {1} {2}  [{3}]" -f ([DateTime]$request.time).ToLocalTime(), $request.method, $request.path, $headers)
+    }
+    $expected = '/latest.json', $file
+    Check "only GET /latest.json and GET $file" ($requests.Count -gt 0 -and @($requests | Where-Object { $_.method -ne 'GET' -or $expected -notcontains $_.path }).Count -eq 0)
+    $transport = 'accept-encoding', 'connection'
+    $other = @($requests | ForEach-Object { $_.headers.PSObject.Properties.Name } | Where-Object { @('host', 'user-agent', 'accept') + $transport -notcontains $_ } | Select-Object -Unique)
+    Check 'with no headers but host, user-agent and accept (and transport ones: accept-encoding, connection)' ($other.Count -eq 0) ($other -join ', ')
+    Check "every one with User-Agent tauri-plugin-updater/2.12.0 and Host $(([uri]$updateBase).Authority)" (@($requests | Where-Object { $_.headers.'user-agent' -ne 'tauri-plugin-updater/2.12.0' -or $_.headers.host -ne ([uri]$updateBase).Authority }).Count -eq 0)
+    Check 'latest.json asked for as application/json, the setup as application/octet-stream' (@($requests | Where-Object { ($_.path -eq '/latest.json' -and $_.headers.accept -ne 'application/json') -or ($_.path -like '/files/*' -and $_.headers.accept -ne 'application/octet-stream') }).Count -eq 0)
+    $fetched = Get-FileRequestCount
+    Check "the setup was fetched $(if ($fetches -eq 1) { 'once' } else { "$fetches times" }): $why" ($fetched -eq $fetches) "$fetched"
 }
 
 # An update through the app, as a user makes one: "Check now" in Settings
@@ -1165,58 +1393,27 @@ function Check-NotInstalled([string]$label, [int]$copyId) {
 # it. First the updates it must refuse, then the real one.
 function Test-AppUpdate {
     Section "Updates through the app: $First installed into a folder with spaces in its path, the startup entry switched off in Task Manager"
-    Remove-TestTraces
-    # A fresh mock Todoist, so that the task ticked below is open.
-    Restart-Mock
-    $code = Invoke-Setup $First "/S /D=$customDir"
-    Check "the $First installer finishes, told the folder with /D=" ($code -eq 0) "exit code $code"
-    Test-Installed $First $customDir
-    Check "the installed program has the mock update server's address and the test key built in" (Test-UpdateBuiltIn $customProgram $script:publicKey)
-    Check "the installer noted the folder for the next install" ((Get-Value $locationKey '(default)') -eq $customDir) (Get-Value $locationKey '(default)')
-    # As a user who switched it off in Task Manager has it: the entry is
-    # there, and Windows' note says off.
-    Set-Entry $customProgram
-    Set-Note 3
-    $startup = Get-StartupState
-    foreach ($item in $startup.GetEnumerator()) { Note "before: $($item.Key): $($item.Value)" }
-    Check "before: the entry starts the installed copy, and Windows' note says it is switched off (an odd first byte)" ($startup[0] -eq "`"$customProgram`"" -and $startup[1] -like '3,*') "$($startup[0]); $($startup[1])"
-    Check 'before: no desktop shortcut' (-not (Test-Path -LiteralPath $desktopShortcut))
-
-    Start-UpdateMock
+    $setupName = Get-UpdateSetupName $Second
     $trap = $null
     try {
-        Start-Copy $customProgram 'update-before' -Cdp
-        Wait-Page
-        $copyId = @(Get-TestCopies | Where-Object { $_.ExecutablePath -eq $customProgram })[0].ProcessId
-        # No automatic check: the steps below decide what is announced and when.
-        $state = Invoke-Backend 'set_check_for_updates' '{ on: false }'
-        Check "the copy checks for updates against the mock update server only, as version $First" ($state.canCheck -and $state.mock -and $state.currentVersion -eq $First -and -not $state.automatic) "canCheck $($state.canCheck), mock $($state.mock), $($state.currentVersion), automatic $($state.automatic), $($state.cannotCheckReason)"
-        $ui = Invoke-Backend 'get_ui_state'
-        Check 'the copy uses the mock API and its token entry, with none saved' ($ui.mockApi -and $ui.tokenEntry -eq $tokenEntry -and -not ((Get-CredentialNames) -contains $tokenEntry)) "mockApi $($ui.mockApi), $($ui.tokenEntry)"
-        $answer = Invoke-Page "window.__TAURI_INTERNALS__.invoke('connect_todoist', { token: 'test-token' }).then(() => 'connected', (error) => 'refused: ' + error)"
-        Check 'connecting it to the mock Todoist works' ($answer -eq 'connected') $answer
-        [void](Invoke-Backend 'set_opacity' '{ opacity: 37, keep: true }')
-        $autostart = Invoke-Backend 'get_autostart'
-        Check "its settings screen says Windows' list has the entry switched off" ($autostart.state -eq 'disabled' -and $autostart.entry -eq $runValue) "$($autostart.state), $($autostart.entry)"
-        Check 'it has cached its tasks' (Wait-Until { Test-Path -LiteralPath $cacheFile } 20)
-        $written = [InstallerTests]::CredentialWritten($tokenEntry)
+        $copy = Start-CopyToUpdate -version $First -folder $First -to $Second -noteByte 3 -opacity 37 -log 'update-before'
 
         Section "Refused updates: each leaves the copy running and $First installed"
-        Set-Release "release?version=$Second&file=$updateSetupName&sig=decoy.bin.sig"
+        Set-Release "release?version=$Second&file=$setupName&sig=decoy.bin.sig"
         $state = Invoke-Backend 'check_for_update'
         Check "(a) $Second announced with the signature of another file (the decoy, signed with the same test key): Check now finds $Second" ($state.update.version -eq $Second -and $null -eq $state.lastError) "$($state.update.version), $($state.lastError)"
         Start-Install
         $answer = Get-InstallAnswer
         Check "and Install refuses it: `"The update's signature did not match. Nothing was installed.`"" ($answer -eq "refused: The update's signature did not match. Nothing was installed.") $answer
-        Check-NotInstalled '(a)' $copyId
+        Check-NotInstalled '(a)' $copy.Id
 
-        Set-Release "release?version=1.0.2&file=$updateSetupName"
+        Set-Release "release?version=$Unbuilt&file=$setupName"
         $state = Invoke-Backend 'check_for_update'
-        Check "(b) 1.0.2 announced, pointing at the $Second setup and its own signature: Check now finds 1.0.2" ($state.update.version -eq '1.0.2' -and $null -eq $state.lastError) "$($state.update.version), $($state.lastError)"
+        Check "(b) $Unbuilt announced, pointing at the $Second setup and its own signature: Check now finds $Unbuilt" ($state.update.version -eq $Unbuilt -and $null -eq $state.lastError) "$($state.update.version), $($state.lastError)"
         Start-Install
         $answer = Get-InstallAnswer
-        Check "and Install refuses it, the signature being made for ${Second}: `"The update is for version 1.0.2, but its signature is for $Second. Nothing was installed.`"" ($answer -eq "refused: The update is for version 1.0.2, but its signature is for $Second. Nothing was installed.") $answer
-        Check-NotInstalled '(b)' $copyId
+        Check "and Install refuses it, the signature being made for ${Second}: `"The update is for version $Unbuilt, but its signature is for $Second. Nothing was installed.`"" ($answer -eq "refused: The update is for version $Unbuilt, but its signature is for $Second. Nothing was installed.") $answer
+        Check-NotInstalled '(b)' $copy.Id
 
         Set-Release 'none'
         $state = Invoke-Backend 'check_for_update'
@@ -1227,7 +1424,7 @@ function Test-AppUpdate {
         $trap.Start()
         $outside = "http://127.0.0.1:$trapPort/x.exe"
         $files = Get-FileRequestCount
-        Set-Release ("release?version=$Second&file=$updateSetupName&url=" + [uri]::EscapeDataString($outside))
+        Set-Release ("release?version=$Second&file=$setupName&url=" + [uri]::EscapeDataString($outside))
         $state = Invoke-Backend 'check_for_update'
         Check "(c) $Second announced with a download at $outside, outside the mock: Check now offers no update, and says why" ($null -eq $state.update -and $state.lastError -eq 'The update information points to a download outside the mock update server, so Tickpane did not use it. Nothing was installed.') "$($state.update.version), $($state.lastError)"
         Start-Install
@@ -1237,129 +1434,44 @@ function Test-AppUpdate {
         Check "nothing was fetched: no connection reached $outside (a listener that accepts nothing waits there), and no file was asked of the mock" (-not $trap.Pending() -and (Get-FileRequestCount) -eq $files) "pending $($trap.Pending()), file requests $files -> $(Get-FileRequestCount)"
         $trap.Stop()
         $trap = $null
-        Check-NotInstalled '(c)' $copyId
+        Check-NotInstalled '(c)' $copy.Id
 
         $files = Get-FileRequestCount
         $manifests = Get-ManifestRequestCount
-        Set-Release "release?version=$Previous&file=$updateSetupName"
+        Set-Release "release?version=$Previous&file=$setupName"
         $state = Invoke-Backend 'check_for_update'
         Check "(d) the refused downgrade: with $Previous announced (an older version, the setup and signature of $Second), Check now offers no update" ($null -eq $state.update -and $null -eq $state.lastError) "$($state.update.version), $($state.lastError)"
-        Set-Release "release?version=$First&file=$updateSetupName"
+        Set-Release "release?version=$First&file=$setupName"
         $state = Invoke-Backend 'check_for_update'
         Check "and with $First announced, the version installed, none either" ($null -eq $state.update -and $null -eq $state.lastError) "$($state.update.version), $($state.lastError)"
         Start-Install
         $answer = Get-InstallAnswer
         Check 'and Install has nothing to install' ($answer -eq 'refused: No update has been found since Tickpane started. Check for updates first.') $answer
         Check 'the mock was asked for latest.json twice and for no file' ((Get-ManifestRequestCount) -eq $manifests + 2 -and (Get-FileRequestCount) -eq $files) "latest.json $manifests -> $(Get-ManifestRequestCount), files $files -> $(Get-FileRequestCount)"
-        Check-NotInstalled '(d)' $copyId
+        Check-NotInstalled '(d)' $copy.Id
 
-        Section "The update to $Second through the app: Check now, then Install and restart"
-        $installed = $false
-        if (Wait-Idle "the update to $Second through the app") {
-            Set-Release "release?version=$Second&file=$updateSetupName&notes=$([uri]::EscapeDataString('Installer test release.'))"
-            $state = Invoke-Backend 'check_for_update'
-            Check "Check now finds $Second, with its notes" ($state.update.version -eq $Second -and $state.update.notes -eq 'Installer test release.' -and $null -eq $state.lastError) "$($state.update.version), $($state.update.notes), $($state.lastError)"
-            $ticked = Tick 'Renew passport'
-            Start-Install
-            # The copy downloads the setup, has it checked, does its exit work,
-            # starts the setup (passive) and ends; the setup installs and starts
-            # the updated copy (/R).
-            $setupName = "$product-$Second-installer"
-            $setup = $null
-            $copyGone = $null
-            $syncs = 0
-            $end = (Get-Date).AddMinutes(3)
-            while ((Get-Date) -lt $end) {
-                if (-not $copyGone -and -not (Get-Process -Id $copyId -ErrorAction SilentlyContinue)) {
-                    $copyGone = Get-Date
-                    $syncs = Get-MockSyncCount
-                }
-                $running = @([System.Diagnostics.Process]::GetProcessesByName($setupName))
-                if ($running.Count -gt 0 -and $null -eq $setup) {
-                    $setup = Get-CimInstance Win32_Process -Filter "ProcessId=$($running[0].Id)" -ErrorAction SilentlyContinue
-                }
-                $listed = (Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion
-                $restarted = @(Get-TestCopies | Where-Object { $_.ExecutablePath -eq $customProgram -and $_.ProcessId -ne $copyId })
-                if ($copyGone -and $running.Count -eq 0 -and $listed -eq $Second -and $restarted.Count -gt 0) { break }
-                Start-Sleep -Milliseconds 100
-            }
-            $installed = $true
-            Check 'the copy ended by itself once the setup was started' ($null -ne $copyGone)
-            if ($null -ne $setup) {
-                Note "the setup: $($setup.ExecutablePath)"
-                Note "started as: $($setup.CommandLine)"
-                $arguments = " $($setup.CommandLine) "
-                Check 'the setup was started passive, in update mode, to start Tickpane again (/P /UPDATE /R)' ($arguments -match '\s/P\s' -and $arguments -match '\s/UPDATE\s' -and $arguments -match '\s/R\s') $setup.CommandLine
-            } else {
-                Note 'the setup ran too briefly to be seen; what it did is checked below'
-            }
-            Check "the setup finished and Windows lists $Second" ((Get-ItemProperty -LiteralPath $uninstallKey -ErrorAction SilentlyContinue).DisplayVersion -eq $Second)
-            Test-Installed $Second $customDir
-            Check "the update went into the same folder, which it was not told: nothing in the installer's default folder or in $appDir" (-not (Test-Path -LiteralPath $defaultDir) -and -not (Test-Path -LiteralPath $program))
-            Check 'the note of the folder still names it' ((Get-Value $locationKey '(default)') -eq $customDir) (Get-Value $locationKey '(default)')
-            $restarted = @(Get-TestCopies | Where-Object { $_.ExecutablePath -eq $customProgram -and $_.ProcessId -ne $copyId })
-            Check "the setup started the updated copy again (/R), from $customDir" ($restarted.Count -eq 1) "$($restarted.Count) copies"
-            if ($restarted.Count -gt 0) {
-                $parent = Get-CimInstance Win32_Process -Filter "ProcessId=$($restarted[0].ParentProcessId)" -ErrorAction SilentlyContinue
-                Note "it was started by $(if ($parent) { $parent.Name } else { 'a program that has ended' })"
-            }
-            # A ticked task waits five seconds for Undo before it is sent; the
-            # mock's own log says when it came.
-            $closed = Get-CloseTime 't1'
-            if ($null -eq $closed) {
-                Check 'the task ticked a moment before the install was sent to the mock Todoist' $false
-            } else {
-                $seconds = ($closed - $ticked).TotalSeconds
-                Check ("the task ticked a moment before the install reached the mock {0:N1} s after the tick, before its 5 s for Undo were up: the exit work sent it on the way out" -f $seconds) ($seconds -lt 4.5) ("{0:N1} s" -f $seconds)
-                if ($null -ne $setup) {
-                    Check ("and before the setup started ({0:N1} s later): the exit work ran first" -f ($setup.CreationDate - $closed).TotalSeconds) ($closed -lt $setup.CreationDate) ("sent {0:HH:mm:ss.fff}, setup started {1:HH:mm:ss.fff}" -f $closed, $setup.CreationDate)
-                }
-            }
-            Check-StartupKept $startup 'the update through the app'
-            Check 'no desktop shortcut was made (none was there)' (-not (Test-Path -LiteralPath $desktopShortcut))
-            $settings = if (Test-Path -LiteralPath $settingsFile) { Get-Content -LiteralPath $settingsFile -Raw | ConvertFrom-Json } else { $null }
-            Check 'the settings are kept (opacity 37, automatic update checks off)' ($null -ne $settings -and $settings.opacity -eq 37 -and $settings.checkForUpdates -eq $false) "$($settings.opacity), $($settings.checkForUpdates)"
-            Check 'the cached tasks are kept' (Test-Path -LiteralPath $cacheFile)
-            Check "the updater's own record is kept (updates.json)" (Test-Path -LiteralPath (Join-Path (Split-Path $cacheFile) 'updates.json'))
-            Check 'the token entry was not rewritten' ([InstallerTests]::CredentialWritten($tokenEntry) -eq $written)
-            Check 'the updated copy talks to the mock API by itself' (Wait-Until { (Get-MockSyncCount) -gt $syncs } 40)
-            $page = Wait-Until { try { @(Invoke-RestMethod "http://127.0.0.1:$CdpPort/json/list" -TimeoutSec 2 | Where-Object { $_.type -eq 'page' -and $_.url -notmatch 'quick-add|settings' }).Count -gt 0 } catch { $false } } 15
-            if ($page) {
-                Wait-Page
-                $state = Invoke-Backend 'get_update_state'
-                Check "the updated copy is version $Second and has nothing more to install" ($state.currentVersion -eq $Second -and $null -eq $state.update -and $state.phase -eq 'idle') "$($state.currentVersion), $($state.update.version), $($state.phase)"
-                $ui = Invoke-Backend 'get_ui_state'
-                Check 'it runs with the settings kept and still connected to the mock Todoist' ($ui.opacity -eq 37 -and $ui.mockApi -and $ui.source.connected) "opacity $($ui.opacity), connected $($ui.source.connected)"
-                $autostart = Invoke-Backend 'get_autostart'
-                Check "its settings screen still says Windows' list has the entry switched off" ($autostart.state -eq 'disabled') $autostart.state
-            } else {
-                Note 'the updated copy has no DevTools port (the setup started it without one), so its page was not asked'
-            }
-            Stop-Copy $customProgram
-            $left = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Directory -Filter "$product-*-updater-*" -ErrorAction SilentlyContinue)
-            Note "the updater left the setup it started in $(@($left | ForEach-Object { $_.FullName }) -join ', '); the clean-up removes it"
+        if (Update-ThroughApp $copy $Second) {
+            Check-UpdateRequests $Second 3 'for (a) and (b), refused after the download, and for the update'
         } else {
-            Stop-Copy $customProgram
+            Check-UpdateRequests $Second 2 'for (a) and (b), refused after the download, and not again (the update was skipped)'
         }
-
-        Section 'What the app asked the mock update server, over all of this'
-        $requests = @(Get-UpdateRequests)
-        foreach ($request in $requests) {
-            $headers = @($request.headers.PSObject.Properties | ForEach-Object { "$($_.Name): $($_.Value)" }) -join '; '
-            Note ("{0:HH:mm:ss.fff} {1} {2}  [{3}]" -f ([DateTime]$request.time).ToLocalTime(), $request.method, $request.path, $headers)
-        }
-        $expected = '/latest.json', "/files/$updateSetupName"
-        Check "only GET /latest.json and GET /files/$updateSetupName" ($requests.Count -gt 0 -and @($requests | Where-Object { $_.method -ne 'GET' -or $expected -notcontains $_.path }).Count -eq 0)
-        $transport = 'accept-encoding', 'connection'
-        $other = @($requests | ForEach-Object { $_.headers.PSObject.Properties.Name } | Where-Object { @('host', 'user-agent', 'accept') + $transport -notcontains $_ } | Select-Object -Unique)
-        Check 'with no headers but host, user-agent and accept (and transport ones: accept-encoding, connection)' ($other.Count -eq 0) ($other -join ', ')
-        Check "every one with User-Agent tauri-plugin-updater/2.12.0 and Host $(([uri]$updateBase).Authority)" (@($requests | Where-Object { $_.headers.'user-agent' -ne 'tauri-plugin-updater/2.12.0' -or $_.headers.host -ne ([uri]$updateBase).Authority }).Count -eq 0)
-        Check 'latest.json asked for as application/json, the setup as application/octet-stream' (@($requests | Where-Object { ($_.path -eq '/latest.json' -and $_.headers.accept -ne 'application/json') -or ($_.path -like '/files/*' -and $_.headers.accept -ne 'application/octet-stream') }).Count -eq 0)
-        $fetched = Get-FileRequestCount
-        $wanted = if ($installed) { 3 } else { 2 }
-        Check "the setup was fetched $wanted times: for (a) and (b), refused after the download, $(if ($installed) { 'and for the update' } else { 'and not again (the update was skipped)' })" ($fetched -eq $wanted) "$fetched"
     } finally {
         if ($trap) { $trap.Stop() }
+        Stop-UpdateMock
+    }
+    Remove-TestTraces
+}
+
+# $Previous updating itself to $First, as the user's copy will once $First is
+# published: the program built from the released code finds it, takes its
+# signature and hands over to its setup. Installed as the user has it, with
+# Windows starting it at sign-in.
+function Test-PreviousAppUpdate {
+    Section "$Previous, the version the user has installed, updating itself to $First through the app: in a folder with spaces in its path, Windows starting it at sign-in"
+    try {
+        $copy = Start-CopyToUpdate -version $Previous -folder "previous-$Previous" -to $First -noteByte 2 -opacity 43 -log 'previous-update'
+        if (Update-ThroughApp $copy $First) { Check-UpdateRequests $First 1 'for the update' }
+    } finally {
         Stop-UpdateMock
     }
     Remove-TestTraces
@@ -1621,9 +1733,9 @@ if ($Build) {
     Remove-TestKey
     Clear-BuildVariables
     # The test key's password: random, and only ever in this process's memory
-    # (and in the environment of the one build and the one signing that use it).
+    # (and in the environment of the two builds and the one signing that use it).
     $password = [Convert]::ToHexString([Security.Cryptography.RandomNumberGenerator]::GetBytes(24))
-    $updaterConfig = Join-Path $work "updater-$Second.json"
+    $updaterConfig = Join-Path $work 'updater.json'
     # Hides what a failing tool printed that could be a key.
     function Get-Printable($output) { @($output | ForEach-Object { "$_" -replace '[A-Za-z0-9+/=]{40,}', '<...>' }) }
     try {
@@ -1663,12 +1775,19 @@ if ($Build) {
         }
         Write-Host "signed the decoy: $decoyFile.sig"
 
+        # Both are made as a release is: the setup signed for the updater (a .sig
+        # beside it, bound to its version), here with the test key.
+        [IO.File]::WriteAllText($updaterConfig, (@{ bundle = @{ createUpdaterArtifacts = $true }; plugins = @{ updater = @{ pubkey = $publicKey } } } | ConvertTo-Json -Depth 5))
         foreach ($version in $First, $Second) {
             Section "Building the test installer $version"
             $versionFile = Join-Path $work "version-$version.json"
             [IO.File]::WriteAllText($versionFile, "{ `"version`": `"$version`" }")
             $log = Join-Path $logDir "build-$version.txt"
-            $configs = @('--config', (Join-Path $PSScriptRoot 'installer-test\tauri.test.json'), '--config', $versionFile)
+            $configs = @('--config', (Join-Path $PSScriptRoot 'installer-test\tauri.test.json'), '--config', $versionFile, '--config', $updaterConfig)
+            $debug = Join-Path $root 'src-tauri\target\debug'
+            $built = Join-Path $debug "bundle\nsis\$($product)_$($version)_x64-setup.exe"
+            # A signature that an earlier -Build left there must not pass for this one's.
+            Remove-Item -LiteralPath "$built.sig" -ErrorAction SilentlyContinue
             # Notion, Google and Microsoft get no stand-in (Clear-BuildVariables):
             # in a test build their requests fail without reaching anything.
             Clear-BuildVariables
@@ -1676,14 +1795,8 @@ if ($Build) {
             # Its only update server, and the key the setups it downloads must be signed with.
             $env:TICKPANE_BUILT_IN_UPDATE_BASE = $updateBase
             $env:TICKPANE_BUILT_IN_UPDATE_PUBKEY = $publicKey
-            if ($version -eq $Second) {
-                # Made as a release is: the setup signed for the updater (a .sig
-                # beside it, bound to $version), here with the test key.
-                [IO.File]::WriteAllText($updaterConfig, (@{ bundle = @{ createUpdaterArtifacts = $true }; plugins = @{ updater = @{ pubkey = $publicKey } } } | ConvertTo-Json -Depth 5))
-                $configs += @('--config', $updaterConfig)
-                $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content -LiteralPath $keyFile -Raw).Trim()
-                $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $password
-            }
+            $env:TAURI_SIGNING_PRIVATE_KEY = (Get-Content -LiteralPath $keyFile -Raw).Trim()
+            $env:TAURI_SIGNING_PRIVATE_KEY_PASSWORD = $password
             Push-Location $root
             try {
                 & npx tauri build --debug @configs *> $log
@@ -1702,17 +1815,16 @@ if ($Build) {
             if ($code -ne 0) { Get-Content -LiteralPath $log -Tail 30; throw "The build of $version failed; see $log." }
             $target = Join-Path $setupDir $version
             New-Item -ItemType Directory -Force -Path $target | Out-Null
-            $debug = Join-Path $root 'src-tauri\target\debug'
-            $built = Join-Path $debug "bundle\nsis\$($product)_$($version)_x64-setup.exe"
             Copy-Item -LiteralPath $built -Destination (Join-Path $target 'setup.exe') -Force
             Copy-Item -LiteralPath (Join-Path $debug 'nsis\x64\installer.nsi') -Destination $target -Force
             Copy-Item -LiteralPath (Join-Path $debug $exeName) -Destination $target -Force
             Remove-Item -LiteralPath (Join-Path $target 'setup.exe.sig') -ErrorAction SilentlyContinue
-            if ($version -eq $Second) {
-                if (-not (Test-Path -LiteralPath "$built.sig")) { throw "The build of $version made no updater signature ($built.sig)." }
-                Copy-Item -LiteralPath "$built.sig" -Destination (Join-Path $target 'setup.exe.sig') -Force
-            }
+            if (-not (Test-Path -LiteralPath "$built.sig")) { throw "The build of $version made no updater signature ($built.sig)." }
+            Copy-Item -LiteralPath "$built.sig" -Destination (Join-Path $target 'setup.exe.sig') -Force
             Write-Host "built $target"
+        }
+        if (Test-Path -LiteralPath (Join-Path $setupDir "previous-$Previous\setup.exe")) {
+            Write-Host "the $Previous test build was made before this test key: run -BuildPrevious again, or its update of itself is SKIPPED"
         }
     } finally {
         Clear-BuildVariables
@@ -1730,6 +1842,22 @@ if ($BuildPrevious) {
         if (Test-Path -LiteralPath $toolchain) { $env:PATH = "$toolchain;$env:PATH" }
     }
     Section "Building the test installer $Previous from commit $PreviousCommit"
+    # The key it checks updates with is built in, and it must be the one that
+    # signed the setups it is to take, so -Build has to have made it by now.
+    if (-not (Test-Path -LiteralPath $publicKeyFile)) {
+        throw "Run tools\installer-tests.ps1 -Build first: it makes the test key, signs the $First setup with it and keeps its public half in $publicKeyFile, which is not there. $Previous takes an update only when it is signed with the key built into it."
+    }
+    $publicKey = (Get-Content -LiteralPath $publicKeyFile -Raw).Trim()
+    # The version alone does not make it the released code: the commits after a
+    # release carry its number too, until the next one.
+    $commit = "$(& git -C $root rev-parse --verify --quiet "$PreviousCommit^{commit}")"
+    $released = "$(& git -C $root rev-parse --verify --quiet "refs/tags/v$Previous^{commit}")"
+    if (-not $commit) { throw "There is no commit $PreviousCommit in $root." }
+    if (-not $released) {
+        Write-Host "there is no tag v$Previous here, so nothing shows that commit $PreviousCommit is the one released"
+    } elseif ($released -ne $commit) {
+        throw "Commit $PreviousCommit is not the one released as ${Previous}: the tag v$Previous names $released."
+    }
     $tree = if ($PreviousTree) { $PreviousTree } else { Join-Path ([IO.Path]::GetTempPath()) "tickpane-$Previous" }
     # A short target folder: a build inside a deep worktree makes paths longer than 260 characters.
     $previousTarget = Join-Path ([IO.Path]::GetTempPath()) "tp-$Previous-target"
@@ -1753,6 +1881,10 @@ if ($BuildPrevious) {
         $log = Join-Path $logDir "build-previous-$Previous.txt"
         Clear-BuildVariables
         $env:TICKPANE_BUILT_IN_API_BASE = $mockBase
+        # As in this tree's test builds: its only update server, and the key
+        # of the setups it may take.
+        $env:TICKPANE_BUILT_IN_UPDATE_BASE = $updateBase
+        $env:TICKPANE_BUILT_IN_UPDATE_PUBKEY = $publicKey
         $env:CARGO_TARGET_DIR = $previousTarget
         Push-Location $tree
         try {
@@ -1797,21 +1929,35 @@ Section 'Proving that the tests cannot reach the real Tickpane'
 $script:publicKey = if (Test-Path -LiteralPath $publicKeyFile) { (Get-Content -LiteralPath $publicKeyFile -Raw).Trim() } else { '' }
 Assert-TestBuild $First
 Assert-TestBuild $Second
-$hasPrevious = Test-Path -LiteralPath (Join-Path $setupDir "previous-$Previous\setup.exe")
+$previousDir = Join-Path $setupDir "previous-$Previous"
+$hasPrevious = Test-Path -LiteralPath (Join-Path $previousDir 'setup.exe')
 if ($hasPrevious) { Assert-TestBuild $Previous "previous-$Previous" }
 Check "the tests install into $appDir and $customDir, inside the project" ($appDir.StartsWith($root) -and $customDir.StartsWith($root))
 Check 'no test key is left from the build: only its public half' (-not (Test-Path -LiteralPath $keyDir))
-# What the update tests need: the second setup's signature and the decoy's.
-$secondSig = Join-Path $setupDir "$Second\setup.exe.sig"
-$hasUpdateFiles = $script:publicKey -and (Test-Path -LiteralPath $secondSig) -and (Test-Path -LiteralPath "$decoyFile.sig")
+# What the update tests need: both setups' signatures and the decoy's.
+$signatures = (Join-Path $setupDir "$First\setup.exe.sig"), (Join-Path $setupDir "$Second\setup.exe.sig"), "$decoyFile.sig"
+$hasUpdateFiles = $script:publicKey -and @($signatures | Where-Object { -not (Test-Path -LiteralPath $_) }).Count -eq 0
 if ($hasUpdateFiles) {
     $verifier = Join-Path $PSScriptRoot 'verify-update-sig.mjs'
-    $output = & node $verifier (Join-Path $setupDir "$Second\setup.exe") $secondSig --pubkey $script:publicKey --version $Second 2>&1
-    Check "the $Second setup's signature is good for the test key and made for $Second (what requireSignedVersion checks)" ($LASTEXITCODE -eq 0) ($output -join ' ')
+    foreach ($version in $First, $Second) {
+        $setup = Join-Path $setupDir "$version\setup.exe"
+        $output = & node $verifier $setup "$setup.sig" --pubkey $script:publicKey --version $version 2>&1
+        Check "the $version setup's signature is good for the test key and made for $version (what requireSignedVersion checks)" ($LASTEXITCODE -eq 0) ($output -join ' ')
+    }
     $output = & node $verifier $decoyFile "$decoyFile.sig" --pubkey $script:publicKey 2>&1
     Check "the decoy's signature is good for the test key" ($LASTEXITCODE -eq 0) ($output -join ' ')
     $output = & node $verifier (Join-Path $setupDir "$Second\setup.exe") "$decoyFile.sig" --pubkey $script:publicKey 2>&1
     Check "and does not fit the $Second setup" ($LASTEXITCODE -eq 1) ($output -join ' ')
+}
+# Why $Previous cannot be seen updating itself to $First, or nothing if it can:
+# it takes only setups signed with the key it has built in, and every -Build
+# signs with a new one.
+$previousProblem = if (-not $hasPrevious) {
+    'no test installer of it; run tools\installer-tests.ps1 -BuildPrevious first.'
+} elseif (-not $hasUpdateFiles) {
+    "no signed $First setup, decoy signature or test key's public half; run tools\installer-tests.ps1 -Build and then -BuildPrevious first."
+} elseif (-not (Test-UpdateBuiltIn (Join-Path $previousDir $exeName) $script:publicKey)) {
+    "the $Previous test build has another test key built in than the one that signed the $First setup (-Build has run since and made a new one), so it would refuse that setup; run tools\installer-tests.ps1 -BuildPrevious again."
 }
 $before = Get-RealSetup
 foreach ($item in $before.GetEnumerator()) { Note "$($item.Key): $($item.Value)" }
@@ -1828,14 +1974,20 @@ try {
             Test-UpdateUnconnected
         } else {
             Write-Host ''
-            Skip "the update from $Previous" 'no test installer of it; run tools\installer-tests.ps1 -BuildPrevious first.'
+            Skip "the update from $Previous" $previousProblem
+        }
+        if (-not $previousProblem) {
+            Test-PreviousAppUpdate
+        } else {
+            Write-Host ''
+            Skip "$Previous updating itself to $First through the app" $previousProblem
         }
         if ($hasUpdateFiles) {
             Test-AppUpdate
             Test-UpdateModes
         } else {
             Write-Host ''
-            Skip 'the updates through the app and with /UPDATE' "no signed $Second setup, decoy signature or test key's public half; run tools\installer-tests.ps1 -Build first."
+            Skip 'the updates through the app and with /UPDATE' "no signed $First and $Second setups, decoy signature or test key's public half; run tools\installer-tests.ps1 -Build first."
         }
     }
     if ($Gui -or $PagesOnly) {

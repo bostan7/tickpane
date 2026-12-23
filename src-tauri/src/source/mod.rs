@@ -101,6 +101,22 @@ impl SourceKind {
         }
     }
 
+    /// Why a repeating task that was completed cannot be restored from the
+    /// widget when it does not know which date was done, and where to take the
+    /// completion back.
+    pub fn repeats_elsewhere(self) -> String {
+        match self {
+            // Notes are no app, and it may have been completed here all the
+            // same: with another folder chosen, and then this one again, the
+            // widget has forgotten which date that was.
+            SourceKind::Markdown => "It repeats, and which date was done is not known here. Take it back in the note itself.".to_string(),
+            other => format!(
+                "It repeats, and it was completed outside this widget, so the date that was done is not known here. Restore it in {}.",
+                other.name()
+            ),
+        }
+    }
+
     /// What connecting says when it is given no secret at all.
     pub fn missing_secret(self) -> String {
         match self {

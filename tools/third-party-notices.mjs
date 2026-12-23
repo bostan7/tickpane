@@ -29,6 +29,12 @@
 //   (tools/third-party-js.mjs), with their licence files from node_modules.
 // - Short sections for WebView2 (from bundle.windows.webviewInstallMode in
 //   tauri.conf.json) and for Setup itself (NSIS and Tauri's NSIS plugin).
+// - Microsoft's WebView2 loader, in the WebView2 section: the crate
+//   webview2-com-sys links it into tickpane.exe from Microsoft's WebView2 SDK,
+//   but holds no copy of the SDK's licence, so none is found beside its
+//   Cargo.toml. The licence is kept word for word in
+//   tools/licences/webview2-sdk.txt, and the script stops when it is missing
+//   while that crate ships.
 //
 // For each crate and package: name, version, licence (the SPDX expression,
 // or the licence file it names) and repository, and the texts of the
@@ -487,6 +493,47 @@ export function webviewText(mode) {
 }
 
 /**
+ * Microsoft's WebView2 loader, which finds WebView2 on the PC and starts it.
+ * The crate links WebView2LoaderStatic.lib, from Microsoft's WebView2 SDK, into
+ * tickpane.exe, and names only its own licence. The SDK's asks for its notice,
+ * conditions and disclaimer to go with the program, so its text is kept here.
+ */
+export const WEBVIEW2_LOADER = Object.freeze({
+  crate: "webview2-com-sys",
+  /**
+   * The SDK in each version of the crate that was looked at: its changelog and
+   * the version of the WebView2Loader.dll in it say which. For another version,
+   * compare the text with the licence of the SDK it holds, then add it here.
+   */
+  sdks: Object.freeze({ "0.38.2": "1.0.3650.58" }),
+  /** The text of https://www.nuget.org/packages/Microsoft.Web.WebView2/<SDK version>/License. */
+  licenceFile: path.join(CHECKOUT, "tools", "licences", "webview2-sdk.txt"),
+});
+
+/**
+ * What the WebView2 section says of the loader: { text, licence }, or null when
+ * the crate that links it is not among the components. Throws when it is and
+ * `licence` is not the SDK's licence: the program must not ship without it.
+ */
+export function webviewLoader(crates, licence) {
+  const crate = crates.find((c) => c.name === WEBVIEW2_LOADER.crate);
+  if (!crate) return null;
+  const text = normalizeText(licence ?? "");
+  if (!/^Copyright \(C\) Microsoft Corporation\b/.test(text)) {
+    throw new Error(`${WEBVIEW2_LOADER.crate} links Microsoft's WebView2 loader into tickpane.exe, and the licence it needs (tools/licences/webview2-sdk.txt) is missing`);
+  }
+  const sdk = WEBVIEW2_LOADER.sdks[crate.version];
+  return {
+    text:
+      "tickpane.exe contains Microsoft's WebView2 loader (WebView2LoaderStatic.lib), the part of " +
+      `the WebView2 SDK${sdk ? ` ${sdk}` : ""} (https://www.nuget.org/packages/Microsoft.Web.WebView2) ` +
+      `that finds WebView2 on the PC. It comes with the crate ${crate.name} ${crate.version} and is ` +
+      "under the SDK's own licence:",
+    licence: text,
+  };
+}
+
+/**
  * The Setup section's text. `cli` is { version, license } of @tauri-apps/cli,
  * or null. NSIS's licences are those of its COPYING file (NSIS 3.11, the
  * version the Tauri CLI downloads); the plugin's licence is not stated here
@@ -570,8 +617,9 @@ function table(header, rows) {
 
 /**
  * The notices file's text. model: { productName, version, crates, packages,
- * webviewMode, cli }, where crates and packages are components
- * ({ kind, name, version, license, repository, texts }).
+ * webviewMode, loaderLicence, cli }, where crates and packages are components
+ * ({ kind, name, version, license, repository, texts }) and loaderLicence is
+ * the text of WEBVIEW2_LOADER.licenceFile.
  */
 export function renderNotices(model) {
   const crates = [...model.crates].sort(compareComponents);
@@ -637,11 +685,13 @@ export function renderNotices(model) {
       "",
     );
   }
+  out.push("## Microsoft Edge WebView2", "", wrap(webviewText(model.webviewMode)), "");
+  const loader = webviewLoader(crates, model.loaderLicence);
+  if (loader) {
+    const fence = fenceFor(loader.licence);
+    out.push(wrap(loader.text), "", `${fence}text`, loader.licence, fence, "");
+  }
   out.push(
-    "## Microsoft Edge WebView2",
-    "",
-    wrap(webviewText(model.webviewMode)),
-    "",
     "## Setup",
     "",
     wrap(installerText(setupName, model.cli)),
@@ -814,6 +864,12 @@ function main(argv, env) {
     } catch {
       // Not installed: the Setup section names the bundler without a version.
     }
+    let loaderLicence = null;
+    try {
+      loaderLicence = readFileSync(WEBVIEW2_LOADER.licenceFile, "utf8");
+    } catch {
+      // webviewLoader says so when the crate that needs it ships.
+    }
     const rootPkg = metadata.packages.find((p) => metadata.workspace_members.includes(p.id) && p.name === ROOT_PACKAGE);
     const text = renderNotices({
       productName: typeof conf.productName === "string" ? conf.productName : "Tickpane",
@@ -821,6 +877,7 @@ function main(argv, env) {
       crates,
       packages,
       webviewMode: webviewMode(conf),
+      loaderLicence,
       cli,
     });
 

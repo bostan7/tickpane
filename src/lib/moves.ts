@@ -70,6 +70,20 @@ export function stripDays(today: Day): StripDay[] {
 }
 
 /**
+ * A drop target under the pointer: its `data-drop-day`, and whether it is one
+ * of the strip's. A day can have two, the strip's and its heading in Upcoming.
+ */
+export interface DropTarget {
+  day: string;
+  strip: boolean;
+}
+
+/** Whether the target of `day` (null: not a target), in the strip or in the list, is the one under the pointer. */
+export function isDropHover(hover: DropTarget | null, day: string | null, strip: boolean): boolean {
+  return hover !== null && hover.day === day && hover.strip === strip;
+}
+
+/**
  * Where Alt+Down (`by` 1) or Alt+Up (-1) moves a task. Down: a task with no
  * date or an overdue one goes to today, any other to the day after its own.
  * Up: one day earlier, but never before today, so a task due today, overdue or

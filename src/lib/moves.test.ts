@@ -7,6 +7,7 @@ import {
   autoScrollStep,
   dragBegins,
   dropDayOf,
+  isDropHover,
   moveSummary,
   nudgeDay,
   stripDays,
@@ -160,5 +161,29 @@ describe("moveSummary", () => {
 
   it("says when the date was removed, and words the name as plain text", () => {
     expect(moveSummary({ content: "**Pay** [rent](https://example.com)" }, null, TODAY)).toBe("Removed the date of “Pay rent”");
+  });
+});
+
+describe("isDropHover", () => {
+  const TOMORROW = "2026-11-10";
+
+  it("lights a day in the strip or in the list, one at a time", () => {
+    expect(isDropHover({ day: TOMORROW, strip: true }, TOMORROW, true)).toBe(true);
+    expect(isDropHover({ day: TOMORROW, strip: true }, TOMORROW, false)).toBe(false);
+    expect(isDropHover({ day: TOMORROW, strip: false }, TOMORROW, false)).toBe(true);
+    expect(isDropHover({ day: TOMORROW, strip: false }, TOMORROW, true)).toBe(false);
+    expect(isDropHover({ day: TOMORROW, strip: false }, TODAY, false)).toBe(false);
+  });
+
+  it("lights nothing over no target, and nothing that is not one", () => {
+    expect(isDropHover(null, TOMORROW, true)).toBe(false);
+    expect(isDropHover(null, TOMORROW, false)).toBe(false);
+    expect(isDropHover(null, null, false)).toBe(false);
+    expect(isDropHover({ day: TOMORROW, strip: false }, null, false)).toBe(false);
+  });
+
+  it("takes the No date heading like a day", () => {
+    expect(isDropHover({ day: "none", strip: false }, "none", false)).toBe(true);
+    expect(isDropHover({ day: "none", strip: false }, TOMORROW, false)).toBe(false);
   });
 });

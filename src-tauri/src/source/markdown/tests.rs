@@ -35,6 +35,13 @@ impl Rig {
         Rig { dir, source }
     }
 
+    /// On the PC's own date, for what is listed by the day it was done.
+    fn of_today(name: &str, options: MarkdownOptions) -> Rig {
+        let Rig { dir, .. } = Rig::new(name);
+        let source = MarkdownSource::new(dir.path().join("cache"), options, Folders::open());
+        Rig { dir, source }
+    }
+
     /// Another start of the app: a new source on the same cache folder.
     fn restart(&self, options: MarkdownOptions) -> MarkdownSource {
         MarkdownSource::with_today(self.dir.path().join("cache"), options, Folders::open(), fixed_today)
@@ -83,6 +90,36 @@ impl Rig {
     fn add(&self, task: NewTask) -> Result<Option<Task>, ApiError> {
         run(self.source.add(&self.secret(), task, "key"))
     }
+
+    fn done(&self) -> Vec<CompletedTask> {
+        done_lately(&self.source, &self.secret())
+    }
+}
+
+/// What was done lately, as the engine asks for it.
+fn done_lately(source: &MarkdownSource, secret: &str) -> Vec<CompletedTask> {
+    let now = clock::now_ms();
+    run(source.completed_between(secret, now - 36 * 3_600_000, now + 3_600_000)).unwrap()
+}
+
+/// Each completion's task id and name.
+fn listed(done: &[CompletedTask]) -> Vec<(&str, &str)> {
+    done.iter().map(|each| (each.task.id.as_str(), each.task.content.as_str())).collect()
+}
+
+/// The open line of a task that repeats every day, with its line ending.
+fn every_day(name: &str, due: Date) -> String {
+    format!("- [ ] {name} 🔁 every day 📅 {due}\n")
+}
+
+/// The line of one of its days, done.
+fn day_done(name: &str, due: Date, on: Date) -> String {
+    format!("- [x] {name} 🔁 every day 📅 {due} ✅ {on}\n")
+}
+
+/// Changes a note's permissions; whether that worked.
+fn icacls(note: &Path, args: [&str; 2]) -> bool {
+    std::process::Command::new("icacls").arg(note).args(args).output().is_ok_and(|output| output.status.success())
 }
 
 fn by_name<'a>(delta: &'a SyncDelta, content: &str) -> &'a Task {
@@ -434,19 +471,43 @@ fn a_note_that_cannot_be_read_for_good_refuses_its_own_change_and_the_batch_goes
     let first = rig.full();
     let batch = [Change::close(&id_of(&first, "In A")), Change::close(&id_of(&first, "In B"))];
     // Nobody may read A's data (as a lasting refusal by its permissions would).
-    let everyone = "*S-1-1-0:(RD)";
-    let denied = std::process::Command::new("icacls").arg(&path_a).args(["/deny", everyone]).output().is_ok_and(|output| output.status.success());
-    if !denied {
+    if !icacls(&path_a, ["/deny", "*S-1-1-0:(RD)"]) {
         eprintln!("NOTE: icacls could not deny reading here, so this test checked nothing");
         return;
     }
     let outcome = rig.apply(&batch);
-    let allowed = std::process::Command::new("icacls").arg(&path_a).args(["/remove:d", "*S-1-1-0"]).output().is_ok_and(|output| output.status.success());
-    assert!(allowed, "the test note's permissions were not put back");
+    assert!(icacls(&path_a, ["/remove:d", "*S-1-1-0"]), "the test note's permissions were not put back");
     let (_, refused) = outcome.unwrap();
-    assert_eq!(refusal(&refused, &batch[0]), "Tickpane is not allowed to read “A.md”, so it does not change it.");
+    assert_eq!(refusal(&refused, &batch[0]), "Tickpane is not allowed to open “A.md”, so it was not changed.");
     assert!(!refused.contains_key(batch[1].id()));
     assert_eq!(rig.text("A.md"), "- [ ] In A\n");
+    assert_eq!(rig.text("B.md"), "- [x] In B ✅ 2026-11-13\n");
+}
+
+#[test]
+fn a_note_whose_permissions_deny_writing_cannot_be_opened_and_a_change_and_an_add_say_so() {
+    let rig = Rig::new("write-denied");
+    let inbox = rig.note("Tickpane.md", "- [ ] In the inbox\n");
+    rig.note("B.md", "- [ ] In B\n");
+    let first = rig.full();
+    let batch = [Change::close(&id_of(&first, "In the inbox")), Change::close(&id_of(&first, "In B"))];
+    // Reading is not denied, but the note cannot even be opened for it: (W) takes in SYNCHRONIZE,
+    // which every open asks for.
+    if !icacls(&inbox, ["/deny", "*S-1-1-0:(W)"]) {
+        eprintln!("NOTE: icacls could not deny writing here, so this test checked nothing");
+        return;
+    }
+    let outcome = rig.apply(&batch);
+    let added = rig.add(NewTask { text: "New".into(), ..NewTask::default() });
+    assert!(icacls(&inbox, ["/remove:d", "*S-1-1-0"]), "the test note's permissions were not put back");
+    let (_, refused) = outcome.unwrap();
+    assert_eq!(refusal(&refused, &batch[0]), "Tickpane is not allowed to open “Tickpane.md”, so it was not changed.");
+    assert!(!refused.contains_key(batch[1].id()));
+    match added {
+        Err(ApiError::Rejected { status: 400, message }) => assert_eq!(message, "Tickpane is not allowed to open “Tickpane.md”, so nothing was added"),
+        other => panic!("{other:?}"),
+    }
+    assert_eq!(rig.bytes("Tickpane.md"), b"- [ ] In the inbox\n");
     assert_eq!(rig.text("B.md"), "- [x] In B ✅ 2026-11-13\n");
 }
 
@@ -462,7 +523,8 @@ fn options_given_during_a_long_read_never_wait_for_it_and_the_next_read_puts_the
     std::thread::spawn(move || {
         let _ = sent.send(other.set_options(MarkdownOptions { tag_filter: "task".into(), ..MarkdownOptions::default() }));
     });
-    let given = answer.recv_timeout(Duration::from_secs(2)).expect("set_options waited for the read");
+    // It would wait for good, since the read ends only below: the time is for a busy PC.
+    let given = answer.recv_timeout(Duration::from_secs(30)).expect("set_options waited for the read");
     assert_eq!(given.unwrap().tag_filter, "#task");
     // Settings shows them at once.
     assert_eq!(rig.source.ui(None).options.tag_filter, "#task");
@@ -703,6 +765,237 @@ fn done_today_lists_the_done_lines_of_the_day_and_a_repeating_one_under_its_open
     let repeating = list.iter().find(|each| each.task.content == "Stretch").unwrap();
     assert!(repeating.completed_at.is_some_and(|at| at.abs_diff(now) < 60_000));
     assert!(list.iter().all(|each| each.task.checked));
+}
+
+#[test]
+fn a_repeating_task_done_here_is_listed_once_under_its_task_whatever_becomes_of_its_open_line() {
+    let rig = Rig::of_today("done-open-line", MarkdownOptions::default());
+    let today = clock::today();
+    let next = today.add_days(1);
+    rig.note("Log.md", &format!("# Log\n{}- [ ] Read\n", every_day("Stretch", today)));
+    let stretch = id_of(&rig.full(), "Stretch");
+    let before = clock::now_ms();
+    rig.apply(&[Change::close(&stretch)]).unwrap();
+    let after = clock::now_ms();
+    let (open, done) = (every_day("Stretch", next), day_done("Stretch", today, today));
+    assert_eq!(rig.text("Log.md"), format!("# Log\n{open}{done}- [ ] Read\n"));
+
+    // What the user makes of the note in Obsidian after that, one edit after another, and why
+    // the completion cannot be taken back from the widget then.
+    let back = Change::uncomplete_occurrence(&stretch, &due(&today.to_string()));
+    let not_as_left = "This completion cannot be taken back from here: the lines in “Log.md” are not as Tickpane left them. Take it back in Obsidian.";
+    let edits = [
+        ("renamed", format!("# Log\n{}{done}- [ ] Read\n", every_day("Stretch and breathe", next)), not_as_left),
+        ("another rule", format!("# Log\n- [ ] Stretch 🔁 every week 📅 {next}\n{done}- [ ] Read\n"), not_as_left),
+        ("a subtask between", format!("# Log\n{open}    - [ ] Warm up\n{done}- [ ] Read\n"), not_as_left),
+        ("the done line put away", format!("# Log\n{open}- [ ] Read\n\n## Done\n{done}"), not_as_left),
+        ("the open line deleted", format!("# Log\n- [ ] Read\n\n## Done\n{done}"), GONE),
+    ];
+    for (what, text, reason) in &edits {
+        rig.note("Log.md", text);
+        rig.full();
+        let done = rig.done();
+        assert_eq!(listed(&done), [(stretch.as_str(), "Stretch")], "{what}");
+        // By the id and the time together the engine finds the completion made here.
+        assert!(done[0].completed_at.is_some_and(|at| (before..=after).contains(&at)), "{what}");
+        let (_, refused) = rig.apply(std::slice::from_ref(&back)).unwrap();
+        assert_eq!(refusal(&refused, &back), *reason, "{what}");
+        assert_eq!(rig.text("Log.md"), *text, "{what}");
+    }
+}
+
+#[test]
+fn which_task_a_line_was_done_for_outlasts_a_restart_a_moved_note_and_another_folder() {
+    let rig = Rig::of_today("done-for-kept", MarkdownOptions::default());
+    rig.note("Log.md", &every_day("Stretch", clock::today()));
+    let stretch = id_of(&rig.full(), "Stretch");
+    rig.apply(&[Change::close(&stretch)]).unwrap();
+    // Renamed while Tickpane is not running.
+    rig.note("Log.md", &rig.text("Log.md").replacen("Stretch", "Stretch and breathe", 1));
+    let restarted = rig.restart(MarkdownOptions::default());
+    let read = |folder: &str| run(restarted.sync(folder, "*")).unwrap();
+    let still = |what: &str| {
+        assert_eq!(id_of(&read(&rig.secret()), "Stretch and breathe"), stretch, "{what}");
+        assert_eq!(listed(&done_lately(&restarted, &rig.secret())), [(stretch.as_str(), "Stretch")], "{what}");
+    };
+    still("after a restart");
+    fs::rename(rig.vault().join("Log.md"), rig.vault().join("Diary.md")).unwrap();
+    still("the note renamed");
+    let other = rig.dir.path().join("vault2");
+    fs::create_dir_all(&other).unwrap();
+    let other = other.display().to_string();
+    assert!(names(&read(&other)).is_empty() && done_lately(&restarted, &other).is_empty());
+    still("back from another folder");
+}
+
+#[test]
+fn an_index_file_without_the_tasks_lines_were_done_for_reads_as_it_did_in_1_0_0() {
+    let rig = Rig::of_today("index-of-1-0-0", MarkdownOptions::default());
+    rig.note("Log.md", &every_day("Stretch", clock::today()));
+    let stretch = id_of(&rig.full(), "Stretch");
+    rig.apply(&[Change::close(&stretch)]).unwrap();
+    rig.note("Log.md", &rig.text("Log.md").replacen("Stretch", "Stretch and breathe", 1));
+    rig.full();
+    let index = rig.dir.path().join("cache").join(INDEX_FILE);
+    let mut file: Value = serde_json::from_str(&fs::read_to_string(&index).unwrap()).unwrap();
+    assert!(file["folders"][0]["vault"].as_object_mut().unwrap().remove("completedFor").is_some());
+    fs::write(&index, file.to_string()).unwrap();
+
+    let restarted = rig.restart(MarkdownOptions::default());
+    let first = run(restarted.sync(&rig.secret(), "*")).unwrap();
+    assert_eq!(id_of(&first, "Stretch and breathe"), stretch, "without the index the new name would have made a new id");
+    // Only the lines around it can say whose the done line is: not while the open one has another name.
+    let done = done_lately(&restarted, &rig.secret());
+    assert_eq!(done.len(), 1);
+    assert_ne!(done[0].task.id, stretch);
+    rig.note("Log.md", &rig.text("Log.md").replacen("Stretch and breathe", "Stretch", 1));
+    run(restarted.sync(&rig.secret(), "*")).unwrap();
+    assert_eq!(listed(&done_lately(&restarted, &rig.secret())), [(stretch.as_str(), "Stretch")]);
+}
+
+#[test]
+fn a_repeating_task_ticked_in_obsidian_is_listed_under_the_open_line_right_above_it() {
+    let rig = Rig::of_today("done-in-obsidian", MarkdownOptions::default());
+    let today = clock::today();
+    rig.note("Log.md", &(every_day("Stretch", today) + &every_day("Read", today)));
+    let first = rig.full();
+    let (stretch, read) = (id_of(&first, "Stretch"), id_of(&first, "Read"));
+    rig.apply(&[Change::close(&read)]).unwrap();
+    // The Tasks plugin writes the same two lines, but Tickpane has nothing to remember of them.
+    let ticked = every_day("Stretch", today.add_days(1)) + &day_done("Stretch", today, today);
+    rig.note("Log.md", &rig.text("Log.md").replacen(&every_day("Stretch", today), &ticked, 1));
+    rig.full();
+    assert_eq!(listed(&rig.done()), [(stretch.as_str(), "Stretch"), (read.as_str(), "Read")]);
+    // Both open lines renamed: only the one done here is still known to be its task's.
+    rig.note("Log.md", &rig.text("Log.md").replacen("- [ ] Stretch", "- [ ] Stretch and breathe", 1).replacen("- [ ] Read", "- [ ] Read a book", 1));
+    rig.full();
+    let done = rig.done();
+    assert_eq!(done.len(), 2);
+    assert_ne!(done[0].task.id, stretch);
+    assert_eq!(listed(&done)[1], (read.as_str(), "Read"));
+}
+
+#[test]
+fn a_repeating_task_done_here_twice_in_a_day_is_listed_twice_under_its_task() {
+    let rig = Rig::of_today("done-twice", MarkdownOptions::default());
+    let today = clock::today();
+    let yesterday = today.add_days(-1);
+    rig.note("Log.md", &every_day("Stretch", yesterday));
+    let stretch = id_of(&rig.full(), "Stretch");
+    // Yesterday's, then today's under another name, given to it here.
+    let rename = Change::update(&stretch, Some("Stretch and breathe"), None, None, None).unwrap();
+    let (_, refused) = rig.apply(&[Change::close(&stretch), rename, Change::close(&stretch)]).unwrap();
+    assert!(refused.is_empty());
+    let earlier = day_done("Stretch", yesterday, today);
+    assert_eq!(rig.text("Log.md"), every_day("Stretch and breathe", today.add_days(1)) + &day_done("Stretch and breathe", today, today) + &earlier);
+    let done = rig.done();
+    assert_eq!(listed(&done), [(stretch.as_str(), "Stretch and breathe"), (stretch.as_str(), "Stretch")]);
+    assert!(done[0].completed_at > done[1].completed_at, "each at its own time: {done:?}");
+    // The later one is taken back, and the earlier one stays as it is.
+    let (_, refused) = rig.apply(&[Change::uncomplete_occurrence(&stretch, &due(&today.to_string()))]).unwrap();
+    assert!(refused.is_empty());
+    assert_eq!(rig.text("Log.md"), every_day("Stretch and breathe", today) + &earlier);
+    assert_eq!(listed(&rig.done()), [(stretch.as_str(), "Stretch")]);
+}
+
+#[test]
+fn a_repeating_task_ticked_in_obsidian_twice_in_a_day_is_listed_twice_each_at_a_time_of_its_own() {
+    let rig = Rig::of_today("ticked-twice", MarkdownOptions::default());
+    let today = clock::today();
+    let (yesterday, tomorrow) = (today.add_days(-1), today.add_days(1));
+    // As the Tasks plugin leaves it, each next occurrence above the one it followed.
+    let text = every_day("Stretch", tomorrow) + &day_done("Stretch", today, today) + &day_done("Stretch", yesterday, today);
+    let path = rig.note("Log.md", &text);
+    let times = |what: &str| -> [u64; 2] {
+        let stretch = id_of(&rig.full(), "Stretch");
+        let done = rig.done();
+        assert_eq!(listed(&done), [(stretch.as_str(), "Stretch"), (stretch.as_str(), "Stretch")], "{what}");
+        assert_eq!(listed(&done), listed(&rig.done()), "{what}: read again");
+        let times = [done[0].completed_at.unwrap(), done[1].completed_at.unwrap()];
+        // The upper line, done last, is the later one, and both are on the day they were done.
+        assert_eq!(times[0], times[1] + 1, "{what}");
+        assert!(times.iter().all(|at| clock::local_date(*at) == today), "{what}: {times:?}");
+        times
+    };
+    times("at the time the note was written");
+    // A note last written on another day (a sync client can keep an old time) says nothing of
+    // when: the start of the day it is.
+    OpenOptions::new().write(true).open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3 * 24 * 3600)).unwrap();
+    assert_eq!(times("from the start of the day")[1], clock::local_midnight(today));
+}
+
+#[test]
+fn a_done_line_edited_since_stays_its_task_s_as_long_as_it_repeats() {
+    let rig = Rig::of_today("done-line-edited", MarkdownOptions::default());
+    let today = clock::today();
+    let next = today.add_days(1);
+    rig.note("Log.md", &every_day("Stretch", today));
+    let stretch = id_of(&rig.full(), "Stretch");
+    rig.apply(&[Change::close(&stretch)]).unwrap();
+    rig.note("Log.md", &(every_day("Stretch", next) + &day_done("Stretch for an hour", today, today)));
+    rig.full();
+    assert_eq!(listed(&rig.done()), [(stretch.as_str(), "Stretch for an hour")]);
+
+    // The rule taken out of both lines, and the open one done here: two tasks done for good. The
+    // engine reopens such a one by the id it is listed under, so they must not share one.
+    rig.note("Log.md", &format!("- [ ] Stretch 📅 {next}\n- [x] Stretch 📅 {today} ✅ {today}\n"));
+    rig.full();
+    rig.apply(&[Change::close(&stretch)]).unwrap();
+    let done = rig.done();
+    let own = done[1].task.id.clone();
+    assert_eq!(listed(&done), [(stretch.as_str(), "Stretch"), (own.as_str(), "Stretch")]);
+    assert_ne!(own, stretch);
+    rig.apply(&[Change::uncomplete(&own)]).unwrap();
+    assert_eq!(rig.text("Log.md"), format!("- [x] Stretch 📅 {next} ✅ {today}\n- [ ] Stretch 📅 {today}\n"));
+    // Done again, now for itself: no other task is remembered with it.
+    rig.apply(&[Change::close(&own)]).unwrap();
+    assert_eq!(listed(&rig.done()), [(stretch.as_str(), "Stretch"), (own.as_str(), "Stretch")]);
+    assert!(rig.source.shared.lock().vault.as_ref().unwrap().completed_for.is_empty());
+}
+
+#[test]
+fn a_completion_stays_its_task_s_when_the_open_line_loses_the_tag_of_the_filter() {
+    let rig = Rig::of_today("done-tag-filter", MarkdownOptions { tag_filter: "#task".into(), ..MarkdownOptions::default() });
+    let today = clock::today();
+    rig.note("Log.md", &every_day("Stretch #task", today));
+    let stretch = id_of(&rig.full(), "Stretch");
+    rig.apply(&[Change::close(&stretch)]).unwrap();
+    // The open line, the first, is no task for Tickpane any more; the done one still is.
+    rig.note("Log.md", &rig.text("Log.md").replacen(" #task", "", 1));
+    assert!(names(&rig.full()).is_empty());
+    assert_eq!(listed(&rig.done()), [(stretch.as_str(), "Stretch")]);
+    let written = rig.bytes("Log.md");
+    let back = Change::uncomplete_occurrence(&stretch, &due(&today.to_string()));
+    let (_, refused) = rig.apply(std::slice::from_ref(&back)).unwrap();
+    assert_eq!(refusal(&refused, &back), GONE);
+    assert_eq!(rig.bytes("Log.md"), written);
+}
+
+#[test]
+fn which_task_a_line_was_done_for_is_forgotten_together_with_when() {
+    let rig = Rig::of_today("done-for-forgotten", MarkdownOptions::default());
+    rig.note("Log.md", &(every_day("Stretch", clock::today()) + "- [ ] Read\n"));
+    let first = rig.full();
+    let index = rig.dir.path().join("cache").join(INDEX_FILE);
+    // How many of each the index file has; None when the field is not there.
+    let kept = || {
+        let file: Value = serde_json::from_str(&fs::read_to_string(&index).unwrap()).unwrap();
+        ["completedAt", "completedFor"].map(|field| file["folders"][0]["vault"][field].as_object().map(|all| all.len()))
+    };
+    // A task done for good is its own done line.
+    rig.apply(&[Change::close(&id_of(&first, "Read"))]).unwrap();
+    assert_eq!(kept(), [Some(1), None]);
+    rig.apply(&[Change::close(&id_of(&first, "Stretch"))]).unwrap();
+    assert_eq!(kept(), [Some(2), Some(1)]);
+    let save_after = |ms: u64| {
+        let mut state = rig.source.shared.lock();
+        state.vault.as_mut().unwrap().unsaved = true;
+        state.save(&index, clock::now_ms() + ms);
+    };
+    save_after(COMPLETED_KEPT_MS - 60_000);
+    assert_eq!(kept(), [Some(2), Some(1)]);
+    save_after(COMPLETED_KEPT_MS);
+    assert_eq!(kept(), [Some(0), None]);
 }
 
 #[test]

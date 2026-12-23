@@ -16,7 +16,7 @@ use std::time::Instant;
 
 use tauri::{AppHandle, Manager, Runtime};
 
-use super::{DataBundle, DoneToday, Lane, Occurrence, PendingItem, TaskEdit, Timings, Unchanged, MIN_GAP};
+use super::{DataBundle, DoneListener, DoneToday, Lane, Occurrence, PendingItem, TaskEdit, Timings, Unchanged, MIN_GAP};
 use crate::credentials::{CredentialManager, LocalStore, SecretStore, LOCAL_FILE};
 use crate::google::GoogleAuth;
 use crate::microsoft::MicrosoftAuth;
@@ -456,6 +456,21 @@ impl SyncEngine {
     /// What was completed lately in each shown source, in `SourceKind::ALL` order.
     pub fn done_today(&self) -> Vec<DoneToday> {
         self.shown_lanes().iter().map(|lane| lane.done_today()).collect()
+    }
+
+    /// Calls `listener` with each source's done list right after the pages
+    /// were sent it: one list of a source at a time, in the order they were
+    /// sent. (A listener of Tauri's own, `listen_any`, hears an event that is
+    /// sent while another thread is sending one late, after newer ones: right
+    /// after that other event if it has a listener too, else only after a
+    /// later event that has one, or never.) Set once, and called with the
+    /// lane's turn held (`Lane::publish_done`), so it must not have a done
+    /// list sent itself.
+    pub fn on_done_today(&self, listener: impl Fn(&DoneToday) + Send + Sync + 'static) {
+        let listener: DoneListener = Arc::new(listener);
+        for lane in &self.lanes {
+            let _ = lane.done_listener.set(listener.clone());
+        }
     }
 
     /// Has every shown source's list of completed tasks read again.

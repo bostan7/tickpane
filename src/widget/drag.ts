@@ -11,7 +11,7 @@
 // src/lib/moves.ts.
 
 import { pressedRow } from "../lib/drag-press";
-import { autoScrollStep, dragBegins } from "../lib/moves";
+import { autoScrollStep, dragBegins, type DropTarget } from "../lib/moves";
 
 /** On `<html>` while a task or an event is dragged: the cursor, and no hover bars on the rows. */
 export const DRAGGING_CLASS = "dragging-task";
@@ -25,9 +25,9 @@ export interface DragHandlers {
   pick(row: HTMLElement, kind: "task" | "event"): string | null;
   /** The press has become a drag, at (x, y) in the window. */
   begin(id: string, x: number, y: number): void;
-  /** The pointer is at (x, y), over the drop target `target` (its `data-drop-day`), or over none. */
-  move(x: number, y: number, target: string | null): void;
-  /** What `pick` named was let go over a drop target. Called before `end`. */
+  /** The pointer is at (x, y), over the drop target `target`, or over none. */
+  move(x: number, y: number, target: DropTarget | null): void;
+  /** What `pick` named was let go over a drop target (its `data-drop-day`). Called before `end`. */
   drop(id: string, target: string): void;
   /** The drag is over, dropped or not. */
   end(): void;
@@ -54,8 +54,11 @@ export function attachDrag(list: HTMLElement, handlers: DragHandlers): () => voi
   /** Takes away the wait for the release of a button whose drag was cancelled, while there is one. */
   let waiting: (() => void) | null = null;
 
-  const targetAt = (x: number, y: number): string | null =>
-    document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-drop-day]")?.dataset.dropDay ?? null;
+  const targetAt = (x: number, y: number): DropTarget | null => {
+    const element = document.elementFromPoint(x, y)?.closest<HTMLElement>("[data-drop-day]");
+    const day = element?.dataset.dropDay;
+    return element && day !== undefined ? { day, strip: element.closest("[data-drop-strip]") !== null } : null;
+  };
 
   function onPointerDown(event: PointerEvent) {
     // A press whose release never came (let go outside the window, say) is over.
@@ -135,7 +138,8 @@ export function attachDrag(list: HTMLElement, handlers: DragHandlers): () => voi
     release();
     if (!dragging) return;
     swallowClick();
-    if (target !== null) handlers.drop(id, target);
+    // In the strip or in the list, a drop on a day means the same.
+    if (target !== null) handlers.drop(id, target.day);
     handlers.end();
   }
 

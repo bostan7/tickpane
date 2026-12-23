@@ -55,7 +55,7 @@ const CURSOR: &str = "md1";
 const INDEX_VERSION: u32 = 1;
 /// Other folders' entries the index file keeps, besides the one in use.
 const OTHER_FOLDERS_KEPT: usize = 3;
-/// When Tickpane completed a line is remembered this long.
+/// When Tickpane completed a line, and for which task, is remembered this long.
 const COMPLETED_KEPT_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 const APP_SCHEME: &str = "obsidian";
 const GONE: &str = "That task is no longer in your notes.";
@@ -614,6 +614,7 @@ impl State {
         let Some(tag) = self.vault.as_ref().map(|vault| self.tag_read(vault)) else { return };
         let Some(vault) = self.vault.as_mut() else { return };
         vault.completed_at.retain(|_, at| now.saturating_sub(*at) < COMPLETED_KEPT_MS);
+        vault.completed_for.retain(|line, _| vault.completed_at.contains_key(line));
         let mut folders = vec![FolderEntry { key: folder_key(&vault.root), tag_filter: tag, vault: vault.saved() }];
         vault.unsaved = false;
         let others = self.others(index_path);
@@ -745,6 +746,13 @@ fn apply_one(shared: &Shared, vault: &mut Vault, rules: &ReadRules, change: &Cha
     for line in &edited.completed {
         if let Some(done) = vault.notes.get(&key).and_then(|file| file.note.tasks.iter().find(|task| task.line == *line)) {
             vault.completed_at.insert(done.id.clone(), now);
+            // The done line of a repeating task got an id of its own, so the task's is remembered with it.
+            // A line done under its own id may have been another task's before (reopened in Obsidian since).
+            if done.id == id {
+                vault.completed_for.remove(id);
+            } else {
+                vault.completed_for.insert(done.id.clone(), id.to_string());
+            }
         }
     }
     Ok(Applied::Done(Some(key)))
@@ -761,7 +769,10 @@ fn read_refusal(failure: ReadFailure, relative: &str) -> Result<String, ApiError
         ReadFailure::Gone => Ok(format!("“{name}” is not in the notes folder any more.")),
         ReadFailure::NotUtf8 => Ok(format!("“{name}” is not UTF-8 text, so Tickpane does not change it.")),
         ReadFailure::TooBig => Ok(format!("“{name}” is larger than 8 MB, so Tickpane does not change it.")),
-        ReadFailure::Denied => Ok(format!("Tickpane is not allowed to read “{name}”, so it does not change it.")),
+        // Not "to read": where only writing is denied, Windows can refuse to open the note even for
+        // reading (denying "write" with icacls denies SYNCHRONIZE too, which every open asks for),
+        // and it does not say which right is missing.
+        ReadFailure::Denied => Ok(format!("Tickpane is not allowed to open “{name}”, so it was not changed.")),
         ReadFailure::Other(kind) => {
             diagnostics::warn("markdown", &format!("a note could not be read for a change ({kind:?})"));
             Ok(format!("“{name}” could not be read ({kind:?}), so it was not changed."))
@@ -933,7 +944,8 @@ impl Source for MarkdownSource {
     /// The done lines whose done date is a local day of the window. A line
     /// Tickpane completed was completed when it did; another, when its note
     /// was last written, if that was on that day, else at the start of the
-    /// day. The done line of a repeating task stands for the task's open line.
+    /// day. The done line of a repeating task goes by the id of the task it
+    /// was done for (`Vault::done_for`), which the engine knows it by.
     fn completed_between<'a>(&'a self, secret: &'a str, since_ms: u64, until_ms: u64) -> Fut<'a, Result<Vec<CompletedTask>, ApiError>> {
         Box::pin(async move {
             let root = self.folder(secret, false)?;
@@ -965,10 +977,21 @@ impl Source for MarkdownSource {
                             continue;
                         }
                         let mut task = file.note.task(at, &project);
-                        if let Some(head) = file.note.series_head(at) {
-                            task.id = file.note.tasks[head].id.clone();
+                        if let Some(id) = vault.done_for(&file.note, at) {
+                            task.id = id.to_string();
                         }
                         list.push(CompletedTask { task, completed_at: Some(when) });
+                    }
+                }
+                // Occurrences of one task ticked elsewhere on the same day all have the time of
+                // their note, or of the day's start, and the engine and the page tell completions
+                // apart by the task's id and the time together. So each is a moment later than
+                // the one below it, which was done before it: the next occurrence goes above.
+                let mut taken: HashSet<(String, u64)> = HashSet::new();
+                for each in list.iter_mut().rev() {
+                    let Some(at) = &mut each.completed_at else { continue };
+                    while !taken.insert((each.task.id.clone(), *at)) {
+                        *at += 1;
                     }
                 }
                 Ok(list)
@@ -1147,7 +1170,7 @@ fn add(shared: &Shared, root: &Path, task: &NewTask) -> Result<Option<Task>, Api
         Err(ReadFailure::Unreachable) => return Err(ApiError::Network(format!("“{name}” cannot be reached just now"))),
         Err(ReadFailure::NotUtf8) => return Err(rejected(format!("“{name}” is not UTF-8 text, so Tickpane does not add to it"))),
         Err(ReadFailure::TooBig) => return Err(rejected(format!("“{name}” is larger than 8 MB, so Tickpane does not add to it"))),
-        Err(ReadFailure::Denied) => return Err(rejected(format!("Tickpane is not allowed to read “{name}”, so it does not add to it"))),
+        Err(ReadFailure::Denied) => return Err(rejected(format!("Tickpane is not allowed to open “{name}”, so nothing was added"))),
         Err(ReadFailure::Other(kind)) => {
             diagnostics::warn("markdown", &format!("a note could not be read for an add ({kind:?})"));
             return Err(rejected(format!("“{name}” could not be read ({kind:?}), so nothing was added")));

@@ -25,7 +25,7 @@ To build the installer:
 npx tauri build
 ```
 
-It ends with `src-tauri/target/release/bundle/nsis/Tickpane_1.0.0_x64-setup.exe`,
+It ends with `src-tauri/target/release/bundle/nsis/Tickpane_<version>_x64-setup.exe`,
 and the program on its own at `src-tauri/target/release/tickpane.exe`. The
 first time, the Tauri CLI downloads NSIS and its `nsis_tauri_utils` plugin into
 `%LOCALAPPDATA%\tauri\NSIS`. To build only the program, without the installer:
@@ -187,26 +187,31 @@ the top.
   fixed port of this PC (`TICKPANE_BUILT_IN_UPDATE_BASE`), checked with the
   public half of a throwaway test key (`TICKPANE_BUILT_IN_UPDATE_PUBKEY`).
   `-Build` makes that key pair in the git-ignored `.installer-test` folder with
-  a random password kept in memory, makes two versions (1.0.0 and 1.0.1, the
-  second signed for the updater as a release is, plus a signed decoy file) and
-  deletes the private key when it is done; `-BuildPrevious` builds the version
-  the user has installed (0.19.0) from its commit. Without switches it installs
-  into a folder of its own over a copy run from another folder, starts the
-  installed copy as Windows would at sign-in, updates it without being told the
-  folder, tries the startup entry in each state, uninstalls and updates from
-  0.19.0. Then the updates: with 1.0.0 installed in a folder whose path has
-  spaces, the app refuses a setup with another file's signature, a signature
-  made for another version, a download outside the mock and a downgrade, then
+  a random password kept in memory, makes two versions (1.0.1 and 1.0.2, both
+  signed for the updater as a release is, plus a signed decoy file) and deletes
+  the private key when it is done. `-BuildPrevious` builds the version the user
+  has installed (1.0.0) from the commit it was released from, with the same
+  update address and the key's public half built in, so that it takes the
+  setups `-Build` signed. Run it after `-Build`, and again after every later
+  `-Build`, which makes a new key: without that, only the test of 1.0.0
+  updating itself is skipped. Without switches it installs into a folder of its
+  own over a copy run from another folder, starts the installed copy as Windows
+  would at sign-in, updates it without being told the folder, tries the startup
+  entry in each state, uninstalls, and installs 1.0.1 over 1.0.0. Then the
+  updates through the app. 1.0.0, installed in a folder whose path has spaces,
   updates itself to 1.0.1 through Settings' "Install and restart" (a passive
-  setup with `/UPDATE` that starts it again), and the 1.0.1 setup is run with
-  `/S /UPDATE` and `/P /UPDATE` by hand: each time the startup entry and
-  Windows' note about it stay exactly as they were (on, switched off in Task
+  setup with `/UPDATE` that starts it again), as the user's copy will. With
+  1.0.1 installed there, the app refuses a setup with another file's signature,
+  a signature made for another version, a download outside the mock and a
+  downgrade, then updates itself to 1.0.2 in the same way, and the 1.0.2 setup
+  is run with `/S /UPDATE` and `/P /UPDATE` by hand. Each time the startup entry
+  and Windows' note about it stay exactly as they were (on, switched off in Task
   Manager, or absent), and so do the folder, the settings and the cache. A
   passive setup shows a progress window, so those steps run only once the PC
   has been unused for a minute and are skipped otherwise. `-Gui` also clicks
-  through the pages, found with UI Automation. It checks first that it cannot reach the real Tickpane, and
-  afterwards that the real entries are as they were, and removes what it made
-  (`-Cleanup` does only that).
+  through the pages, found with UI Automation. It checks first that it cannot
+  reach the real Tickpane, and afterwards that the real entries are as they
+  were, and removes what it made (`-Cleanup` does only that).
 
 ### Testing the Markdown notes source
 
@@ -389,7 +394,13 @@ ask for their notices to go with it. Every `npx tauri build` (release or
    the name, version, licence and repository and the texts of its
    `LICENSE*`, `LICENCE*`, `COPYING*`, `COPYRIGHT*` and `NOTICE*` files, each
    text once with what it covers, plus short sections on WebView2 and on Setup
-   itself. It prints the counts and the crates that have no licence file. The
+   itself. The WebView2 section carries the licence of Microsoft's WebView2 SDK:
+   the crate `webview2-com-sys` links the SDK's loader into the program but
+   holds no copy of its licence, so the text is kept in
+   `tools/licences/webview2-sdk.txt`, and the script stops when it is missing.
+   This is the one text to look at by hand: when that crate changes, a test
+   fails until you have compared it with the licence of the SDK it then holds.
+   The script prints the counts and the crates that have no licence file. The
    file has no date and is sorted, so the same lock files give the same bytes,
    and it is rewritten only when it changes. It never holds a path on your PC;
    the script refuses to write it otherwise.
