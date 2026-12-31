@@ -1013,6 +1013,7 @@ impl OutlookEngine {
     }
 
     /// Tells the pages what they show, when it is not what they were told last.
+    /// Never on the main thread (`publish_from_a_task`).
     fn publish<R: Runtime>(&self, app: &AppHandle<R>) {
         let _order = self.emitting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let facts = self.facts();
@@ -1028,6 +1029,16 @@ impl OutlookEngine {
         if let Err(error) = app.emit(EVENTS_EVENT, data) {
             eprintln!("could not send {EVENTS_EVENT} to the pages: {error}");
         }
+    }
+
+    /// `publish`, for the callers on the main thread, which must not send
+    /// anything itself. What that thread sends reaches a page at once, and what
+    /// any other sends only when the main thread comes to it: so it would go
+    /// past older events still on their way from a read, and those would be
+    /// what stays on show (`emitting_filter` in `sync.rs`).
+    fn publish_from_a_task<R: Runtime>(app: &AppHandle<R>) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { app.state::<OutlookEngine>().publish(&app) });
     }
 
     /// The widget's Refresh, or a peek: what changed is read now, unless a
@@ -1052,7 +1063,7 @@ impl OutlookEngine {
                 inner.phase = Phase::Syncing;
             }
         }
-        self.publish(app);
+        Self::publish_from_a_task(app);
         self.wake.notify_one();
     }
 
@@ -1073,7 +1084,7 @@ impl OutlookEngine {
             inner.gone.clear();
         }
         self.forget_file();
-        self.publish(app);
+        Self::publish_from_a_task(app);
         self.wake.notify_one();
     }
 
@@ -1083,7 +1094,7 @@ impl OutlookEngine {
     /// Microsoft and the loop is not woken (a new sign-in's read comes from
     /// `signed_in`), and the pages hear nothing when nothing changed for Outlook.
     pub fn auth_changed<R: Runtime>(&self, app: &AppHandle<R>) {
-        self.publish(app);
+        Self::publish_from_a_task(app);
     }
 
     /// Microsoft was signed out of: the events leave memory and the cache
@@ -1102,7 +1113,7 @@ impl OutlookEngine {
             inner.gone.clear();
         }
         self.forget_file();
-        self.publish(app);
+        Self::publish_from_a_task(app);
     }
 
     /// The user's Outlook calendars, read from Microsoft now, with which are

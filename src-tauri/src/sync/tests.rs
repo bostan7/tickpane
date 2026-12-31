@@ -19,7 +19,7 @@ use crate::credentials::MemoryStore;
 use crate::google::GoogleAuth;
 use crate::source::fake::{self, Call, FakeSource, Op};
 use crate::source::model::DueInput;
-use crate::source::{Change, ChangeKind, NewTask};
+use crate::source::{Change, ChangeKind, NewTask, Source};
 
 const TODOIST_SECRET: &str = "todoist-secret";
 const NOTION_SECRET: &str = "notion-secret";
@@ -565,6 +565,61 @@ fn done_today_merges_the_source_s_list_with_what_was_completed_here_and_a_comple
         let left: Vec<String> = engine.default_done().items.iter().map(|each| each.id.clone()).collect();
         assert_eq!(left, ["a"]);
         assert_eq!(engine.restore(app, None, "b@1".into()).await.unwrap_err(), "That task is no longer among the ones completed lately.");
+    });
+}
+
+/// The keys of what a done list holds, newest first.
+fn done_keys(done: &DoneToday) -> Vec<String> {
+    done.items.iter().map(|each| each.key.clone()).collect()
+}
+
+#[test]
+fn a_task_completed_again_soon_after_its_restore_is_listed_and_handed_to_the_history() {
+    let rig = connected("done-again", SourceKind::Todoist, &[("a", "Done here"), ("b", "Still open")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    // The keys of each list as the done history gets it (`History::start`).
+    let handed: Arc<Mutex<Vec<Vec<String>>>> = Arc::default();
+    {
+        let handed = handed.clone();
+        engine.on_done_today(move |list| handed.lock().unwrap().push(done_keys(list)));
+    }
+    run(async {
+        engine.complete(app, None, "a".into()).unwrap();
+        until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
+        let first = rig.listed(SourceKind::Todoist, "a").await;
+        engine.restore(app, None, first.clone()).await.unwrap();
+        assert!(engine.default_done().items.is_empty());
+
+        // Seconds later it is done again: a completion the restore did not take back.
+        engine.complete(app, None, "a".into()).unwrap();
+        until("the close to be settled again", || engine.bundle().data.closing.is_empty()).await;
+        let second = rig.listed(SourceKind::Todoist, "a").await;
+        assert_ne!(first, second);
+        assert_eq!(done_keys(&engine.default_done()), [second.clone()]);
+        until("the history to be handed it", || handed.lock().unwrap().last() == Some(&vec![second.clone()])).await;
+    });
+}
+
+#[test]
+fn a_restore_and_a_new_completion_sent_together_from_the_queue_leave_the_new_one_listed() {
+    let rig = connected("queue-restore-done-again", SourceKind::Todoist, &[("a", "Done here"), ("b", "Still open")]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    run(async {
+        engine.complete(app, None, "a".into()).unwrap();
+        until("the close to be settled", || engine.bundle().data.closing.is_empty()).await;
+        let first = rig.listed(SourceKind::Todoist, "a").await;
+        // Offline: the restore waits, and the new completion behind it.
+        rig.todoist.fail(Op::Apply, ApiError::Network("no connection".into()));
+        engine.restore(app, None, first.clone()).await.unwrap();
+        engine.complete(app, None, "a".into()).unwrap();
+        until("the new tick to join the queue", || engine.bundle().status.pending == 2).await;
+        assert!(engine.default_done().items.is_empty());
+
+        engine.cycle(app).await;
+        assert_eq!(kinds_of(&rig.todoist.sent_changes().pop().unwrap()), [("uncomplete", "a".to_string()), ("close", "a".to_string())]);
+        let second = rig.listed(SourceKind::Todoist, "a").await;
+        assert_ne!(first, second);
+        assert_eq!(done_keys(&engine.default_done()), [second]);
     });
 }
 
@@ -2362,6 +2417,49 @@ fn a_repeating_note_task_ticked_in_obsidian_twice_in_a_day_has_two_rows_of_its_o
         assert!(items.iter().all(|each| each.id == plants && each.repeats), "{items:?}");
         // The page has a row for each by its key, and two rows cannot share one.
         assert_ne!(items[0].key, items[1].key);
+    });
+}
+
+#[test]
+fn restoring_the_later_of_two_completions_of_a_repeating_task_leaves_the_earlier_one_listed() {
+    let today = crate::markdown::clock::today();
+    let line = |due| format!("- [ ] Water the plants 🔁 every day 📅 {due}\n");
+    let rig = notes_rig("engine-notes-earlier", &[("Home.md", line(today.add_days(-1)).as_str())]);
+    let (engine, app) = (rig.engine(), rig.handle());
+    let ticks = || rig.text("Home.md").matches('✅').count();
+    run(async {
+        engine.connect_source(app, SourceKind::Markdown, rig.folder()).await.unwrap();
+        let plants = rig.id_of("Water the plants");
+        // Yesterday's, and seconds later today's.
+        for count in 1..=2 {
+            engine.complete(app, None, plants.clone()).unwrap();
+            until("the tick to reach the note", || ticks() == count).await;
+            until("the close to settle", || engine.bundle().data.closing.is_empty()).await;
+        }
+        // Until the notes have been read again they are listed with the times noted
+        // here, and their keys change when the notes' own times come.
+        let notes = engine.markdown().unwrap().completed_between(&rig.folder(), now_ms() - 86_400_000, now_ms() + 3_600_000).await.unwrap();
+        let keys: Vec<String> = notes.iter().map(|each| format!("{}@{}", each.task.id, each.completed_at.unwrap())).collect();
+        assert_eq!(keys.len(), 2);
+        engine.refresh_done(app);
+        let has = |done: &Value, key: &String| done["items"].as_array().is_some_and(|items| items.iter().any(|item| item["key"] == key.as_str()));
+        heard(app, "both to be listed", DONE_EVENT, |done| keys.iter().all(|key| has(done, key))).await;
+        let items = engine.default_done().items;
+        assert!(items.len() == 2 && items.iter().all(|each| each.id == plants && each.repeats), "{items:?}");
+        assert!(items[0].no_restore.is_none() && items[1].no_restore.is_some(), "only the later one can be taken back: {items:?}");
+
+        engine.restore(app, None, items[0].key.clone()).await.unwrap();
+        until("the restore to reach the note", || ticks() == 1).await;
+        // Only the later one is gone, and the earlier one can be taken back now.
+        let left = engine.default_done();
+        assert_eq!(done_keys(&left), [items[1].key.clone()]);
+        assert!(left.items[0].no_restore.is_none(), "{left:?}");
+        // So it is once the notes have been read again.
+        app.state::<Sent>().0.lock().unwrap().clear();
+        engine.refresh_done(app);
+        heard(app, "the notes to be read again", DONE_EVENT, |done| done["ready"] == true).await;
+        assert!(sent(app, DONE_EVENT).iter().all(|done| done["items"][0]["key"] == items[1].key.as_str()));
+        assert_eq!(done_keys(&engine.default_done()), [items[1].key.clone()]);
     });
 }
 

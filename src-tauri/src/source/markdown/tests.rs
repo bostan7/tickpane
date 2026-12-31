@@ -866,13 +866,10 @@ fn a_repeating_task_ticked_in_obsidian_is_listed_under_the_open_line_right_above
     rig.note("Log.md", &rig.text("Log.md").replacen(&every_day("Stretch", today), &ticked, 1));
     rig.full();
     assert_eq!(listed(&rig.done()), [(stretch.as_str(), "Stretch"), (read.as_str(), "Read")]);
-    // Both open lines renamed: only the one done here is still known to be its task's.
+    // Both open lines renamed: each done line is still known to be its task's.
     rig.note("Log.md", &rig.text("Log.md").replacen("- [ ] Stretch", "- [ ] Stretch and breathe", 1).replacen("- [ ] Read", "- [ ] Read a book", 1));
     rig.full();
-    let done = rig.done();
-    assert_eq!(done.len(), 2);
-    assert_ne!(done[0].task.id, stretch);
-    assert_eq!(listed(&done)[1], (read.as_str(), "Read"));
+    assert_eq!(listed(&rig.done()), [(stretch.as_str(), "Stretch"), (read.as_str(), "Read")]);
 }
 
 #[test]
@@ -900,13 +897,12 @@ fn a_repeating_task_done_here_twice_in_a_day_is_listed_twice_under_its_task() {
 
 #[test]
 fn a_repeating_task_ticked_in_obsidian_twice_in_a_day_is_listed_twice_each_at_a_time_of_its_own() {
-    let rig = Rig::of_today("ticked-twice", MarkdownOptions::default());
+    let (rig, another) = (Rig::of_today("ticked-twice", MarkdownOptions::default()), Rig::of_today("ticked-twice-old", MarkdownOptions::default()));
     let today = clock::today();
     let (yesterday, tomorrow) = (today.add_days(-1), today.add_days(1));
     // As the Tasks plugin leaves it, each next occurrence above the one it followed.
     let text = every_day("Stretch", tomorrow) + &day_done("Stretch", today, today) + &day_done("Stretch", yesterday, today);
-    let path = rig.note("Log.md", &text);
-    let times = |what: &str| -> [u64; 2] {
+    let times = |what: &str, rig: &Rig| -> [u64; 2] {
         let stretch = id_of(&rig.full(), "Stretch");
         let done = rig.done();
         assert_eq!(listed(&done), [(stretch.as_str(), "Stretch"), (stretch.as_str(), "Stretch")], "{what}");
@@ -917,11 +913,402 @@ fn a_repeating_task_ticked_in_obsidian_twice_in_a_day_is_listed_twice_each_at_a_
         assert!(times.iter().all(|at| clock::local_date(*at) == today), "{what}: {times:?}");
         times
     };
-    times("at the time the note was written");
+    let old = clock::now_ms() - 3 * 24 * 3_600_000;
+    let path = rig.note("Log.md", &text);
+    let first = times("at the time the note was written", &rig);
+    // They stay at that time, whatever the note's is later.
+    written_at(&path, old);
+    assert_eq!(times("with the note's time changed", &rig), first);
     // A note last written on another day (a sync client can keep an old time) says nothing of
     // when: the start of the day it is.
-    OpenOptions::new().write(true).open(&path).unwrap().set_modified(SystemTime::now() - Duration::from_secs(3 * 24 * 3600)).unwrap();
-    assert_eq!(times("from the start of the day")[1], clock::local_midnight(today));
+    written_at(&another.note("Log.md", &text), old);
+    assert_eq!(times("from the start of the day", &another)[1], clock::local_midnight(today));
+}
+
+/// Sets when a note was last written (Unix ms), as an edit at that moment would.
+fn written_at(path: &Path, ms: u64) {
+    OpenOptions::new().write(true).open(path).unwrap().set_modified(SystemTime::UNIX_EPOCH + Duration::from_millis(ms)).unwrap();
+}
+
+/// What was done yesterday and today, each with its time, whatever the time of day is now.
+fn since_yesterday(source: &MarkdownSource, secret: &str) -> Vec<(String, u64)> {
+    let midnight = |days| clock::local_midnight(clock::today().add_days(days));
+    let done = run(source.completed_between(secret, midnight(-1), midnight(1))).unwrap();
+    done.into_iter().map(|each| (each.task.id, each.completed_at.unwrap())).collect()
+}
+
+#[test]
+fn a_line_ticked_in_obsidian_keeps_the_time_it_was_first_given_when_the_note_is_written_again() {
+    let rig = Rig::of_today("ticked-kept", MarkdownOptions::default());
+    let today = clock::today();
+    let (yesterday, tomorrow) = (today.add_days(-1), today.add_days(1));
+    // Ticked in Obsidian yesterday at three.
+    let three = clock::local_midnight(yesterday) + 15 * 3_600_000;
+    let ticked = day_done("Stretch", yesterday, yesterday);
+    written_at(&rig.note("Log.md", &(every_day("Stretch", today) + &ticked)), three);
+    let stretch = id_of(&rig.full(), "Stretch");
+    assert_eq!(since_yesterday(&rig.source, &rig.secret()), [(stretch.clone(), three)]);
+
+    // The PC is restarted, and today's is ticked there too: the note is written again.
+    let restarted = rig.restart(MarkdownOptions::default());
+    let ticked = day_done("Stretch", today, today) + &ticked;
+    let one = clock::local_midnight(today) + 60_000;
+    written_at(&rig.note("Log.md", &(every_day("Stretch", tomorrow) + &ticked)), one);
+    run(restarted.sync(&rig.secret(), "*")).unwrap();
+    let both = [(stretch.clone(), one), (stretch.clone(), three)];
+    assert_eq!(since_yesterday(&restarted, &rig.secret()), both);
+
+    // Something else written in the note since: today's keeps its time as well.
+    written_at(&rig.note("Log.md", &(every_day("Stretch", tomorrow) + &ticked + "\nSlept well.\n")), one + 60_000);
+    run(restarted.sync(&rig.secret(), "*")).unwrap();
+    assert_eq!(since_yesterday(&restarted, &rig.secret()), both);
+}
+
+#[test]
+fn lines_ticked_on_one_day_keep_the_moments_that_tell_them_apart() {
+    let rig = Rig::of_today("ticked-apart", MarkdownOptions::default());
+    let today = clock::today();
+    let yesterday = today.add_days(-1);
+    let start = clock::local_midnight(yesterday);
+    // Three days' of one task, all ticked yesterday, in a note that does not say when.
+    let line = |days: i64| day_done("Stretch", yesterday.add_days(-days), yesterday);
+    let note = |lines: &str| written_at(&rig.note("Log.md", &(every_day("Stretch", today) + lines)), start - 3 * 24 * 3_600_000);
+    let times = || -> Vec<u64> {
+        rig.full();
+        since_yesterday(&rig.source, &rig.secret()).into_iter().map(|(_, at)| at - start).collect()
+    };
+    note(&(line(1) + &line(2)));
+    assert_eq!(times(), [1, 0]);
+    // One more on top of them: a moment of its own, and the others stay.
+    note(&(line(0) + &line(1) + &line(2)));
+    assert_eq!(times(), [2, 1, 0]);
+    // The lowest one taken out of the note: the others do not move up.
+    note(&(line(0) + &line(1)));
+    assert_eq!(times(), [2, 1]);
+}
+
+#[test]
+fn a_line_opened_again_and_ticked_later_is_given_the_later_time() {
+    let rig = Rig::of_today("ticked-again", MarkdownOptions::default());
+    let today = clock::today();
+    let (open, done) = ("- [ ] Read\n".to_string(), format!("- [x] Read ✅ {today}\n"));
+    let minute = |n: u64| clock::local_midnight(today) + n * 60_000;
+    rig.note("Log.md", &open);
+    let read = id_of(&rig.full(), "Read");
+    let ticked_at = |ms: u64| {
+        written_at(&rig.note("Log.md", &done), ms);
+        rig.full();
+        since_yesterday(&rig.source, &rig.secret())
+    };
+    assert_eq!(ticked_at(minute(1)), [(read.clone(), minute(1))]);
+    // Opened again in Obsidian, and ticked there once more.
+    rig.note("Log.md", &open);
+    rig.full();
+    assert_eq!(ticked_at(minute(2)), [(read.clone(), minute(2))]);
+    // Opened again and done in Tickpane, taken back there, and then ticked in Obsidian.
+    rig.note("Log.md", &open);
+    rig.full();
+    rig.apply(&[Change::close(&read)]).unwrap();
+    assert!(since_yesterday(&rig.source, &rig.secret())[0].1.abs_diff(clock::now_ms()) < 60_000, "done just now");
+    rig.apply(&[Change::uncomplete(&read)]).unwrap();
+    assert_eq!(ticked_at(minute(3)), [(read, minute(3))]);
+}
+
+#[test]
+fn a_repeating_task_undone_in_obsidian_and_ticked_again_is_given_the_later_time() {
+    let today = clock::today();
+    let open = every_day("Stretch", today);
+    let (next, done) = (every_day("Stretch", today.add_days(1)), day_done("Stretch", today, today));
+    let ticked = format!("{next}{done}");
+    let minute = |n: u64| clock::local_midnight(today) + n * 60_000;
+    // Alone in its note, and below the same task for the morning, which stays open.
+    for above in [String::new(), format!("{open}\n## Evening\n")] {
+        let rig = Rig::of_today("ticked-undone", MarkdownOptions::default());
+        let save = |text: &str, at: u64| {
+            written_at(&rig.note("Log.md", &format!("{above}{text}")), at);
+            rig.full()
+        };
+        let saved = |text: &str, at: u64| {
+            save(text, at);
+            since_yesterday(&rig.source, &rig.secret())
+        };
+        let stretch = save(&open, minute(0)).tasks.last().unwrap().id.clone();
+        assert_eq!(saved(&ticked, minute(1)), [(stretch.clone(), minute(1))]);
+        // Undoing the tick takes the done line out of the note, and the next one writes the same line again.
+        assert_eq!(saved(&open, minute(2)), []);
+        assert_eq!(saved(&ticked, minute(3)), [(stretch.clone(), minute(3))]);
+        // Cut out, and pasted under a heading after the note was saved without it, it is not ticked again.
+        assert_eq!(saved(&next, minute(4)), []);
+        assert_eq!(saved(&format!("{next}\n## Done\n{done}"), minute(5)), [(stretch, minute(3))]);
+    }
+}
+
+#[test]
+fn a_task_taken_back_here_and_then_ticked_in_obsidian_is_given_the_later_time() {
+    let today = clock::today();
+    let tomorrow = today.add_days(1);
+    let three = clock::local_midnight(today) + 3 * 60_000;
+    // Done a day early, one that counts from the day it is done is due on the same day again.
+    for rule in ["every day", "every day when done"] {
+        let rig = Rig::of_today("taken-back-ticked", MarkdownOptions::default());
+        let open = format!("- [ ] Water 🔁 {rule} 📅 {tomorrow}\n");
+        rig.note("Log.md", &open);
+        let water = id_of(&rig.full(), "Water");
+        rig.apply(&[Change::close(&water)]).unwrap();
+        let ticked = rig.text("Log.md");
+        assert_eq!(since_yesterday(&rig.source, &rig.secret()).len(), 1);
+        let (_, refused) = rig.apply(&[Change::uncomplete_occurrence(&water, &due(&tomorrow.to_string()))]).unwrap();
+        assert!(refused.is_empty() && rig.text("Log.md") == open, "{rule}");
+        // The engine hides the completion taken back by its time, so this one must have its own.
+        written_at(&rig.note("Log.md", &ticked), three);
+        rig.full();
+        assert_eq!(since_yesterday(&rig.source, &rig.secret()), [(water, three)], "{rule}");
+    }
+}
+
+#[test]
+fn after_a_restart_a_new_tick_does_not_take_the_time_of_a_line_that_is_gone() {
+    let today = clock::today();
+    let yesterday = today.add_days(-1);
+    let minute = |day: Date, n: u64| clock::local_midnight(day) + n * 60_000;
+    let next = every_day("Stretch", today.add_days(1));
+    let again = every_day("Stretch", today.add_days(2)) + &day_done("Stretch", today.add_days(1), today);
+    let first = day_done("Stretch", today, today);
+    let old = day_done("Stretch", yesterday, yesterday);
+    // The line that is listed, then gone before the restart; the note after it, and the time that is right.
+    for (line, on, after, at) in [
+        // Another tick of the same day.
+        (&first, minute(today, 1), again.clone(), minute(today, 2)),
+        // Yesterday's line itself, back in its place: still the same completion.
+        (&old, minute(yesterday, 900), format!("{next}{old}"), minute(yesterday, 900)),
+    ] {
+        let rig = Rig::of_today("gone-and-restarted", MarkdownOptions::default());
+        written_at(&rig.note("Log.md", &format!("{next}{line}")), on);
+        let stretch = id_of(&rig.full(), "Stretch");
+        assert_eq!(since_yesterday(&rig.source, &rig.secret()), [(stretch.clone(), on)]);
+        rig.note("Log.md", &next);
+        rig.full();
+        assert_eq!(since_yesterday(&rig.source, &rig.secret()), []);
+        let restarted = rig.restart(MarkdownOptions::default());
+        written_at(&rig.note("Log.md", &after), minute(today, 2));
+        run(restarted.sync(&rig.secret(), "*")).unwrap();
+        assert_eq!(since_yesterday(&restarted, &rig.secret()), [(stretch, at)]);
+    }
+}
+
+#[test]
+fn what_was_done_here_stays_the_same_completion_wherever_its_line_is_put() {
+    let today = clock::today();
+    let tomorrow = today.add_days(1);
+    // Done a day early, the second one is due on the same day again.
+    let water = format!("- [ ] Water 🔁 every day when done 📅 {tomorrow}\n");
+    let next = every_day("Stretch", tomorrow) + &water;
+    let called = format!("- [x] Call ✅ {today}\n");
+    let done = day_done("Stretch", today, today) + &format!("- [x] Water 🔁 every day when done 📅 {tomorrow} ✅ {today}\n{called}");
+    let under_a_bullet = format!("- Done\n\t{}", done.trim_end().replace('\n', "\n\t"));
+    let log = |text: String| vec![("Log.md", text)];
+    let edits = [
+        ("under a heading", vec![log(format!("{next}\n## Done\n{done}"))]),
+        ("there, after a save without them", vec![log(format!("{next}\n## Done\n")), log(format!("{next}\n## Done\n{done}"))]),
+        ("in another note", vec![vec![("Log.md", next.clone()), ("Archive.md", done.clone())]]),
+        ("there, after a save without them", vec![log(next.clone()), vec![("Archive.md", done.clone())]]),
+        ("under a bullet there, after a save without them", vec![log(next.clone()), vec![("Archive.md", under_a_bullet)]]),
+    ];
+    for (what, saves) in &edits {
+        let rig = Rig::of_today("done-here-moved", MarkdownOptions::default());
+        rig.note("Log.md", &(every_day("Stretch", today) + &water + "- [ ] Call\n"));
+        let first = rig.full();
+        let call = id_of(&first, "Call");
+        rig.apply(&[Change::close(&id_of(&first, "Stretch")), Change::close(&id_of(&first, "Water")), Change::close(&call)]).unwrap();
+        let sorted = || {
+            let mut done: Vec<(String, u64)> = rig.done().into_iter().map(|each| (each.task.id, each.completed_at.unwrap())).collect();
+            done.sort();
+            done
+        };
+        let before = sorted();
+        assert_eq!(before.len(), 3);
+        for save in saves {
+            for (note, text) in save {
+                rig.note(note, text);
+            }
+            rig.full();
+            rig.done();
+        }
+        assert_eq!(sorted(), before, "{what}");
+        // The one that does not repeat is still taken back from here, where it is now.
+        rig.apply(&[Change::uncomplete(&call)]).unwrap();
+        let (note, _) = saves.last().unwrap().last().unwrap();
+        assert!(rig.text(note).contains("- [ ] Call"), "{what}: {}", rig.text(note));
+    }
+}
+
+#[test]
+fn lines_done_in_the_same_words_keep_their_ids_in_a_renamed_note() {
+    let rig = Rig::of_today("renamed-twins", MarkdownOptions::default());
+    let today = clock::today();
+    let names = ["A", "B", "C"];
+    for (at, name) in (1..).zip(names) {
+        written_at(&rig.note(&format!("{name}.md"), &format!("- [x] Call ✅ {today}\n").repeat(2)), clock::local_midnight(today) + at * 60_000);
+    }
+    let ids = |folder: &str| {
+        rig.full();
+        assert_eq!(rig.done().len(), 6);
+        let state = rig.source.shared.lock();
+        let notes = &state.vault.as_ref().unwrap().notes;
+        names.map(|name| notes[&format!("{folder}{}.md", name.to_lowercase())].note.tasks.iter().map(|task| task.id.clone()).collect::<Vec<_>>())
+    };
+    let before = ids("");
+    fs::create_dir(rig.vault().join("Old")).unwrap();
+    for name in names {
+        fs::rename(rig.vault().join(format!("{name}.md")), rig.vault().join("Old").join(format!("{name}.md"))).unwrap();
+    }
+    assert_eq!(ids("old/"), before);
+}
+
+/// A repeating task's notes, changed step by step as they would be in Obsidian.
+#[derive(Clone)]
+struct Played {
+    /// "Log.md": the open line and what is under it, then a heading "Done".
+    log: Vec<String>,
+    archive: Vec<String>,
+    cut: Option<String>,
+    /// Each tick not undone: its done line, and when it was made.
+    ticks: Vec<(String, u64)>,
+    name: String,
+    due: Date,
+    now: u64,
+}
+
+impl Played {
+    fn new() -> Played {
+        let yesterday = clock::today().add_days(-1);
+        let name = "Stretch".to_string();
+        let log = vec![every_day(&name, yesterday), "- [ ] Read\n".into(), "\n## Done\n".into()];
+        let now = clock::local_midnight(yesterday) + 9 * 3_600_000;
+        Played { log, archive: Vec::new(), cut: None, ticks: Vec::new(), name, due: yesterday, now }
+    }
+
+    fn open_line(&mut self, days: i64) -> String {
+        self.due = self.due.add_days(days);
+        every_day(&self.name, self.due)
+    }
+
+    /// Makes one step; which notes are saved for it, or None when it cannot be made now.
+    fn step(&mut self, step: char, last: Option<char>) -> Option<&'static [&'static str]> {
+        self.now += 600_000;
+        let open = self.log.iter().position(|line| line.starts_with("- [ ] Stretch")).unwrap();
+        let newest = self.ticks.last().map(|(line, _)| line.clone());
+        let take = |lines: &mut Vec<String>| {
+            let at = lines.iter().position(|line| Some(line) == newest.as_ref())?;
+            Some(lines.remove(at))
+        };
+        match step {
+            // Ticked: the next one goes above the done line.
+            't' => {
+                let done = day_done(&self.name, self.due, clock::local_date(self.now));
+                self.log[open] = done.clone();
+                self.ticks.push((done, self.now));
+                let next = self.open_line(1);
+                self.log.insert(open, next);
+                Some(&["Log.md"])
+            }
+            // The tick just made is undone.
+            'u' => {
+                self.ticks.pop().filter(|_| last == Some('t'))?;
+                self.log.remove(open + 1);
+                self.log[open] = self.open_line(-1);
+                Some(&["Log.md"])
+            }
+            'r' => {
+                self.name.push_str(" more");
+                self.log[open] = self.open_line(0);
+                Some(&["Log.md"])
+            }
+            's' => {
+                self.log.insert(open + 1, "    - [ ] Warm up\n".into());
+                Some(&["Log.md"])
+            }
+            // The newest done line put under the heading, or into another note.
+            'h' => {
+                let line = take(&mut self.log)?;
+                self.log.push(line);
+                Some(&["Log.md"])
+            }
+            'a' => {
+                let line = take(&mut self.log)?;
+                self.archive.push(line);
+                Some(&["Log.md", "Archive.md"])
+            }
+            // The same with a save in between: cut, and pasted there.
+            'x' if self.cut.is_some() => None,
+            'x' => {
+                self.cut = Some(take(&mut self.log)?);
+                Some(&["Log.md"])
+            }
+            'p' => {
+                self.log.push(self.cut.take()?);
+                Some(&["Log.md"])
+            }
+            // Under a bullet there.
+            'q' => {
+                self.archive.push(format!("- Stretching\n\t{}", self.cut.take()?));
+                Some(&["Archive.md"])
+            }
+            // Tickpane is started again; a line that is cut then is not known any more.
+            'z' => self.cut.is_none().then_some(&[]),
+            // The next morning.
+            'd' => {
+                let tomorrow = clock::local_date(self.now).add_days(1);
+                self.now = clock::local_midnight(tomorrow) + 8 * 3_600_000;
+                Some(&[])
+            }
+            _ => unreachable!(),
+        }
+    }
+}
+
+#[test]
+fn whatever_is_made_of_a_note_in_obsidian_each_tick_is_listed_once_when_it_was_made() {
+    const STEPS: usize = 4;
+    const HOUR: u64 = 3_600_000;
+    let rig = Rig::new("ticked-model");
+    let rules = rig.source.shared.lock().rules.clone();
+    // The notes that were saved are read, and what is done is asked for, as after each save.
+    let read = |notes: &Played, saved: &[&str], mut vault: Vault| {
+        let now = clock::ms_to_filetime(notes.now);
+        for note in saved {
+            let text = if *note == "Log.md" { notes.log.concat() } else { notes.archive.concat() };
+            vault.index_text(note, &text, text.len() as u64, now, now, &rules, &HashMap::new(), None);
+        }
+        rig.source.shared.lock().vault = Some(vault);
+        let done = run(rig.source.completed_between(&rig.secret(), notes.now - 36 * HOUR, notes.now + HOUR)).unwrap();
+        let mut listed: Vec<(String, u64)> = done.into_iter().map(|each| (each.task.id, each.completed_at.unwrap())).collect();
+        listed.sort();
+        (listed, rig.source.shared.lock().vault.clone().unwrap())
+    };
+    let notes = Played::new();
+    let (_, vault) = read(&notes, &["Log.md"], Vault::new(rig.vault()));
+    let stretch = vault.notes["log.md"].note.tasks[0].id.clone();
+    let (mut runs, mut played, mut wrong) = (vec![(String::new(), notes, vault)], 0, Vec::new());
+    while let Some((before, notes, vault)) = runs.pop() {
+        for step in "turshaxpqdz".chars() {
+            let mut notes = notes.clone();
+            let Some(saved) = notes.step(step, before.chars().last()) else { continue };
+            // Tickpane started again: what the index file keeps.
+            let vault = if step == 'z' { Vault::from_saved(rig.vault(), vault.saved()) } else { vault.clone() };
+            let (listed, vault) = read(&notes, saved, vault);
+            let there = |line: &String, at: u64| notes.cut.as_ref() != Some(line) && at >= notes.now - 36 * HOUR;
+            let expected: Vec<(String, u64)> = notes.ticks.iter().filter(|(line, at)| there(line, *at)).map(|(_, at)| (stretch.clone(), *at)).collect();
+            let steps = format!("{before}{step}");
+            played += 1;
+            if listed != expected {
+                wrong.push(format!("{steps}: {listed:?}, not {expected:?}"));
+            } else if steps.len() < STEPS {
+                runs.push((steps, notes, vault));
+            }
+        }
+    }
+    assert!(wrong.is_empty() && played > 1_000, "{} of {played}: {:#?}", wrong.len(), &wrong[..wrong.len().min(12)]);
 }
 
 #[test]
@@ -992,10 +1379,14 @@ fn which_task_a_line_was_done_for_is_forgotten_together_with_when() {
         state.vault.as_mut().unwrap().unsaved = true;
         state.save(&index, clock::now_ms() + ms);
     };
+    // Both lines are out of the note, and still known should they turn up again.
+    rig.note("Log.md", &every_day("Stretch", clock::today().add_days(1)));
+    rig.full();
+    let lost = || rig.source.shared.lock().vault.as_ref().unwrap().lost.len();
     save_after(COMPLETED_KEPT_MS - 60_000);
-    assert_eq!(kept(), [Some(2), Some(1)]);
+    assert_eq!((kept(), lost()), ([Some(2), Some(1)], 2));
     save_after(COMPLETED_KEPT_MS);
-    assert_eq!(kept(), [Some(0), None]);
+    assert_eq!((kept(), lost()), ([Some(0), None], 0));
 }
 
 #[test]

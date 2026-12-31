@@ -55,7 +55,7 @@ const CURSOR: &str = "md1";
 const INDEX_VERSION: u32 = 1;
 /// Other folders' entries the index file keeps, besides the one in use.
 const OTHER_FOLDERS_KEPT: usize = 3;
-/// When Tickpane completed a line, and for which task, is remembered this long.
+/// When a line was completed, and for which task, is remembered this long.
 const COMPLETED_KEPT_MS: u64 = 3 * 24 * 60 * 60 * 1000;
 const APP_SCHEME: &str = "obsidian";
 const GONE: &str = "That task is no longer in your notes.";
@@ -615,6 +615,7 @@ impl State {
         let Some(vault) = self.vault.as_mut() else { return };
         vault.completed_at.retain(|_, at| now.saturating_sub(*at) < COMPLETED_KEPT_MS);
         vault.completed_for.retain(|line, _| vault.completed_at.contains_key(line));
+        vault.lost.retain(|line, _| vault.completed_at.contains_key(line));
         let mut folders = vec![FolderEntry { key: folder_key(&vault.root), tag_filter: tag, vault: vault.saved() }];
         vault.unsaved = false;
         let others = self.others(index_path);
@@ -739,6 +740,9 @@ fn apply_one(shared: &Shared, vault: &mut Vault, rules: &ReadRules, change: &Cha
     };
     if let Err(failure) = files::replace_note(&path, edited.text.as_bytes(), Some(held)) {
         return write_refusal(failure, &relative).map(Applied::Refused);
+    }
+    if let ChangeKind::UncompleteOccurrence { due, .. } = &change.kind {
+        vault.taken_back(&key, index, due.date.get(..10).unwrap_or_default());
     }
     let (size, modified) = files::stat_note(&path).unwrap_or((edited.text.len() as u64, 0));
     vault.index_text(&relative, &edited.text, size, modified, now_filetime(), rules, &edited.pinned, None);
@@ -944,8 +948,11 @@ impl Source for MarkdownSource {
     /// The done lines whose done date is a local day of the window. A line
     /// Tickpane completed was completed when it did; another, when its note
     /// was last written, if that was on that day, else at the start of the
-    /// day. The done line of a repeating task goes by the id of the task it
-    /// was done for (`Vault::done_for`), which the engine knows it by.
+    /// day. It keeps the time it is given (`Vault::completed_at`), however
+    /// often its note is written after that: with another time it would be
+    /// another completion to the engine and the done history. The done line
+    /// of a repeating task goes by the id of the task it was done for
+    /// (`Vault::done_for`), which the engine knows it by.
     fn completed_between<'a>(&'a self, secret: &'a str, since_ms: u64, until_ms: u64) -> Fut<'a, Result<Vec<CompletedTask>, ApiError>> {
         Box::pin(async move {
             let root = self.folder(secret, false)?;
@@ -957,7 +964,8 @@ impl Source for MarkdownSource {
                     vault.refresh(&rules, now_filetime())?;
                 }
                 let (first, last) = (clock::local_date(since_ms), clock::local_date(until_ms));
-                let mut list = Vec::new();
+                // Each completion with the id of its line, and whether the line has its time already.
+                let mut list: Vec<(CompletedTask, String, bool)> = Vec::new();
                 for (key, file) in &vault.notes {
                     let project = project_id(key);
                     let written = clock::filetime_to_ms(file.modified);
@@ -966,11 +974,8 @@ impl Source for MarkdownSource {
                         if each.task.status != line::Status::Done {
                             continue;
                         }
-                        let when = vault
-                            .completed_at
-                            .get(&each.id)
-                            .copied()
-                            .filter(|ms| clock::local_date(*ms) == done)
+                        let kept = vault.completed_at.get(&each.id).copied().filter(|ms| clock::local_date(*ms) == done);
+                        let when = kept
                             .or_else(|| (clock::local_date(written) == done).then_some(written))
                             .unwrap_or_else(|| clock::local_midnight(done));
                         if when < since_ms || when >= until_ms {
@@ -980,21 +985,33 @@ impl Source for MarkdownSource {
                         if let Some(id) = vault.done_for(&file.note, at) {
                             task.id = id.to_string();
                         }
-                        list.push(CompletedTask { task, completed_at: Some(when) });
+                        list.push((CompletedTask { task, completed_at: Some(when) }, each.id.clone(), kept.is_some()));
                     }
                 }
                 // Occurrences of one task ticked elsewhere on the same day all have the time of
                 // their note, or of the day's start, and the engine and the page tell completions
                 // apart by the task's id and the time together. So each is a moment later than
                 // the one below it, which was done before it: the next occurrence goes above.
+                // Those that have their time already come first, and the others take what is free.
                 let mut taken: HashSet<(String, u64)> = HashSet::new();
-                for each in list.iter_mut().rev() {
-                    let Some(at) = &mut each.completed_at else { continue };
-                    while !taken.insert((each.task.id.clone(), *at)) {
-                        *at += 1;
+                let mut given = false;
+                for had_it in [true, false] {
+                    for (each, line, _) in list.iter_mut().rev().filter(|(_, _, kept)| *kept == had_it) {
+                        let Some(at) = &mut each.completed_at else { continue };
+                        while !taken.insert((each.task.id.clone(), *at)) {
+                            *at += 1;
+                        }
+                        given |= vault.completed_at.insert(line.clone(), *at) != Some(*at);
+                        if each.task.id != *line {
+                            given |= vault.completed_for.insert(line.clone(), each.task.id.clone()).as_ref() != Some(&each.task.id);
+                        }
                     }
                 }
-                Ok(list)
+                if given {
+                    vault.unsaved = true;
+                    state.save(&shared.index_path(), clock::now_ms());
+                }
+                Ok(list.into_iter().map(|(each, _, _)| each).collect())
             })
             .await
         })

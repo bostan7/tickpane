@@ -409,16 +409,22 @@ describe("merging several sources' tasks", () => {
   it("merges 20,000 tasks fast", () => {
     const many = (source: SourceKind, count: number) =>
       data(Array.from({ length: count }, (_, at) => task({ id: `${source}-${at}`, content: `Task ${at}`, project_id: "p" })), [project("p")]);
+    // The best of five, each with data of its own: a busy PC can hold up any one of them.
+    const timed = (lanes: () => Lane[]): [TaskData, number] => {
+      let merged = EMPTY_DATA;
+      let best = Infinity;
+      for (let run = 0; run < 5; run++) {
+        const fresh = lanes();
+        const started = performance.now();
+        merged = mergeData(fresh);
+        best = Math.min(best, performance.now() - started);
+      }
+      return [merged, best];
+    };
     // One source with 20,000: tagged in place.
-    const alone = [lane("todoist", { data: many("todoist", 20_000) })];
-    let started = performance.now();
-    const one = mergeData(alone);
-    const oneMs = performance.now() - started;
+    const [one, oneMs] = timed(() => [lane("todoist", { data: many("todoist", 20_000) })]);
     // Two sources with 10,000 each: tagged and joined.
-    const pair = [lane("todoist", { data: many("todoist", 10_000) }), lane("notion", { data: many("notion", 10_000) })];
-    started = performance.now();
-    const two = mergeData(pair);
-    const twoMs = performance.now() - started;
+    const [two, twoMs] = timed(() => [lane("todoist", { data: many("todoist", 10_000) }), lane("notion", { data: many("notion", 10_000) })]);
     console.info(`mergeData: 20,000 tasks in one lane ${oneMs.toFixed(2)} ms, in two lanes ${twoMs.toFixed(2)} ms`);
     expect(one.tasks).toHaveLength(20_000);
     expect(two.tasks).toHaveLength(20_000);

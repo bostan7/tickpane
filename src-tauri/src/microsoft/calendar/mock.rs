@@ -14,7 +14,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::Value;
 use tauri::test::{mock_app, MockRuntime};
@@ -362,7 +362,12 @@ fn outlook_mock_end_to_end() {
     rig.engine().signed_out(rig.app.handle());
     assert!(!rig.dir.join(CACHE_FILE).exists());
     assert_eq!(rig.data().state, CalendarState::Off);
-    assert_eq!(rig.heard.lock().unwrap().last().unwrap()["state"], "off");
+    // The pages are told by another thread.
+    let began = Instant::now();
+    while rig.heard.lock().unwrap().last().unwrap()["state"] != "off" {
+        assert!(began.elapsed() < Duration::from_secs(5), "the pages were not told");
+        std::thread::sleep(Duration::from_millis(5));
+    }
 
     // ------------------------------------------------ a work or school account opens outlook.office365.com
     mock.control("reset", &[]);

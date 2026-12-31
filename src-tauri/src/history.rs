@@ -224,6 +224,17 @@ fn fold(file: &mut HistoryFile, list: &DoneList, source: SourceKind, active: boo
         return false;
     }
     let before = file.clone();
+    if list.source == ListedBy::Source && active {
+        // Taken back, here or elsewhere: today's completions the source no longer lists.
+        // This takes the source's list of today as complete: one cut short by
+        // a source's paging would take back what it left out. Todoist's is
+        // read up to 5 pages of 200 over the last 36 hours, more than any
+        // day's completions. First of all, so that a completion listed with the
+        // time noted here until now does not keep out the same one with the
+        // source's time, a moment earlier.
+        let held: HashSet<&str> = list.items.iter().map(|item| item.key.as_str()).collect();
+        file.entries.retain(|kept| kept.source != source || day_of(kept.completed_at) != today || held.contains(kept.key.as_str()));
+    }
     let mut items: Vec<&DoneItem> = list.items.iter().collect();
     // Newest first, so that of a task that does not repeat the latest completion wins.
     items.sort_by(|a, b| b.completed_at.cmp(&a.completed_at).then_with(|| a.key.cmp(&b.key)));
@@ -249,15 +260,6 @@ fn fold(file: &mut HistoryFile, list: &DoneList, source: SourceKind, active: boo
             file.entries.retain(|kept| !same_task(kept));
         }
         file.entries.push(entry);
-    }
-    if list.source == ListedBy::Source && active {
-        // Taken back, here or elsewhere: today's completions the source no longer lists.
-        // This takes the source's list of today as complete: one cut short by
-        // a source's paging would take back what it left out. Todoist's is
-        // read up to 5 pages of 200 over the last 36 hours, more than any
-        // day's completions.
-        let held: HashSet<&str> = list.items.iter().map(|item| item.key.as_str()).collect();
-        file.entries.retain(|kept| kept.source != source || day_of(kept.completed_at) != today || held.contains(kept.key.as_str()));
     }
     compact(file, today, day_of);
     *file != before
@@ -494,6 +496,9 @@ pub async fn clear_done_history(app: AppHandle) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::markdown::{clock, testdir::TestDir};
+    use crate::source::markdown::{Folders, MarkdownOptions, MarkdownSource};
+    use crate::source::Source;
     use serde_json::json;
 
     const DAY: u64 = 86_400_000;
@@ -581,6 +586,19 @@ mod tests {
     }
 
     #[test]
+    fn a_completion_listed_with_the_time_noted_here_stays_when_the_source_s_own_takes_its_place() {
+        // Noted here a moment after the source had it, and listed so until the source's list is read.
+        let at = midnight() + HOUR;
+        for repeats in [false, true] {
+            let mut file = HistoryFile::empty();
+            for time in [at + 300, at] {
+                assert!(fold_in(&mut file, &list(vec![item("a", time, repeats)], "source", true), SourceKind::Todoist));
+                assert_eq!(keys(&file), [format!("a@{time}")], "repeats: {repeats}");
+            }
+        }
+    }
+
+    #[test]
     fn today_s_completions_the_source_s_list_no_longer_holds_were_taken_back_and_go() {
         let mut file = HistoryFile::empty();
         let (early, late, yesterday) = (midnight() + HOUR, midnight() + 2 * HOUR, midnight() - HOUR);
@@ -598,6 +616,118 @@ mod tests {
         let widget = list(vec![], "widget", true);
         assert!(!fold_in(&mut file, &widget, SourceKind::Todoist));
         assert_eq!(file.entries.len(), 3);
+    }
+
+    /// A folder of notes, and the done history of what they list as done.
+    struct Notes {
+        dir: TestDir,
+        source: MarkdownSource,
+        file: HistoryFile,
+    }
+
+    impl Notes {
+        fn new(name: &str) -> Notes {
+            let dir = TestDir::new(name);
+            let source = MarkdownSource::new(dir.path().join("cache"), MarkdownOptions::default(), Folders::open());
+            Notes { dir, source, file: HistoryFile::empty() }
+        }
+
+        /// The notes as they are saved at `at` (one without a text is deleted): read, and what
+        /// they list as done then folded in.
+        fn save(&mut self, notes: &[(&str, String)], at: u64) {
+            for (note, text) in notes {
+                let path = self.dir.write(&format!("vault/{note}"), text);
+                if text.is_empty() {
+                    fs::remove_file(path).unwrap();
+                } else {
+                    let time = UNIX_EPOCH + std::time::Duration::from_millis(at);
+                    fs::OpenOptions::new().write(true).open(path).unwrap().set_modified(time).unwrap();
+                }
+            }
+            let folder = self.dir.path().join("vault").display().to_string();
+            let done = tauri::async_runtime::block_on(async {
+                self.source.sync(&folder, "*").await.unwrap();
+                self.source.completed_between(&folder, at - 36 * HOUR, at + HOUR).await.unwrap()
+            });
+            let items = done.iter().map(|each| item(&each.task.id, each.completed_at.unwrap(), each.task.due.is_some())).collect();
+            let day_of = |ms: u64| local_clock().day(ms);
+            fold(&mut self.file, &list(items, "source", true), SourceKind::Markdown, true, day_of(at), &day_of);
+        }
+
+        /// How much counts for each of these days (from today, 0).
+        fn counts<const N: usize>(&self, days: [i64; N]) -> [usize; N] {
+            let day_of = |ms: u64| local_clock().day(ms);
+            days.map(|day| self.file.entries.iter().filter(|entry| day_of(entry.completed_at) == day_of(midnight_of(day))).count())
+        }
+    }
+
+    /// When a day begins on this PC (from today, 0).
+    fn midnight_of(day: i64) -> u64 {
+        clock::local_midnight(clock::today().add_days(day))
+    }
+
+    #[test]
+    fn a_repeating_task_ticked_in_a_note_yesterday_and_again_today_counts_once_for_each_day() {
+        let today = clock::today();
+        let line = |tick: &str, due: i64, end: &str| format!("- [{tick}] Stretch 🔁 every day 📅 {}{end}\n", today.add_days(due));
+        let yesterdays = line("x", -1, &format!(" ✅ {}", today.add_days(-1)));
+        let mut notes = Notes::new("history-two-days");
+        // Yesterday at three, and this morning.
+        notes.save(&[("Log.md", line(" ", 0, "") + &yesterdays)], midnight_of(-1) + 15 * HOUR);
+        assert_eq!(notes.counts([-1, 0]), [1, 0]);
+        let ticked_again = line(" ", 1, "") + &line("x", 0, &format!(" ✅ {today}")) + &yesterdays;
+        notes.save(&[("Log.md", ticked_again)], midnight_of(0) + 8 * HOUR);
+        assert_eq!(notes.counts([-1, 0]), [1, 1]);
+    }
+
+    #[test]
+    fn what_was_ticked_in_a_note_yesterday_counts_once_whatever_is_made_of_the_note_today() {
+        let today = clock::today();
+        let (yesterday, before) = (today.add_days(-1), today.add_days(-2));
+        let next = format!("- [ ] Stretch 🔁 every day 📅 {today}\n");
+        let done = format!("- [x] Stretch 🔁 every day 📅 {yesterday} ✅ {yesterday}\n");
+        let older = format!("- [x] Stretch 🔁 every day 📅 {before} ✅ {before}\n");
+        let called = format!("- [x] Call ✅ {yesterday}\n");
+        let open = format!("- [ ] Stretch 🔁 every day 📅 {yesterday}\n{older}- [ ] Call\n");
+        let ticked = format!("{next}{done}{older}{called}");
+        let log = |text: String| vec![("Log.md", text)];
+        let both = |text: &str, archive: &str| vec![("Log.md", text.to_string()), ("Archive.md", archive.to_string())];
+        // Each edit as the notes are saved for it, one save after another.
+        let edits = [
+            ("nothing but another line", vec![log(format!("{ticked}\nSlept well.\n"))]),
+            ("the open task renamed", vec![log(format!("- [ ] Stretch well 🔁 every day 📅 {today}\n{done}{older}{called}"))]),
+            ("another rule", vec![log(format!("- [ ] Stretch 🔁 every week 📅 {today}\n{done}{older}{called}"))]),
+            ("a subtask under it", vec![log(format!("{next}    - [ ] Warm up\n{done}{older}{called}"))]),
+            ("a blank line under it", vec![log(format!("{next}\n{done}{older}{called}"))]),
+            ("the open task deleted", vec![log(format!("{done}{older}{called}"))]),
+            ("the done line put under a heading", vec![log(format!("{next}{older}{called}\n## Done\n{done}"))]),
+            ("cut, and then pasted there", vec![log(format!("{next}{older}{called}\n## Done\n")), log(format!("{next}{older}{called}\n## Done\n{done}"))]),
+            ("put in another note", vec![both(&format!("{next}{older}{called}"), &done)]),
+            ("cut, and then pasted into another note", vec![log(format!("{next}{older}{called}")), both(&format!("{next}{older}{called}"), &done)]),
+            ("cut, and then pasted under a bullet there", vec![log(format!("{next}{older}{called}")), both(&format!("{next}{older}{called}"), &format!("- Stretching\n\t{done}"))]),
+            ("all that is done put in another note", vec![both(&next, &format!("{done}{older}{called}"))]),
+            ("all of it put in another note", vec![vec![("Log.md", String::new()), ("Archive.md", format!("A year ago\n{ticked}"))]]),
+            ("there, one after the other", vec![log(String::new()), vec![("Archive.md", format!("A year ago\n{ticked}"))]]),
+            ("undone, and done again", vec![log(open.clone()), log(ticked.clone())]),
+            ("the note gone, and back", vec![log(String::new()), log(ticked.clone())]),
+        ];
+        let mut wrong = Vec::new();
+        for (what, saves) in &edits {
+            for hour in [8, 16] {
+                let mut notes = Notes::new("history-edits");
+                notes.save(&[("Log.md", open.clone())], midnight_of(-1) + 9 * HOUR);
+                notes.save(&[("Log.md", ticked.clone())], midnight_of(-1) + 15 * HOUR);
+                assert_eq!(notes.counts([-1, 0]), [2, 0]);
+                for save in saves {
+                    notes.save(save, midnight_of(0) + hour * HOUR);
+                }
+                let counts = notes.counts([-1, 0]);
+                if counts != [2, 0] {
+                    wrong.push(format!("{what}, at {hour}: {counts:?}"));
+                }
+            }
+        }
+        assert!(wrong.is_empty(), "{wrong:#?}");
     }
 
     #[test]

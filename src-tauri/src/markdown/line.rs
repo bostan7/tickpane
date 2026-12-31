@@ -384,6 +384,12 @@ pub fn list_indent(line: &str) -> Option<usize> {
     Some(marker.indent_width)
 }
 
+/// A list item's line without what depends on where in a list it stands: its
+/// indentation, any blockquote marks and the list marker. Another line as it is.
+pub fn after_marker(line: &str) -> &str {
+    list_marker(line).map_or(line, |marker| &line[marker.end..])
+}
+
 /// A code fence: three or more backticks or tildes, after at most three
 /// spaces. What is between an opening fence and its closing one is code, so
 /// the index reads no tasks there.
@@ -1626,7 +1632,9 @@ mod tests {
             let task = task(line);
             assert_eq!((task.indent_width, task.content.as_str()), (width, "a"), "{line:?}");
             assert_eq!(list_indent(line), Some(width), "{line:?}");
+            assert_eq!(after_marker(line), " [ ] a", "{line:?}");
         }
+        assert_eq!((after_marker("\t12) [ ] a - b"), after_marker("  a - b")), (" [ ] a - b", "  a - b"));
     }
 
     // --- Reading the fields ------------------------------------------------

@@ -32,7 +32,7 @@ use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Manager, Runtime};
 
 use super::actions::{connected, find_task, why, Notice, BATCH, NOTICE_EVENT};
-use super::done::restored_here;
+use super::done::{restored_here, TakenBack};
 use super::{emit, now_ms, sentence, task_data, FilterResult, Inner, Lane, Session, SyncEngine, Touched, DATA_EVENT};
 use crate::diagnostics;
 use crate::source::model::{moment_of, ApiError, Due, DueInput, Project, Refusals, Task};
@@ -99,6 +99,11 @@ pub enum QueuedOp {
         /// ms). That completion stays out of "done today" while it waits.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         completed_at: Option<u64>,
+        /// And when that completion was noted here, if it was made here (Unix
+        /// ms): the source's clock and this PC's differ. New in 1.0.2, and
+        /// passed over by the versions before.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        noted_at: Option<u64>,
     },
     /// A task to add, shown meanwhile under `temp_id` (`TEMP_PREFIX` and a UUID).
     Add {
@@ -117,7 +122,7 @@ impl Queued {
     /// A change, in no place in the order yet: `ordered` gives it one, else
     /// it goes last when it joins the queue.
     pub fn change(change: Change, base: Option<Task>, show: Option<Task>, made_at: u64) -> Queued {
-        let op = QueuedOp::Change { change: change.clone(), base, show, completed_at: None };
+        let op = QueuedOp::Change { change: change.clone(), base, show, completed_at: None, noted_at: None };
         Queued { id: change.id, made_at, seq: 0, op, attempts: 0, last_error: None, first_try_at: None, uncertain: false }
     }
 
@@ -133,12 +138,23 @@ impl Queued {
         self
     }
 
-    /// A restore, of the completion made at `completed_at` (Unix ms).
-    pub fn restoring(mut self, completed_at: u64) -> Queued {
-        if let QueuedOp::Change { completed_at: at, .. } = &mut self.op {
-            *at = Some(completed_at);
+    /// A restore, of that completion.
+    pub fn restoring(mut self, taken: &TakenBack) -> Queued {
+        if let QueuedOp::Change { completed_at, noted_at, .. } = &mut self.op {
+            (*completed_at, *noted_at) = (taken.at, taken.noted);
         }
         self
+    }
+
+    /// The completion it takes back, if it is a restore.
+    fn takes_back(&self) -> Option<TakenBack> {
+        let QueuedOp::Change { change, completed_at, noted_at, .. } = &self.op else { return None };
+        let repeats = match change.kind {
+            ChangeKind::Uncomplete { .. } => false,
+            ChangeKind::UncompleteOccurrence { .. } => true,
+            _ => return None,
+        };
+        Some(TakenBack { id: task_of(&change.kind).to_string(), at: *completed_at, noted: *noted_at, made: self.made_at, repeats })
     }
 
     /// An add tried once already, which is not any of these tasks.
@@ -528,18 +544,9 @@ pub(super) fn record_added(inner: &mut Inner, id: &str) {
     }
 }
 
-/// The completions that restores waiting in the queue take back: the task's
-/// id, and when it was completed (not known for a file written before that was kept).
-pub(super) fn waiting_restores(items: &[Queued]) -> Vec<(String, Option<u64>)> {
-    items
-        .iter()
-        .filter_map(|item| match &item.op {
-            QueuedOp::Change { change, completed_at, .. } if matches!(change.kind, ChangeKind::Uncomplete { .. } | ChangeKind::UncompleteOccurrence { .. }) => {
-                Some((task_of(&change.kind).to_string(), *completed_at))
-            }
-            _ => None,
-        })
-        .collect()
+/// The completions that restores waiting in the queue take back.
+pub(super) fn waiting_restores(items: &[Queued]) -> Vec<TakenBack> {
+    items.iter().filter_map(Queued::takes_back).collect()
 }
 
 // --------------------------------------------------------------- the overlay
@@ -936,7 +943,7 @@ struct Outgoing {
     /// This attempt counted in.
     attempts: u32,
     /// For a restore: the completion it takes back.
-    completed_at: Option<u64>,
+    takes_back: Option<TakenBack>,
 }
 
 /// What a flush does next.
@@ -1017,7 +1024,7 @@ fn plan(inner: &mut Inner, force: bool, notices: &mut Vec<(String, String)>, cha
         if batch.len() == BATCH {
             break;
         }
-        let QueuedOp::Change { change, base, show, completed_at } = &item.op else { break };
+        let QueuedOp::Change { change, base, show, .. } = &item.op else { break };
         let task_id = task_of(&change.kind).to_string();
         let name = name_of(item, &working);
         let sent = match resolve(change, base.as_ref(), working.get(&task_id), source) {
@@ -1049,7 +1056,7 @@ fn plan(inner: &mut Inner, force: bool, notices: &mut Vec<(String, String)>, cha
             kind => lay(&mut working, kind, show.as_ref()),
         }
         let attempts = item.attempts.saturating_add(1);
-        batch.push(Outgoing { queue_id: item.id.clone(), change: sent, base: base.clone(), name, attempts, completed_at: *completed_at });
+        batch.push(Outgoing { queue_id: item.id.clone(), change: sent, base: base.clone(), name, attempts, takes_back: item.takes_back() });
     }
     if !settled.is_empty() {
         inner.queue.retain(|item| !settled.contains(&item.id));
@@ -1072,9 +1079,10 @@ fn settle_sent(inner: &mut Inner, batch: &[Outgoing], refused: &Refusals, mentio
             continue;
         }
         let task_id = task_of(&each.change.kind).to_string();
-        if let Some(completed_at) = each.completed_at {
+        // (Not one from a queue file written before the completion's time was kept.)
+        if let Some(taken) = each.takes_back.clone().filter(|taken| taken.at.is_some()) {
             // Taken back: out of "done today", even while the source's copy of that list still has it.
-            restored_here(inner, &task_id, completed_at);
+            restored_here(inner, taken, now);
         }
         if !matches!(each.change.kind, ChangeKind::Close { .. }) {
             match inner.snapshot.tasks.get(&task_id).cloned().filter(|_| mentioned.contains(&task_id)) {
@@ -1606,10 +1614,11 @@ mod tests {
             .knowing(vec!["t7".into()]);
         uncertain.failed("Could not reach Todoist: no connection.".into(), 25);
         uncertain.uncertain = true;
+        let taken = TakenBack { id: "t9".into(), at: Some(9), noted: Some(8), made: 12, repeats: false };
         let items = vec![
             Queued::change(Change::close("t1"), Some(base.clone()), None, 10).ordered(1),
             Queued::change(Change::update("t1", None, None, None, Some(None)).unwrap(), Some(base.clone()), None, 11).ordered(2),
-            Queued::change(Change::uncomplete("t9"), None, Some(named("t9", "Done before")), 12).ordered(3).restoring(9),
+            Queued::change(Change::uncomplete("t9"), None, Some(named("t9", "Done before")), 12).ordered(3).restoring(&taken),
             uncertain,
         ];
         save(&path, &items).unwrap();
@@ -1625,8 +1634,10 @@ mod tests {
         assert_eq!(file["items"][0]["op"]["type"], "change");
         assert_eq!(file["items"][1]["op"]["change"]["kind"]["due"], Value::Null);
         assert_eq!(file["items"][2]["op"]["completedAt"], 9);
+        assert_eq!(file["items"][2]["op"]["notedAt"], 8);
+        assert_eq!(waiting_restores(&items), [taken]);
         // Left out where there is nothing to say.
-        assert!(file["items"][0]["op"].get("completedAt").is_none());
+        assert!(file["items"][0]["op"].get("completedAt").is_none() && file["items"][0]["op"].get("notedAt").is_none());
 
         save(&path, &[]).unwrap();
         assert!(!path.exists());

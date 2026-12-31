@@ -187,23 +187,23 @@ the top.
   fixed port of this PC (`TICKPANE_BUILT_IN_UPDATE_BASE`), checked with the
   public half of a throwaway test key (`TICKPANE_BUILT_IN_UPDATE_PUBKEY`).
   `-Build` makes that key pair in the git-ignored `.installer-test` folder with
-  a random password kept in memory, makes two versions (1.0.1 and 1.0.2, both
+  a random password kept in memory, makes two versions (1.0.2 and 1.0.3, both
   signed for the updater as a release is, plus a signed decoy file) and deletes
   the private key when it is done. `-BuildPrevious` builds the version the user
-  has installed (1.0.0) from the commit it was released from, with the same
+  has installed (1.0.1) from the commit it was released from, with the same
   update address and the key's public half built in, so that it takes the
   setups `-Build` signed. Run it after `-Build`, and again after every later
-  `-Build`, which makes a new key: without that, only the test of 1.0.0
+  `-Build`, which makes a new key: without that, only the test of 1.0.1
   updating itself is skipped. Without switches it installs into a folder of its
   own over a copy run from another folder, starts the installed copy as Windows
   would at sign-in, updates it without being told the folder, tries the startup
-  entry in each state, uninstalls, and installs 1.0.1 over 1.0.0. Then the
-  updates through the app. 1.0.0, installed in a folder whose path has spaces,
-  updates itself to 1.0.1 through Settings' "Install and restart" (a passive
+  entry in each state, uninstalls, and installs 1.0.2 over 1.0.1. Then the
+  updates through the app. 1.0.1, installed in a folder whose path has spaces,
+  updates itself to 1.0.2 through Settings' "Install and restart" (a passive
   setup with `/UPDATE` that starts it again), as the user's copy will. With
-  1.0.1 installed there, the app refuses a setup with another file's signature,
+  1.0.2 installed there, the app refuses a setup with another file's signature,
   a signature made for another version, a download outside the mock and a
-  downgrade, then updates itself to 1.0.2 in the same way, and the 1.0.2 setup
+  downgrade, then updates itself to 1.0.3 in the same way, and the 1.0.3 setup
   is run with `/S /UPDATE` and `/P /UPDATE` by hand. Each time the startup entry
   and Windows' note about it stay exactly as they were (on, switched off in Task
   Manager, or absent), and so do the folder, the settings and the cache. A

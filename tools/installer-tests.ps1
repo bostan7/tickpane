@@ -29,14 +29,14 @@
 # a new key pair, -BuildPrevious has to run again after one, or that version's
 # update of itself is SKIPPED (the other tests of it do not need the key).
 #
-#   tools\installer-tests.ps1 -Build     builds the test installers 1.0.1 and
-#                                        1.0.2, both signed for the updater as a
+#   tools\installer-tests.ps1 -Build     builds the test installers 1.0.2 and
+#                                        1.0.3, both signed for the updater as a
 #                                        release is, a minute or two each
 #   tools\installer-tests.ps1 -BuildPrevious [-PreviousTree <folder>]
 #                                        after -Build, whose test key it needs:
 #                                        builds the test installer of the version
-#                                        the user has installed (1.0.0, from the
-#                                        commit it was released from, 0f0101b) in
+#                                        the user has installed (1.0.1, from the
+#                                        commit it was released from, a765199) in
 #                                        a detached git worktree with a target
 #                                        folder of its own (a first build takes
 #                                        several minutes), keeps the setup file in
@@ -51,11 +51,11 @@
 #                                        -BuildPrevious has run, an update over
 #                                        the version the user has installed, and
 #                                        that version updating itself through the
-#                                        app, 1.0.0 -> 1.0.1; and
+#                                        app, 1.0.1 -> 1.0.2; and
 #                                        the updates: refused ones (a signature
 #                                        of another file, a signature for another
 #                                        version, a download outside the mock, a
-#                                        downgrade), an update 1.0.1 -> 1.0.2
+#                                        downgrade), an update 1.0.2 -> 1.0.3
 #                                        through the app (Settings' "Install and
 #                                        restart": a passive setup with /UPDATE
 #                                        and /R), and the setup run with /UPDATE
@@ -96,16 +96,16 @@ param(
     [switch]$BuildPrevious,
     # A version installed over a copy of an earlier one, and the one that
     # updates it. Both are built from this tree: the installer's own logic is the same.
-    [string]$First = '1.0.1',
-    [string]$Second = '1.0.2',
+    [string]$First = '1.0.2',
+    [string]$Second = '1.0.3',
     # A version nobody builds, newer than both: announced with $Second's setup,
     # whose signature is for $Second, it must be refused.
-    [string]$Unbuilt = '1.0.3',
+    [string]$Unbuilt = '1.0.4',
     # The version the user has installed, built from the commit it was released
     # from, which $First must update without losing the setup. It has to be
     # 1.0.0 or later, the first that can update itself: that is tested too.
-    [string]$Previous = '1.0.0',
-    [string]$PreviousCommit = '0f0101b',
+    [string]$Previous = '1.0.1',
+    [string]$PreviousCommit = 'a765199',
     # Where -BuildPrevious puts the worktree; a folder that does not exist yet.
     [string]$PreviousTree = '',
     [int]$CdpPort = 9222

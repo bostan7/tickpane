@@ -174,6 +174,15 @@ impl Rig {
         self.heard().iter().map(|each| each["state"].as_str().unwrap().to_string()).collect()
     }
 
+    /// Waits until `done` holds, five seconds at most: another thread tells the pages.
+    fn until(&self, what: &str, done: impl Fn() -> bool) {
+        let began = Instant::now();
+        while !done() {
+            assert!(began.elapsed() < Duration::from_secs(5), "waited in vain: {what}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+
     fn cache_file(&self) -> PathBuf {
         self.dir.join(CACHE_FILE)
     }
@@ -837,10 +846,10 @@ fn microsoft_signing_tickpane_out_is_told_at_once_and_nothing_is_asked() {
     let rig = rigged("auth-changed", script, Some(&testing::every_scope()), &[DEFAULT]);
     rig.cycle();
     assert_eq!(rig.data().state, CalendarState::Ok);
-    // Nothing changed for Outlook: the pages hear nothing, and nothing is asked.
+    // Nothing changed for Outlook: the pages hear nothing (seen at the end), and nothing is asked.
     let (heard, asked) = (rig.heard().len(), rig.script.sent().len());
     rig.engine().auth_changed(rig.handle());
-    assert_eq!((rig.heard().len(), rig.script.sent().len()), (heard, asked));
+    assert_eq!(rig.script.sent().len(), asked);
 
     // To Do's refresh is refused: Microsoft signed Tickpane out.
     let secret = rig.auth.sign_in_secret().unwrap();
@@ -849,16 +858,19 @@ fn microsoft_signing_tickpane_out_is_told_at_once_and_nothing_is_asked() {
     let asked = rig.script.sent().len();
     rig.engine().auth_changed(rig.handle());
     // The pages hear it now, not at Outlook's next read; the events read stay on show.
+    rig.until("the pages to be told", || rig.heard().len() > heard);
     let last = rig.heard().last().unwrap().clone();
     assert_eq!((last["state"].as_str(), last["message"].as_str()), (Some("signedOut"), Some(MICROSOFT_SIGNED_OUT)));
     assert_eq!(last["events"].as_array().unwrap().len(), 1);
     assert_eq!(rig.script.sent().len(), asked);
     // The loop was not woken for it: nothing to read.
     assert!(run(async { tokio::time::timeout(Duration::from_millis(20), rig.engine().wake.notified()).await }).is_err());
-    // Told twice, the pages hear it once.
-    let heard = rig.heard().len();
+    // Told twice, the pages hear it once: the next thing they hear is another.
     rig.engine().auth_changed(rig.handle());
-    assert_eq!(rig.heard().len(), heard);
+    rig.auth.sign_out_local().unwrap();
+    rig.engine().signed_out(rig.handle());
+    rig.until("the pages to be told of the sign-out", || rig.states().last().unwrap() == "off");
+    assert_eq!(rig.states()[heard..], ["signedOut", "off"]);
 }
 
 #[test]
@@ -880,8 +892,8 @@ fn a_new_sign_in_clears_what_the_last_one_read_and_reads_in_full_at_once() {
     rig.engine().signed_in(rig.handle());
     assert!(rig.data().events.is_empty());
     assert!(!rig.cache_file().exists());
-    let last = rig.heard().last().unwrap().clone();
-    assert_eq!((last["state"].as_str(), last["events"].as_array().map(Vec::len)), (Some("syncing"), Some(0)));
+    rig.until("the pages to be told", || rig.states().last().unwrap() == "syncing");
+    assert_eq!(rig.heard().last().unwrap()["events"], json!([]));
     // The loop is woken, and the list and the calendars are read in full.
     assert!(run(async { tokio::time::timeout(Duration::from_secs(1), rig.engine().wake.notified()).await }).is_ok());
     let before = rig.requests().len();
@@ -911,7 +923,7 @@ fn signing_out_clears_the_events_and_the_cache_and_a_late_read_writes_nothing() 
     rig.engine().signed_out(rig.handle());
     assert!(!rig.cache_file().exists());
     assert_eq!(rig.data(), off());
-    assert_eq!(rig.heard().last().unwrap()["state"], "off");
+    rig.until("the pages to be told", || rig.states().last().unwrap() == "off");
     assert!(rig.engine().lock().cache.is_empty());
     // What a read begun before the sign-out would write is dropped.
     rig.engine().write_file(era, &cache);
@@ -921,6 +933,34 @@ fn signing_out_clears_the_events_and_the_cache_and_a_late_read_writes_nothing() 
     let asked = rig.script.sent().len();
     assert_eq!(rig.cycle(), Timings::default().idle);
     assert_eq!(rig.script.sent().len(), asked);
+}
+
+#[test]
+fn what_changes_on_the_main_thread_is_told_to_the_pages_from_another() {
+    let rig = rigged("told-from", Script::new(), Some(&testing::every_scope()), &[DEFAULT]);
+    // Which threads tell the pages: a listener runs in the one that sends.
+    let told: Arc<StdMutex<Vec<std::thread::ThreadId>>> = Arc::default();
+    let sink = told.clone();
+    rig.app.listen_any(EVENTS_EVENT, move |_| sink.lock().unwrap().push(std::thread::current().id()));
+    let (engine, app) = (rig.engine(), rig.handle());
+    let changes: [(&str, &dyn Fn()); 4] = [
+        ("calendars chosen", &|| engine.choose(app, vec![DEFAULT.to_string(), WORK.to_string()])),
+        ("signed in", &|| engine.signed_in(app)),
+        ("the sign-in changed", &|| engine.auth_changed(app)),
+        ("signed out", &|| {
+            rig.auth.sign_out_local().unwrap();
+            engine.signed_out(app);
+        }),
+    ];
+    for (what, change) in changes {
+        // Whatever they heard last, there is something to tell.
+        engine.lock().sent = None;
+        told.lock().unwrap().clear();
+        change();
+        rig.until(what, || !told.lock().unwrap().is_empty());
+        assert_ne!(told.lock().unwrap()[0], std::thread::current().id(), "{what}");
+    }
+    rig.until("the pages to have it as it is", || rig.heard().last() == Some(&serde_json::to_value(rig.data()).unwrap()));
 }
 
 #[test]

@@ -1,6 +1,6 @@
 [package]
 name = "tickpane"
-version = "1.0.1"
+version = "1.0.2"
 description = "A desktop-pinned to-do widget for Windows"
 authors = ["Antonie Bostan"]
 license = "MIT"

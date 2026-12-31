@@ -7,6 +7,28 @@ numbers follow [Semantic Versioning](https://semver.org/).
 Versions 0.7.0 to 0.19.0 were installed by hand from a setup file. From 1.0.0
 on, Tickpane can update itself.
 
+## [1.0.2] - 2026-12-31
+
+### Fixed
+
+- A task completed, restored from Done today and completed again within ten
+  minutes was missing from Done today, the count at the bottom and the done
+  history. So was the earlier of two completions of a repeating task when the
+  later one was restored. A restore now takes back only its own completion.
+- Markdown notes: a task ticked in Obsidian could count twice for that day in the
+  week strip when its note was changed the next morning, for example when a
+  repeating task was ticked again or renamed, or the done line was moved, also
+  into another note. A completion now stays the same one, with the time it was
+  first given.
+- Calendar events could stay at an older state until their next change after
+  choosing calendars, signing in or signing out. The newest state now always
+  arrives last.
+
+### Changed
+
+- Updated the libraries Tickpane is made with: `serde` 1.0.230, `serde_json`
+  1.0.157, `tokio` 1.54.2, and Vite 8.4.4 with its tools.
+
 ## [1.0.1] - 2026-12-23
 
 ### Fixed
@@ -223,5 +245,6 @@ appear in the history either: that milestone was merged as 0.15.0.
   and compact mode.
 - **6.** A peek hotkey, keys in the list, and tasks that open in place.
 
+[1.0.2]: https://github.com/bostan7/tickpane/releases/tag/v1.0.2
 [1.0.1]: https://github.com/bostan7/tickpane/releases/tag/v1.0.1
 [1.0.0]: https://github.com/bostan7/tickpane/releases/tag/v1.0.0

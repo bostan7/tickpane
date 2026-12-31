@@ -684,6 +684,7 @@ impl CalendarEngine {
     }
 
     /// Tells the pages what they show, when it is not what they were told last.
+    /// Never on the main thread (`publish_from_a_task`).
     fn publish<R: Runtime>(&self, app: &AppHandle<R>) {
         let _order = self.emitting.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
         let facts = self.facts();
@@ -699,6 +700,16 @@ impl CalendarEngine {
         if let Err(error) = app.emit(EVENTS_EVENT, data) {
             eprintln!("could not send {EVENTS_EVENT} to the pages: {error}");
         }
+    }
+
+    /// `publish`, for the callers on the main thread, which must not send
+    /// anything itself. What that thread sends reaches a page at once, and what
+    /// any other sends only when the main thread comes to it: so it would go
+    /// past older events still on their way from a read, and those would be
+    /// what stays on show (`emitting_filter` in `sync.rs`).
+    fn publish_from_a_task<R: Runtime>(app: &AppHandle<R>) {
+        let app = app.clone();
+        tauri::async_runtime::spawn(async move { app.state::<CalendarEngine>().publish(&app) });
     }
 
     /// The widget's Refresh, or a peek: what changed is read now, unless a
@@ -723,7 +734,7 @@ impl CalendarEngine {
                 inner.phase = Phase::Syncing;
             }
         }
-        self.publish(app);
+        Self::publish_from_a_task(app);
         self.wake.notify_one();
     }
 
@@ -740,7 +751,7 @@ impl CalendarEngine {
             inner.failures = 0;
             inner.gone.clear();
         }
-        self.publish(app);
+        Self::publish_from_a_task(app);
         self.wake.notify_one();
     }
 
@@ -760,7 +771,7 @@ impl CalendarEngine {
             inner.gone.clear();
         }
         self.forget_file();
-        self.publish(app);
+        Self::publish_from_a_task(app);
     }
 
     /// The user's calendars, read from Google now, with which are chosen. The
@@ -1313,6 +1324,15 @@ mod tests {
             self.heard.lock().unwrap().clone()
         }
 
+        /// Waits until `done` holds, five seconds at most: another thread tells the pages.
+        fn until(&self, what: &str, done: impl Fn() -> bool) {
+            let began = Instant::now();
+            while !done() {
+                assert!(began.elapsed() < Duration::from_secs(5), "waited in vain: {what}");
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
         fn cache_file(&self) -> PathBuf {
             self.dir.join(CACHE_FILE)
         }
@@ -1614,7 +1634,7 @@ mod tests {
         rig.engine().signed_out(rig.handle());
         assert!(!rig.cache_file().exists());
         assert_eq!(rig.data(), off());
-        assert_eq!(rig.heard().last().unwrap()["state"], "off");
+        rig.until("the pages to be told", || rig.heard().last().unwrap()["state"] == "off");
         assert!(rig.engine().lock().cache.is_empty());
         // What a read begun before the sign-out would write is dropped.
         rig.engine().write_file(account, &cache);
@@ -1622,6 +1642,33 @@ mod tests {
         // The chosen calendars stay for the next sign-in.
         assert_eq!(rig.engine().lock().chosen, [ME]);
         assert_eq!(rig.cycle(), Timings::default().idle);
+    }
+
+    #[test]
+    fn what_changes_on_the_main_thread_is_told_to_the_pages_from_another() {
+        let rig = rigged("told-from", Script::new(), Some(&testing::every_scope()), &[ME]);
+        // Which threads tell the pages: a listener runs in the one that sends.
+        let told: Arc<StdMutex<Vec<std::thread::ThreadId>>> = Arc::default();
+        let sink = told.clone();
+        rig.app.listen_any(EVENTS_EVENT, move |_| sink.lock().unwrap().push(std::thread::current().id()));
+        let (engine, app) = (rig.engine(), rig.handle());
+        let changes: [(&str, &dyn Fn()); 3] = [
+            ("calendars chosen", &|| engine.choose(app, vec![ME.to_string(), WORK.to_string()])),
+            ("signed in", &|| engine.signed_in(app)),
+            ("signed out", &|| {
+                rig.auth.sign_out_local().unwrap();
+                engine.signed_out(app);
+            }),
+        ];
+        for (what, change) in changes {
+            // Whatever they heard last, there is something to tell.
+            engine.lock().sent = None;
+            told.lock().unwrap().clear();
+            change();
+            rig.until(what, || !told.lock().unwrap().is_empty());
+            assert_ne!(told.lock().unwrap()[0], std::thread::current().id(), "{what}");
+        }
+        rig.until("the pages to have it as it is", || rig.heard().last() == Some(&serde_json::to_value(rig.data()).unwrap()));
     }
 
     #[test]

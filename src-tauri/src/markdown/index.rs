@@ -26,6 +26,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use super::clock;
 use super::files::{self, ReadFailure, Stat, WalkError, MAX_NOTE_BYTES};
 use super::glob::Ignore;
 use super::line::{self, Fence, Status, TaskLine};
@@ -352,7 +353,8 @@ pub struct Note {
 /// Gives the tasks of a note read again their ids. `old` is what the note
 /// held before (or, for a note that moved, what it held where it was);
 /// `pinned` gives the ids of lines Tickpane has just written, by line number;
-/// `taken` says whether another note holds an id.
+/// `taken` says whether an id is that of another note's line, or of one that
+/// is gone (`Vault::lost`).
 pub fn assign(path_key: &str, scan: Scan, old: Option<&Note>, pinned: &HashMap<usize, String>, taken: &dyn Fn(&str) -> bool) -> Note {
     let keys: Vec<String> = scan.tasks.iter().map(|task| line::identity_key(&task.task)).collect();
     let mut seen: HashMap<&str, usize> = HashMap::new();
@@ -572,6 +574,12 @@ impl Note {
         }
         None
     }
+
+    /// How many open lines are the task that `done` completed, due when it was.
+    fn open_like(&self, done: &TaskLine) -> usize {
+        let (series, due) = (series_key(done), due_of(done));
+        self.tasks.iter().filter(|each| is_open(&each.task) && series_key(&each.task) == series && due_of(&each.task) == due).count()
+    }
 }
 
 /// What tells the occurrences of one repeating task apart from other tasks:
@@ -650,6 +658,7 @@ pub struct ReadStats {
 
 /// Everything Tickpane knows of one notes folder.
 #[derive(Debug)]
+#[cfg_attr(test, derive(Clone))]
 pub struct Vault {
     pub root: PathBuf,
     pub notes: BTreeMap<String, NoteFile>,
@@ -667,13 +676,23 @@ pub struct Vault {
     dirty: HashSet<String>,
     /// The ids of changes carried out lately, oldest first.
     pub applied: VecDeque<String>,
-    /// When Tickpane completed a line, by its id (Unix ms).
+    /// When a line was completed, by its id (Unix ms): when Tickpane did it,
+    /// or, for one ticked elsewhere, the time it was given when it was first
+    /// listed (`completed_between`), since its note says only which day.
+    /// Forgotten once the line is not done any more, or its tick was undone.
     pub completed_at: HashMap<String, u64>,
-    /// The id of the task Tickpane completed such a line for, by the line's
-    /// id, when they are not the same: the done line of a repeating task has
-    /// an id of its own, and its open line keeps the task's. Kept as long as
-    /// the line's `completed_at`.
+    /// The id of the task such a line was completed for, by the line's id,
+    /// when they are not the same: the done line of a repeating task has an
+    /// id of its own, and its open line keeps the task's. For one ticked
+    /// elsewhere, the task it was first listed under. Kept as long as the
+    /// line's `completed_at`.
     pub completed_for: HashMap<String, String>,
+    /// What such a line said that is gone from its note (`line::after_marker`),
+    /// by the line's id, which no other line gets. The same line turning up
+    /// again, there or in another note, was only put somewhere else (cut out,
+    /// and pasted after the note was saved without it), and gets its id back.
+    /// Kept as long as its `completed_at`, in this run.
+    pub lost: BTreeMap<String, String>,
     pub stats: ReadStats,
     /// Something changed since the index file was last written.
     pub unsaved: bool,
@@ -711,6 +730,7 @@ impl Vault {
             applied: VecDeque::new(),
             completed_at: HashMap::new(),
             completed_for: HashMap::new(),
+            lost: BTreeMap::new(),
             stats: ReadStats::default(),
             unsaved: false,
             read_tag: None,
@@ -726,8 +746,9 @@ impl Vault {
 
     /// The id of the task that the done line at `index` of `note` was done
     /// for, when that is not the line's own: the one remembered from when
-    /// Tickpane completed it, whatever became of the task's open line since,
-    /// else that of the open line right above its run (`Note::series_head`).
+    /// Tickpane completed or first listed it (`completed_for`), whatever
+    /// became of the task's open line since, else that of the open line right
+    /// above its run (`Note::series_head`).
     ///
     /// What is remembered counts only while the line itself repeats. With its
     /// rule or its dates taken out since, it is a task done for good, and the
@@ -790,6 +811,9 @@ impl Vault {
         for task in &file.note.tasks {
             if self.ids.get(&task.id).map(String::as_str) == Some(key) {
                 self.ids.remove(&task.id);
+                if self.completed_at.contains_key(&task.id) {
+                    self.lose(task);
+                }
             }
         }
         self.dirty.insert(key.to_string());
@@ -797,23 +821,96 @@ impl Vault {
         Some(file)
     }
 
+    /// Forgets when the occurrence due on `date` was completed that stands right
+    /// below the open line at `index` of the note: Tickpane has taken it back. Its
+    /// next tick can write the same line again, and is another completion.
+    pub fn taken_back(&mut self, key: &str, index: usize, date: &str) {
+        let Some(tasks) = self.notes.get(key).map(|file| &file.note.tasks) else { return };
+        let (Some(open), Some(done)) = (tasks.get(index), tasks.get(index + 1)) else { return };
+        let due = due_of(&done.task).is_some_and(|due| due.date == date);
+        if done.task.status == Status::Done && due && series_key(&done.task) == series_key(&open.task) {
+            self.completed_at.remove(&done.id);
+            self.completed_for.remove(&done.id);
+        }
+    }
+
+    /// Keeps a line completed lately that is gone from its note, for `find_lost`.
+    fn lose(&mut self, line: &NoteTask) {
+        self.lost.insert(line.id.clone(), line::after_marker(&line.text).to_string());
+    }
+
     /// Reads a note's text into the index, giving lines Tickpane wrote the
     /// ids in `pinned`. `old` stands for what the note held, when it held
     /// something somewhere else before (it moved).
     pub fn index_text(&mut self, relative: &str, text: &str, size: u64, modified: u64, now_filetime: u64, rules: &ReadRules, pinned: &HashMap<usize, String>, old: Option<Note>) {
         let scanned = scan(text, rules.tag_filter.as_deref());
-        self.index_scan(relative, scanned, size, modified, now_filetime, pinned, old);
+        let new = self.index_scan(relative, scanned, size, modified, now_filetime, pinned, old);
+        self.find_lost(new);
     }
 
-    /// The same, for a note read already.
-    fn index_scan(&mut self, relative: &str, scanned: Scan, size: u64, modified: u64, now_filetime: u64, pinned: &HashMap<usize, String>, old: Option<Note>) {
+    /// The same, for a note read already. Returns where the done lines are
+    /// that are new to it, for `find_lost` once every note is read.
+    fn index_scan(&mut self, relative: &str, scanned: Scan, size: u64, modified: u64, now_filetime: u64, pinned: &HashMap<usize, String>, old: Option<Note>) -> Vec<(String, usize)> {
         let key = path_key(relative);
-        let previous = old.or_else(|| self.notes.get(&key).map(|file| file.note.clone()));
-        let ids = &self.ids;
-        let taken = |id: &str| ids.get(id).is_some_and(|holder| *holder != key);
-        let note = assign(&key, scanned, previous.as_ref(), pinned, &taken);
+        let previous = old.or_else(|| self.notes.get(&key).map(|file| file.note.clone())).unwrap_or_default();
+        let (ids, lost) = (&self.ids, &self.lost);
+        let taken = |id: &str| ids.get(id).is_some_and(|holder| *holder != key) || lost.contains_key(id);
+        let note = assign(&key, scanned, Some(&previous), pinned, &taken);
+        let before: HashSet<&str> = previous.tasks.iter().map(|task| task.id.as_str()).collect();
+        let is_new = |task: &NoteTask| task.task.status == Status::Done && !before.contains(task.id.as_str());
+        let new: Vec<(String, usize)> = (0..note.tasks.len()).filter(|&index| is_new(&note.tasks[index])).map(|index| (key.clone(), index)).collect();
+        let day = clock::local_date(clock::filetime_to_ms(now_filetime));
+        // The id of a line that was gone when Tickpane was started (`lost` is
+        // of this run only) can come to a new one in its place. Of a line
+        // done today, that says nothing of when the new one was.
+        for (_, index) in &new {
+            let id = &note.tasks[*index].id;
+            if self.completed_at.get(id).is_some_and(|at| clock::local_date(*at) == day) {
+                self.completed_at.remove(id);
+                self.completed_for.remove(id);
+            }
+        }
+        // A line that is not done (any more) was not completed: should it be
+        // ticked later, that is when it was.
+        for task in note.tasks.iter().filter(|task| task.task.status != Status::Done) {
+            self.completed_at.remove(&task.id);
+            self.completed_for.remove(&task.id);
+        }
         let recheck = now_filetime.saturating_sub(modified) < RECHECK_WINDOW;
         self.put(key.clone(), NoteFile { relative: relative.to_string(), size, modified, recheck, stale: false, note });
+        // Nor was one whose tick was undone in Obsidian: for a repeating task
+        // that takes the done line out of the note and opens the occurrence
+        // again, and the next tick writes the same line again (today's only:
+        // the day is in it). Any other that is gone may have been put
+        // somewhere else.
+        for line in &previous.tasks {
+            let Some(at) = self.completed_at.get(&line.id).copied().filter(|_| !self.ids.contains_key(&line.id)) else { continue };
+            let today = clock::local_date(at) == day;
+            if today && self.notes[&key].note.open_like(&line.task) > previous.open_like(&line.task) {
+                self.completed_at.remove(&line.id);
+                self.completed_for.remove(&line.id);
+            } else {
+                self.lose(line);
+            }
+        }
+        new
+    }
+
+    /// Gives those of the lines new to their notes (`new`, as `index_scan`
+    /// returns them) that were completed lately and are gone from where they
+    /// were (`lost`) their ids back.
+    fn find_lost(&mut self, new: Vec<(String, usize)>) {
+        for (key, index) in new {
+            if self.lost.is_empty() {
+                return;
+            }
+            let Some(line) = self.notes.get_mut(&key).and_then(|file| file.note.tasks.get_mut(index)) else { continue };
+            let text = line::after_marker(&line.text);
+            let Some(own) = self.lost.iter().find(|(_, lost)| *lost == text).map(|(own, _)| own.clone()) else { continue };
+            self.lost.remove(&own);
+            self.ids.remove(&std::mem::replace(&mut line.id, own.clone()));
+            self.ids.insert(own, key);
+        }
     }
 
     /// Looks at every note of the folder and reads again those that changed
@@ -879,6 +976,7 @@ impl Vault {
                 .flat_map(|(worker, part)| worker.join().unwrap_or_else(|_| vec![Err(ReadFailure::Locked); part.len()]))
                 .collect()
         });
+        let mut new = Vec::new();
         for ((stat, key, known), outcome) in to_read.into_iter().zip(read) {
             let moved_from = if known { None } else { moved(&gone, &self.notes, stat) };
             match outcome {
@@ -886,9 +984,14 @@ impl Vault {
                     stats.read += 1;
                     let old = moved_from.and_then(|from| {
                         gone.retain(|each| *each != from);
-                        self.drop_note(&from).map(|file| file.note)
+                        let note = self.drop_note(&from)?.note;
+                        // Its lines are not gone: they are here, in the same order.
+                        for task in &note.tasks {
+                            self.lost.remove(&task.id);
+                        }
+                        Some(note)
                     });
-                    self.index_scan(&stat.relative, scanned, stat.size, stat.modified, now_filetime, &HashMap::new(), old);
+                    new.extend(self.index_scan(&stat.relative, scanned, stat.size, stat.modified, now_filetime, &HashMap::new(), old));
                 }
                 Err(ReadFailure::Locked) => stats.locked += 1,
                 Err(ReadFailure::Gone) => {
@@ -915,6 +1018,7 @@ impl Vault {
         for key in gone {
             self.drop_note(&key);
         }
+        self.find_lost(new);
         // A note kept only online keeps what it held when it was last read here.
         stats.notes = self.notes.len();
         let skipped = (stats.too_big, stats.not_utf8, stats.online_only);
@@ -1429,6 +1533,39 @@ mod tests {
         let held = first.tasks[0].id.clone();
         let other = assign("n.md", scan(text, None), None, &HashMap::new(), &|id| id == held);
         assert!(other.tasks.iter().all(|task| task.id != held));
+    }
+
+    #[test]
+    fn a_line_completed_lately_gets_its_id_back_where_it_turns_up_again_and_no_other_line_does() {
+        let rules = ReadRules { inbox: "Tickpane.md".into(), ..ReadRules::default() };
+        let mut vault = Vault::new(PathBuf::from(r"D:\Vault"));
+        // The ids of the note's tasks once it holds this.
+        let put = |vault: &mut Vault, relative: &str, text: &str| -> Vec<String> {
+            vault.index_text(relative, text, text.len() as u64, 0, 0, &rules, &HashMap::new(), None);
+            vault.notes[&path_key(relative)].note.tasks.iter().map(|task| task.id.clone()).collect()
+        };
+        let (open, done) = ("- [ ] Call\n", "- [x] Call ✅ 2026-11-14\n");
+        let called = put(&mut vault, "A.md", open);
+        let other = put(&mut vault, "B.md", open);
+        assert_eq!(put(&mut vault, "A.md", done), called);
+        vault.completed_at.insert(called[0].clone(), 7);
+        assert!(put(&mut vault, "A.md", "").is_empty());
+        // Another note's own task, done in the same words, is still itself.
+        assert_eq!(put(&mut vault, "B.md", done), other);
+        // A line new to its note is the one that is gone, wherever in a list it stands now.
+        assert_eq!(put(&mut vault, "C.md", &done.replace("- ", "> - Done\n>\t1. ")), called);
+        assert_eq!(vault.locate(&called[0]), Some(("c.md".into(), 0)));
+        // Gone again: a new task in the same words, where that one was at first, is one of its own,
+        put(&mut vault, "C.md", "");
+        let another = put(&mut vault, "A.md", open);
+        assert_ne!(another, called);
+        // and does not mean that that one was undone.
+        let both = [another[0].clone(), called[0].clone()];
+        for text in [format!("{open}{done}"), format!("{open}\n## Done\n{done}")] {
+            assert_eq!(put(&mut vault, "A.md", &text), both);
+            assert_eq!(put(&mut vault, "A.md", open), another);
+        }
+        assert_eq!(vault.completed_at.get(&called[0]), Some(&7));
     }
 
     #[test]

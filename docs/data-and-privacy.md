@@ -118,7 +118,7 @@ overwritten.
 | The folder you chose, or the one "On this PC" made (a path, not secret) | `%APPDATA%\com.bostan7.tickpane\local-sources.json`, beside `settings.json`. It is not in Credential Manager |
 | The note options (inbox note, heading, skip patterns, tag) | `settings.json` |
 | A copy of the task lines last read, for offline use and for "done today" | `%LOCALAPPDATA%\com.bostan7.tickpane\cache-markdown.json` |
-| The index of the notes: for each note its size and modification time, its tasks with their ids, line numbers and line text, and the latest changes applied | `%LOCALAPPDATA%\com.bostan7.tickpane\markdown-index.json` |
+| The index of the notes: for each note its size and modification time, its tasks with their ids, line numbers and line text, the latest changes applied, and when the lines done in the last three days were completed and for which task | `%LOCALAPPDATA%\com.bostan7.tickpane\markdown-index.json` |
 | Changes waiting while a note was locked | `%LOCALAPPDATA%\com.bostan7.tickpane\queue-markdown.json` |
 
 The copy and the index hold the text of your task lines, in plain text, so they
