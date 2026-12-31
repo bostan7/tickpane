@@ -1,0 +1,14 @@
+{
+  "client_id": "https://bostan7.github.io/tickpane/todoist-client.json",
+  "client_name": "Tickpane",
+  "client_uri": "https://bostan7.github.io/tickpane/",
+  "redirect_uris": [
+    "http://localhost:38917",
+    "http://localhost:41953",
+    "http://localhost:45719"
+  ],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "scope": "data:read_write"
+}
